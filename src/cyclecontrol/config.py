@@ -58,10 +58,12 @@ class Settings(BaseSettings):
     teams_file: str = str(ROOT / "teams.json")
     max_builders: int = 3
     max_live_builders: int = 6
+    max_review_builders: int = 8
     park_after_seconds: int = 900
     waiting_close_seconds: int = 3600
     resume_all_on_launch: bool = False
     auto_rebase: bool = False
+    sleep_stacks: bool = True
     github_login: str = ""
     keep_awake: bool = True
     auto_comments: bool = True
