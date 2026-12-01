@@ -1,0 +1,279 @@
+# Retro: last 50 spp-builder sessions (SLM tickets, 24 to 30 Nov 2026)
+
+Read-only analysis. Nothing in the agent, skills, scripts, repos, PRs or Linear was changed. Proposed wording below is for Elliot to apply.
+
+## Which 50
+
+The 50 most recently finished builders in `~/.cycle-control/sessions.json`, sorted by `finishedAt` descending (all 50 are finished; every PR is merged).
+Transcripts: `~/.claude/projects/-Users-ElliotPutt-code-slm-NNNN` (one JSONL each; a few tickets have a second dir).
+
+```
+SLM-1872 1876 1881 1900 1860 1879 1806 1886 1427 1916 1910 1560 943 1717 1808 944 1380 1547 1893 1837
+SLM-1896 1895 1804 1805 1803 1799 1809 1798 1830 1807 1802 1639 1811 1827 1545 1801 1800 1708 1542 1784
+SLM-1540 682 1746 681 1677 1559 1558 1478 1797 1783
+```
+
+Where the code lived: 33 PRs in street-partner-platform, 13 in street (8 tickets), 10 in laravel-delivery-guard (9 tickets), 1 in street-infra, plus SLM-1427's three stacked SPP PRs (#2245, #2246, #2247) that the registry did not map. About 60 PRs. 18 of the 50 tickets (36%) were not SPP code, although every builder is launched in an SPP worktree.
+
+Sources used: comments.json (144 review items on these PRs), per-worktree `spp-comments.jsonl` / `spp-review.json` / `spp-phase.json`, journal.jsonl (883 "waiting on you" entries for these 50), cycle-control.log, the transcripts, `gh pr view` (read only), spp-builder.md, spp-reviewer.md, spp-baseline SKILL.md, hook.mjs, phase.sh, gates.sh, learnings.md.
+
+## Summary (most important first)
+
+1. **Review friction is mostly the same four things, all already covered by a written rule that is not being enforced.** Tests that cannot fail or overclaim (about 9 of 50 PRs), duplicating something that exists (about 8), docs/skill/PR-description claims that do not match the code (about 10), and background-job/external-service robustness (SLM-1427: 14 CodeRabbit threads on one job). The baseline already says each of these. Fix is a mechanical check, not more prose.
+2. **Builder said "fixed" when it was not, at least once (SLM-1798, PR #2184).** Reply said the skill sentence was dropped; the approving review says "it is still there at 7d36409". Builders edit files with `python3 - <<EOF ... s.replace(...)` and `sed -i` in 45 of 50 transcripts despite the "use the Edit tool" rule; a no-op `replace` fails silently. Likely cause (not proven).
+3. **`lint-js` / `lint-php-style` went red after the builder's own follow-up pushes** (SLM-1542, 1746, 1559: unused import/variable; SLM-1830: unused imports after deleting tests). The Checks section tells builders to run `oxfmt` only, which does not catch unused imports. `oxlint <files>` is cheap, allowed by the hook, and is in CI's `lint-js`.
+4. **Screenshots: two merged UI PRs (SLM-1746 #2172, SLM-1808 #2235) shipped with "Screenshots pending: environment fault: agent-browser MCP ENOENT".** The `phase.sh` evidence gate accepts any 12-char "environment fault" string, so a missing MCP binary counts. SLM-1806 proved a plain CDP Chrome script works. Five PRs (1540, 1542, 1559, 1560, 1746) got a CodeRabbit "complete the visual check" thread because the description had no shots when the PR opened. SLM-1803's screenshots were broken (raw.githubusercontent link on a private repo) until Elliot said so.
+5. **Early decisions surfaced late.** SLM-1427 picked OpenAI (the org uses Claude/Gemini/AWS), built one PR that Elliot called "massive", and the captions on-by-default question came from a reviewer. SLM-1784 needed product sign-off on `FAILED_DAYS`. SLM-1830's retry button was removed after a colleague's pushback. SLM-1900 built a Slack alert without knowing the channel. SLM-1872's perf refactors were mostly reverted ("show a measured win first", "nah id keep it as it was").
+6. **Wasted work from re-planning:** SLM-1806 (PR #2233 closed) and SLM-1803 were built, then nuked and rebuilt after the delivery dashboard moved into the package. About 35 minutes each plus CI and screenshots. This is a Cycle Control / ticket-ordering issue more than a builder one.
+7. **Cycle Control noise and gaps:** 883 "waiting on you" notifications for 50 tickets; "you posted PR in Slack yourself" fired 162 times (SLM-1559 48, SLM-1784 42, SLM-1547 28); 7 tickets got "3 review rounds and still not clean"; disk full on 25 Nov blocked four builders; two package builders waited 30 min for CI that the package repo never reports.
+8. **What is healthy** (so you can stop worrying about it): the comment loop works (140 of 144 review items have a recorded action; the 4 without are approval bodies), memory kills were 4 events with no needs-you, Docker trouble was small, no forbidden `just lint`/`gh pr merge` use by a builder, bases on stacked tickets were set correctly in the registry, all PRs merged.
+
+## 1. Review friction (what reviewers asked for)
+
+Reviewers: Colonel-Sandvich (most), EMChadwick, rio-whatley, plus CodeRabbit. Note that Colonel-Sandvich's reviews are signed "Generated by Claude Code" and cite the repo's `testing-standards` and accessibility skills, so they are applying the repo's own written rules. Whatever the builder's reviewer misses, these reviews find.
+
+### 1a. Tests that cannot fail, or whose name overclaims (about 9 PRs)
+
+- SLM-1746 #2172, EMChadwick: "This `Back` assertion can't fail here: `changeable()` has a single quote, so there's no back arrow regardless" and "the surface-flip specs cover a path production can't reach yet".
+- SLM-1717 #2236: "the test name says ... 'even when the contractor may not see it yet', but nothing pins that precondition".
+- SLM-1886 #2284: "`->not->toBe($status->id)` also passes if `status_id` ends up null".
+- SLM-1893 #2251: "calls `unassignChunk()` outside a transaction, so the `lockForUpdate()` does nothing here ... the name reads as if it covers the race".
+- SLM-1559 #2169: JobHeader test "would pass if the button disappeared" (CodeRabbit raised it too); manual `isMobileWidth` reset that never runs when an assertion fails; asserting `modelValue` instead of the dialog.
+- SLM-1677 #2177: "`...?.className).not.toContain('hidden')` always passes now"; spec asserts class strings for a layout the mobile branch never shows.
+- SLM-1879 #2287: "Test asserts SQL text" (Colonel asked for a behavioural test).
+- SLM-1380 #2237: ordering test had no media-only row (CodeRabbit). SLM-1837 #2243: snapshot cannot detect a gap (CodeRabbit).
+- Also in learnings.md already: PR #2288 (lazy-prop test).
+
+Rules that should have caught it: spp-baseline section 3 "Every assertion must be able to fail ... name the test that fails when it is deleted"; spp-reviewer item 3 does the same. Both are mental exercises, and the reviewer is read-only so it cannot run anything. The reviewer did catch "this test cannot fail" on SLM-1893 before the PR; the builder fixed it, and a human still found two more of the same kind. So the check works when applied and is applied unevenly.
+
+### 1b. Duplicating or bypassing something that already exists (about 8 PRs)
+
+- SLM-1677: `SegmentedTabList` button classes "copied from `SegmentedControl.vue`, so the two segmented looks can drift" (EMChadwick).
+- SLM-1784 #36869: `<dl v-pre>` block and attachments mapping "copied from `unmatched/show.blade.php`" (rio-whatley).
+- SLM-1860 #37128 (learnings.md): third copy of the system-admin gate instead of delegating to `system.admin`.
+- SLM-1827 #2208: "The same refusal now has two messages" (`ReferralContextSyncService::jobFor`).
+- SLM-1876 #2302: "Any reason to drop `->inStage(...)` from #2304? It is the same `whereIn` subquery"; and it constrained the plain `users` relation (Colonel asked for a named `organisationAdmins()` relation).
+- SLM-1886 #2284: `forReferrals()` introduced but `BackfillReferralInstructedAtCommand` "still hand-rolls `->where('subject_type', ...)`. That file isn't in this diff". The reviewer's "diff only" scope cannot see this.
+- SLM-1559: QuoteSent worked around two gaps in JobScreen instead of fixing JobScreen (Colonel's first review).
+- SLM-1542: moved overlay ownership into three stages because the ticket said so (learnings.md PR #2168).
+
+Rules: baseline section 1 ("find the sibling") and "No new DTO, method or class when an existing one fits". The misses are all of two kinds: (i) after adding a helper or scope, nobody greps for the hand-rolled copies elsewhere; (ii) before inlining a query, nobody checks whether a sibling PR already added a scope for it.
+
+### 1c. Docs, skills, PR descriptions and replies that do not match the code (about 10 PRs)
+
+- SLM-1798 #2184: skill still said "An entry with no `subject_key` never waits" after the reply said it was dropped (see section 3).
+- SLM-1799 #2231: skill said Sentry is the only alert and "six-hour retry window" attributed to the wrong class (CodeRabbit).
+- SLM-1808 #2235: skill note said `completion/` holds components "both layouts render"; `ReportRow` is mobile-only (EMChadwick).
+- SLM-1560 #2207: skill example `(ActiveMobile)` was deleted but the file still exists (EMChadwick). learnings.md has this rule for PR #2171 already; it recurred four days later.
+- SLM-1478 #36776: description "slightly overstates the photo part".
+- SLM-1900/1860 #37128: title and description said 0.12, `composer.json` and the lock said 0.10.
+- SLM-1677: description's `md:block` reasoning "doesn't hold". SLM-1746: description claim "no Back button" was already true on develop.
+- SLM-1639/1784: "The 30 days is fixed (`SETTLED_DAYS`)" in `DataRetention/CLAUDE.md` became incomplete (CodeRabbit and rio-whatley).
+- SLM-1784 #36963: Elliot, "this pr desc is poor ... cover a networked failed submisson from what?"
+
+Rule that should have caught it: learnings.md PR #37233, "check each claim in the description against the code". It is in learnings.md only; it is not in spp-baseline or spp-builder, so it is not loaded.
+
+### 1d. Background jobs and external services (SLM-1427, plus 5 smaller)
+
+CodeRabbit raised 14 distinct issues across the two rounds on `GenerateVideoCaptionsJob` (#2245/#2246): job timeout vs queue `retry_after`; cleanup of temp copies on FAILED and after partial failure; stable transcription identity across retries; `.mov` not accepted by Transcribe; no-speech completion; no HTTP timeouts on the AWS clients; unique lock; row trashed mid-run; `.env.example`. The builder's second spp-reviewer round found four blocking issues of the same kind. Smaller echoes: SLM-1798 (`SendEventToStreetJob` lost backoff/tries and loops on the street worker; Codecov red at 94% vs 97.5%), SLM-1879 (migration not safe to retry after partial success; `lock_wait_timeout`), SLM-1783/1784 (race between `failed()` and the stamp), SLM-1893 (chunk re-check under lock).
+
+Rules: baseline Laravel line "Jobs: pass the model ... timeouts ... handle unique-key races" and "HTTP calls: Http::timeout(10)". Too terse to enforce; there is no checklist for a new queued job that talks to an external service.
+
+### 1e. Smaller recurring items
+
+- Unqualified columns in new scopes (CodeRabbit): SLM-1872 (`stage`), SLM-1896 (`in_setup_mode`, in both scopes). No rule exists. Native return types on new closures (SLM-1872), typed route argument (SLM-1886).
+- Perf work without a measurement: SLM-1872 #2303, Colonel: "I'd leave `open()` and `lost()` as they were, or show a measured win first ... The admin page's plan doesn't change"; "Cache needed? What is the query time for this in New Relic?" (twice). Elliot himself: "why did we extract this one ... if its only used once i see no gain / nah id keep it as it was". The same human reviewer finding appeared twice: spp-reviewer flagged `Referral::withoutGlobalScopes()` dropping soft-deletes in the filter; the builder fixed it; Colonel then found the same defect on `Invite::withoutGlobalScopes()` two lines away (class fixed, not the instance).
+- CodeRabbit asking for a 390px visual check because the description said "pending" at open: SLM-1540, 1542, 1559, 1560, 1746.
+- Codecov patch gap flagged by a human, not acted on by the builder: SLM-1798 (`StreetEventTransport` 84.6%, `NoSnapshotTransport` 4 lines). The Checks text says "read Codecov's comment once and add tests".
+- Stray lint nits found by a reviewer: SLM-1830 (blank lines left after deleting tests).
+
+## 2. Rework signals
+
+| Signal | Count / examples |
+|---|---|
+| "3 review rounds and still not clean" | 7 tickets: SLM-1559, 1783, 1746, 1542, 1784, 1798, 1547. Mostly reviewers arriving one after another (CodeRabbit, then Colonel, then EMChadwick/rio) rather than one reviewer bouncing it. |
+| Merge-conflict hand-offs | About 17 of 50 tickets. Worst: SLM-1560 (4), 1746 (4), 1677 (3), 1798, 1860, 1542, 1784 (2 each). Concentrated in the responsive-stage refactor family (1540, 1542, 1545, 1547, 1558, 1559, 1560, 1677, 1746, 1808) that all touch `JobScreen` / `ContractorReferralScreen`. |
+| Stack conflicts after a squash-merge of the base | SLM-1427 (#2246 stuck `blocked` after #2245 squash-merged), SLM-1784 (#36869 after #36846), SLM-1900 (#37132 after #37128), 1542 on 1540. |
+| Red CI jobs seen at some point | 19 of 50 tickets. By job: test-php-feature 4, lint-js 4, test-php-browser 4, test-php-integration 3, lint-js-style 3 (two were `shallow file has changed` infra), lint-phpstan 2, composer-audit 3 (SLM-1798, 1784, 682; develop advisories, not the PR's fault), lint-php-style 1, test-vitest 1. |
+| Infra re-runs | SLM-1478 and SLM-1639 (`fatal: shallow file has changed`), handled correctly. |
+| needs_you recorded | SLM-1427 1, SLM-1784 3, SLM-1746 2. SLM-1746's two are the same unresolvable "do a visual check" ask (MCP ENOENT) and kept the thread open, so Cycle Control reported "was not re-queued: 1 thread(s) are unresolved" five times. |
+| Changes requested | One: SLM-1784 #36869 (rio-whatley), a real correctness catch (`requestFailed` ignored `unmatched_at`). |
+| Force pushes | All with `--force-with-lease` (my "bare force" regex hits were `git push -u`). |
+| Scrapped and rebuilt | SLM-1806 (PR #2233 closed, rebuilt as #2241 in Phase 8 form), SLM-1803 (retitled from "[Street] Delivery page in the admin" to "[Package] Dashboard shell"), SLM-1799 (nuked, rebuilt 3 h later). |
+| PR size | SLM-1427's first SPP PR (#2245) was split after Elliot said "this pr is massive could we split break it down"; SLM-1798 #2184 is 29 files, +609/-798 (not split). The "count files at plan time" rule exists; it did not trigger for 1427 because that session started as a proof of concept. |
+
+## 3. Process problems in transcripts
+
+1. **Claimed done when it was not.** SLM-1798: thread reply "Dropped the sentence from the skill." Colonel's later approval: "The thread reply says it was dropped, but it is still there at 7d36409." Builder's follow-up: "the earlier edit had missed it". Also SLM-1542 handed over at 09:58 saying "A new CodeRabbit review body appeared on the PR; I haven't read it", which breaks the "read comments once more before human" rule. Two approval bodies with "minors, not blocking" (SLM-1746 `r:6055490763`, SLM-1559 `r:6055489032`) have no recorded action at all; SLM-1746's screenshots minor was never done.
+2. **Scripted edits instead of the Edit tool** (rule in spp-builder step 4): 384 matching Bash commands in 45 of 50 transcripts (regex may include a few reads; I sampled six, all genuine `s.replace` / `sed -i` edits). Highest: SLM-1427 46, SLM-1798 28, SLM-1784 24. `s.replace(old, new)` on a string that is not there writes the file unchanged and prints nothing.
+3. **`oxfmt` only.** See summary 3. SLM-1806 also hit an oxfmt vs ESLint disagreement on a Vue button ("oxfmt had reflowed the failing button, so my replace missed it").
+4. **Missing screenshots / evidence gate loophole.** `phase.sh` accepts `/pending:\s*environment fault:\s*\S{12,}/`. SLM-1746 and SLM-1808 passed the gate with "agent-browser MCP failed to connect: Executable not found in $PATH" (npx not on PATH). SLM-1806 succeeded with a dependency-free headless Chrome CDP script, so the "another route" step 4 is real but not done by default. SLM-1805 was told "Screenshots for the front end, please." SLM-1558 sent corrupt images. SLM-1559 ran the same screenshot command 10 times. SLM-1784 #36846 changed two Blade mail templates and said "Backend only, no UI change, so no screenshots".
+5. **Broken image links.** SLM-1803, SLM-1805, SLM-1806, SLM-1558 used `raw.githubusercontent.com` links that do not render for a private repo ("I'm struggling to see the screenshots on the PR. They're broken"). evidence-in-pr Route A is supposed to prevent this.
+6. **Waiting on CI that never reports.** laravel-delivery-guard has a `.circleci/config.yml`, but `gh pr checks` returns "no checks reported" on every package PR. SLM-1800 sat 30 minutes in an `until` loop that can only exit when a `ci/circleci` line exists; Harness check-in flagged it as possibly hung. Other builders hit the same (1801, 1803, 1804, 1805, 1797, 1910, 1916). These PRs merged with no CI at all, and the builders' "tests pass" is local only.
+7. **Sitting in `ci` with green checks:** SLM-944 and SLM-1427 (Cycle Control nudged: "CI is green but it never handed over"). The rule (from SLM-1428) exists; it still fired twice in 50.
+8. **Cross-repo handling.** 18 tickets needed a repo hop. SLM-1784: "`requeue.sh` read the wrong repo; running it from the Street worktree" (twice). `phase.sh` writes to the gitdir of the cwd, so the SPP `slm-NNNN` gitdir and the street/package gitdir disagree (11 tickets end with the registry-side phase different from the PR's real state, e.g. SLM-1879 and SLM-943 end at `ci`, SLM-1478 ends at `review`). `spp-plan.json` exists for 1 of 50 tickets (SLM-1803, lane fast); the Plan JSON section of spp-builder.md is effectively unused (confidence medium: files could have been removed).
+9. **Local environment.** 25 Nov about 10:10: disk full (117 MiB free of 460 GiB), Docker down; SLM-1542, 1784, 1677, 1797 could not run commands; Elliot: "we use orb stack can you fix it?", "fix docker then". 26 Nov: Mac slept, SLM-1804 and SLM-1805 each cut off three times and sat about 15 hours (SLM-1805 894 min wall clock). Exit 137: 4 occurrences (1808, 1803, 1830, 1802), none escalated, at least one coincident with a Cycle Control restart. "critically low on memory": none in tool results. Herd/443 style 500s: SLM-1560, 1542, 1540 (found and fixed by the builders).
+10. **Provider and scope guesses.** SLM-1427: "The worktree has no OpenAI key yet, so I'll need one from you" then Elliot "we dont use chat gpt we use claude or gemini". Later: "Where do captions come from? ... I almost feel like it should render in the video". SLM-1900: Elliot had to ask "What channel is this kicking out to?" four times before settling on Sentry only.
+11. **Permission-style questions** the Stop hook had to correct: SLM-1806 x2 (screenshots), SLM-1830 x2 (follow-up ticket). Only 8 such phrases in 50 transcripts, so the Nov 23 retro's fix is working.
+12. **Elliot's merge-queue instructions conflict with the hook.** SLM-1427 and SLM-1560: Elliot told builders to "remove the blocked label yourself ... apply the merge queue label ... If all else fails, just merge it yourself". `hook.mjs` denies `mergequeue` and `gh pr merge`; only `requeue.sh` may act. SLM-1560 ran `requeue.sh` 5 times and SLM-1746 5 times, each refused (CI pending, unresolved thread).
+
+## 4. Stack and phase issues
+
+- Registry bases were correct for all four stacked tickets (SLM-1900 on feature/slm-1860, 1896 on 1895, 1542 on 1540, 1784 on 1783). No wrong-base PR found.
+- The recurring problem is what happens after the base squash-merges. GitHub retargets the top PR to develop, but it still carries the base's pre-squash commits, so it conflicts. SLM-1784 handled it well (`git rebase --onto origin/develop <old base> HEAD`, "replaying only my three commits"). SLM-1427 needed Elliot to step in on #2246 ("#2246 was stuck on a conflict, not on comments"). The spp-builder text says only "rebase onto the base", which is the wrong command in this case.
+- SLM-1784: Elliot "we have duplicated migrations on both prs we might need to update the base on the top pr first?" The builder could not check because the disk was full; unverified whether duplicates existed. PR #36953 opened by someone else was correctly left alone.
+- SLM-1900 #37132 was based on `feature/slm-1860`, built in the Street repo, stacked on #37128 whose title/description said 0.12 vs 0.10 (see 1c).
+- SLM-1807 #2213/#2214: two PRs, one issue; one-line #2214 (+1/-0, 4 commits). Fine per the same-issue rule, but #2214 is a tiny tail PR.
+- `phase.sh human "<url1> <url2>"` for stacks worked (SLM-1427, 1784); the gate loops over URLs.
+
+## 5. Proposed changes
+
+Each item: where, what, evidence. Nothing applied.
+
+### P1. spp-builder.md, Checks: add `oxlint` on changed JS/TS/Vue and re-run after every fix push (impact high, effort tiny)
+
+Evidence: lint-js red on SLM-1542 (unused `makeReferral`), 1746 (unused `sheet`), 1559 (unused `beforeEach` import left by a CodeRabbit fix), 1830 (unused PHP imports after deleting tests). `oxfmt` does not flag unused symbols. `just npm exec -- oxlint <files>` is not matched by `FULL_CHECKS` in hook.mjs.
+
+Add to the "Run:" list in spp-builder.md and to spp-baseline "Gates are off" paragraph:
+
+```
+- `just npm exec -- oxlint --deny-warnings <changed .ts/.vue/.js files>` after `oxfmt`. It catches unused imports and variables, which is what CI's `lint-js` fails on after a review fix.
+- Run `oxfmt`, `oxlint` and `pint` again after every review-fix commit, not only before the first push. The commits that broke CI were the second and third ones (SLM-1542, 1559, 1746, 1830).
+```
+
+### P2. spp-baseline + spp-builder: a "revert and run" test check (impact high, effort small)
+
+Evidence: section 1a, about 9 PRs. The reviewer is read-only so the "name the line whose removal turns it red" step stays mental.
+
+Add to spp-builder step 5 (gates), before the commit:
+
+```
+For every new or changed test file, run it once against the base's version of the code under test and confirm it fails:
+`git stash push -- <production files you changed, not tests>`, `just test <the new test files>`, `git stash pop`.
+A new test that stays green without your change is a test that cannot fail: fix it before review.
+Skip only for a pure move, rename or deletion. This is the touched-test run, not a full check.
+```
+
+(Rio-whatley already praises this exact property in SLM-1717: "the tests fail without the change".)
+
+### P3. spp-reviewer.md: review the callers and siblings of what the diff adds or removes (impact high, effort small)
+
+Evidence: 1886 (`BackfillReferralInstructedAtCommand` outside the diff), 1876 (`inStage`), 1798/1808/1560/1799 (skills/docs), 1872 (same defect on the next line).
+
+Replace "Review the diff only; do not re-read files the diff does not touch unless a finding needs the context." with:
+
+```
+Review the diff, plus these greps over files it does not touch:
+- every method, scope, helper, constant or component the diff adds: grep for the hand-rolled version it replaces (`getMorphClass()`, the same `whereIn` subquery, copied class strings, the same message text) and for an existing scope that already does it;
+- every name the diff deletes or renames: grep `.claude/skills`, `docs/`, CLAUDE.md files and tests for it (skill examples go stale);
+- when the diff fixes a finding of one kind (a dropped global scope, a missing qualifyColumn), grep the same file and its siblings for the same kind.
+```
+
+### P4. spp-baseline: promote four rules from learnings.md and the evidence above (impact medium-high, effort small)
+
+Add under "Laravel":
+
+```
+- A scope or query helper qualifies its columns (`$query->qualifyColumn('stage')`), and new closures get native return types. A joined caller otherwise gets an ambiguous column (SLM-1872, SLM-1896).
+- A performance refactor needs a measurement in the PR (query count, EXPLAIN, or a time). Without one, leave the code as it was. Do not extract a method that has one caller. (SLM-1872)
+- A new queued job that calls an external service: its timeout is below the supervisor's timeout and `retry_after`; the HTTP/SDK client has connect and request timeouts; every retry is idempotent (pass the identity in, check state before the remote call); temp files are removed on FAILED and in `failed()`; `ShouldBeUnique` ids include what makes a run distinct; a job tolerates its row being deleted; `.env.example` lists new keys; the no-result case (no speech, empty list) has a test. (SLM-1427)
+```
+
+Add under "Before opening the PR":
+
+```
+- Every factual claim in the PR description, in a skill or doc you edit, and in a reply ("dropped", "now covers", "no visual change") is checked against the file at the pushed head before you write it. After you reply "removed/dropped X" run `git grep` for X. (SLM-1798, 1478, 1900, 1808)
+- When you delete or rename something, `git grep` its name in `.claude/skills`, `docs`, CLAUDE.md and tests, and say you did.
+```
+
+### P5. spp-builder.md step 4: make scripted edits fail loudly (impact medium, effort small)
+
+Evidence: 384 scripted edits; SLM-1798's "the earlier edit had missed it".
+
+Either enforce in `hook.mjs` (deny `python3 - <<` / `sed -i` / `perl -pi` that write to a path under the worktree) or add to the agent: `After any scripted edit, run git diff --stat on the file; an edit that changed nothing is a failure. Prefer the Edit tool, which errors when the text is absent.`
+
+### P6. phase.sh evidence gate: stop accepting a missing tool as an environment fault (impact medium, effort small)
+
+Evidence: SLM-1746 #2172 and SLM-1808 #2235 merged with no screenshots; five PRs had CodeRabbit visual-check threads.
+
+1. In the `envFault` test in `phase.sh`, reject text matching `/ENOENT|not found in \$PATH|failed to connect|MCP/i` unless the line also says what second route was tried: `Screenshots pending: environment fault: <error>; tried <route>`.
+2. Ship a fallback `~/.claude/spp/shot.mjs` (headless Chrome over CDP, no dependencies, the script SLM-1806 wrote at 11-26 15:32) and mention it in spp-builder step 7 and in the "Local environment faults" step 4 list.
+3. Add `command -v npx agent-browser` to `env.sh` so a missing binary is fixed at start, not at hand-over.
+4. Reorder step 7: capture and upload the shots first, then run `gh pr create` with the shots already in the body. Today the PR opens with "pending" and CodeRabbit reviews that text.
+5. In evidence-in-pr Route A use `github.com/<org>/<repo>/blob/<sha>/<path>?raw=true` (what SLM-1803 switched to), never `raw.githubusercontent.com`, and have the builder `curl -I` one image with `gh api` auth and confirm 200 before hand-over.
+6. Treat `resources/views/mail/**` as visible: render the mail and attach it, or write `No visible change:`.
+
+### P7. spp-builder.md: no CI configured means do not wait (impact medium, effort tiny)
+
+Evidence: laravel-delivery-guard PRs #8-#16, #23, #24 (SLM-1800 waited 30 min, 1801 9 min, 8 more hit it).
+
+```
+If `gh pr checks <n>` still prints "no checks reported" 3 minutes after the push, stop the wait loop. In laravel-delivery-guard CI does not report to GitHub: run the package's full suite locally once (`vendor/bin/pest`, it is small; the "never a full run" rule is for SPP), say so in the hand-over, and run `phase.sh human`.
+```
+
+Also worth fixing at the source: the package's CircleCI project is not wired to GitHub. That is a one-time setup for Elliot, not an agent rule.
+
+### P8. spp-builder.md: pick the right command when a stacked base squash-merged (impact medium, effort tiny)
+
+```
+When the base PR of your stack has merged (squash), your PR still carries its old commits. Do not `git rebase origin/develop`. Run `git rebase --onto origin/develop <the old base branch tip you built on> HEAD` (find the tip with `git merge-base HEAD origin/<old base>` or `git reflog`), check `git log origin/develop..HEAD` lists only your commits, push with `--force-with-lease`, then `requeue.sh`.
+```
+
+And: "`requeue.sh`, `phase.sh` and `dismiss.sh` run from the worktree of the repo that owns the PR (the street or package worktree), never the SPP launch worktree." (SLM-1784 twice.)
+
+### P9. spp-builder.md Setup step 0: ask the product questions before building (impact medium, effort small)
+
+Evidence: SLM-1427 (provider, default-on, "where do captions come from"), 1784 (retention period), 1830 (retry button), 1900 (Slack channel), 1837 and 1708 (Elliot had to ask what the PR was for), 1872.
+
+```
+Before the plan, list in one batch (a) any vendor or provider the ticket names or implies: check which the repo or `~/code/street-infra` already uses and say so; (b) any default, retention period, threshold or channel the ticket leaves open and no skill or sibling settles; (c) one line on why the ticket exists, from its parent or linked PR. Ask Elliot all of it at once and carry on with the safest default while waiting. Never ask for a key or credential before checking the repo's existing provider.
+```
+
+And in the PR template: first line "Why: <one sentence from the ticket>" (SLM-1708, 1837, 1784 #36963).
+
+### P10. spp-builder.md: handover reads, approvals with minors, Codecov (impact medium, effort tiny)
+
+- An approval whose body lists "Minors, not blocking" is feedback: record each bullet (fixed, skipped with reason) with `comment.sh r:<id>`. Evidence: SLM-1746, SLM-1559 had no action on those bodies.
+- Before `phase.sh human`, run `gh pr view --json comments,reviews` and handle a CodeRabbit review body that arrived after the last push; never write "I haven't read it". Evidence: SLM-1542.
+- Read `codecov/patch`: if it is red, add the test before hand-over, not after Colonel points at it (SLM-1798).
+- After deleting or moving tests run `just pint` once more (SLM-1830).
+
+### P11. Cycle Control changes
+
+1. **Stop the notification loop** (impact medium, effort small): "you posted PR in Slack yourself" fires every cycle (SLM-1559 48x, 1784 42x, 1547 28x, 162 total); "still waiting on you" 18 per ticket on average. Notify once on entry, then on state change, back off exponentially, and drop the Slack-yourself nag once the Slack link is recorded.
+2. **Disk guard** (impact medium, effort small): like the memory guard, warn and stop starting new stacks when free space on the data volume is under about 15 GiB. The 25 Nov incident stopped four builders and Docker. Include the per-worktree compose volumes in the message so Elliot can choose what to remove (do not auto-prune).
+3. **Launch tickets in the repo that owns them** (impact medium, effort medium): 18 of 50 tickets were Street, package or infra work, started in an SPP worktree. The builder spends its first minutes finding that out and later `phase.sh`/`requeue.sh` run in the wrong repo. The title tags `[Street]` and `[Package]` are a usable hint; the Linear team/label may be better. Also have CC write the phase from whichever gitdir the PR lives in so the board stops showing `ci` for merged work.
+4. **Serialise or stack a ticket family that edits the same files** (impact medium, effort medium): the responsive-stage tickets produced 4 conflict hand-offs each on SLM-1560, 1746, 1677. When two open builders' branches touch the same files, start the second after the first merges, or stack it.
+5. **Do not start or restart a builder on a ticket whose design changed** (impact low-medium): SLM-1806 and SLM-1803 were built, nuked and rebuilt after the dashboard moved to the package; a "blocked by" ticket started while its blocker was still open (SLM-1806 title says "blocked by the ledger move").
+6. **"3 review rounds" counts distinct reviewers' arrivals** (impact low): 7 of 50 tickets flagged though most were CodeRabbit then one or two humans. Count rounds where the same item recurs, or where a thread was resolved and reopened.
+7. **No-CI repos** (impact low): when a repo has no `ci/circleci` check after N minutes, tell the builder to skip the wait (pairs with P7).
+8. **Allow the merge-queue step when Elliot asks** (impact low): the hook denies `mergequeue`/`gh pr merge`; Elliot told builders to do both on SLM-1427 and SLM-1806 and the builders worked around it. Either have `requeue.sh` accept an `--override` the Cycle Control UI sets when he asks, or stop saying it in chat.
+9. Keep-awake: SLM-1804/1805 were cut off three times each overnight. Check that keep-awake covers builders waiting on Docker or a human, not only running ones.
+
+## Ranked list (impact vs effort)
+
+| # | Change | Where | Impact | Effort |
+|---|---|---|---|---|
+| 1 | P1 oxlint + re-run after fix pushes | spp-builder Checks, spp-baseline | High | Tiny |
+| 2 | P2 revert-and-run the new tests | spp-builder step 5 | High | Small |
+| 3 | P3 reviewer greps siblings/callers/skills | spp-reviewer | High | Small |
+| 4 | P4 promote learnings (qualifyColumn, perf needs a measurement, job checklist, verify claims) | spp-baseline | Med-high | Small |
+| 5 | P6 evidence gate and screenshot order | phase.sh, spp-builder step 7, env.sh, shot.mjs | Medium | Small-medium |
+| 6 | P5 no silent scripted edits | hook.mjs or spp-builder | Medium | Small |
+| 7 | P11.1 notification backoff | Cycle Control | Medium | Small |
+| 8 | P8 squash-merged base command; run scripts from the owning repo | spp-builder | Medium | Tiny |
+| 9 | P9 product questions first, "Why:" line | spp-builder step 0 | Medium | Small |
+| 10 | P10 approvals-with-minors, Codecov, unread bodies | spp-builder | Medium | Tiny |
+| 11 | P7 no-CI wait | spp-builder, package CI setup | Medium | Tiny |
+| 12 | P11.3 launch in the owning repo | Cycle Control | Medium | Medium |
+| 13 | P11.2 disk guard | Cycle Control | Medium | Small |
+| 14 | P11.4 serialise same-file families | Cycle Control | Medium | Medium |
+| 15 | P11.5-9 rest | Cycle Control | Low | Various |
+
+## Confidence and limits
+
+- **High confidence:** review-item counts and quotes (from comments.json and GitHub), the missed skill sentence on SLM-1798, lint-js causes on 1542/1746/1559/1830 (builder's own messages), disk-full incident, the evidence-gate regex, 14 "not re-queued" events, notification counts, which PRs lack screenshots (checked bodies and changed files via `gh pr view`).
+- **Medium:** theme counts ("about 9", "about 8", "about 10") are my reading of 144 items, not an automated classification. 17 of 50 conflict hand-offs is from journal titles. 19 of 50 red CI is from "fail" lines in tool output and may miss runs polled outside the transcript. Scripted-edit count is a regex; six sampled were genuine.
+- **Low / not verified:** that silent `s.replace` caused the SLM-1798 miss (plausible, not shown); why SLM-1799 was nuked at 12:08 and rebuilt at 15:23; whether SLM-1784 really had duplicated migrations; whether `spp-plan.json` is deleted at finish (only 1 of 70 gitdirs has one); whether Elliot or the builder asked CodeRabbit-visual-check threads to resolve in 1540/1542/1559/1560 before merge (all show `unresolved: 0` at merge).
+- Not analysed: the Linear ticket text, the spp-reviewer's full findings versus human threads (checked for 5 tickets only), Slack, and the 12 MB launchd.log.
+- Window is a good week (all merged, none abandoned), so the "everything is fine" signals (memory, docker, comment loop) are measured on a calm sample. Retro of 23 Nov already fixed several things; its learnings (permission questions, memory handling) show up as fixed here.
