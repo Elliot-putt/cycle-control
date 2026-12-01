@@ -29,6 +29,8 @@ HTML_COMMENT = re.compile(r"<!--.*?-->", re.DOTALL)
 MAX_SEEN = 600
 MAX_ITEMS = 200
 FIRST_LOOK_FRESH_SECONDS = 24 * 3600
+# Feedback the builder has had this long without recording anything or resolving the thread was not acted on.
+ACK_SECONDS = 300
 INLINE_ONLY = re.compile(
     r"^(?=.{0,240}$)(?!.*\b(?:please|could|should|would|worth|before merge|must|needs?)\b).*\b(?:inline|below|in the threads?)\b",
     re.IGNORECASE | re.DOTALL,
@@ -64,6 +66,11 @@ def is_coderabbit(login: str) -> bool:
 def is_other_bot(login: str) -> bool:
     low = login.lower()
     return (low.endswith("[bot]") and not is_coderabbit(low)) or low in OTHER_BOTS
+
+
+def is_bot_login(login: str) -> bool:
+    """CodeRabbit, Codecov and the like: feedback no person wrote."""
+    return is_coderabbit(login) or is_other_bot(login)
 
 
 @dataclass(frozen=True)
@@ -199,10 +206,16 @@ def aviator_conflict(pr: dict[str, Any]) -> bool:
     labels = [n["name"] for n in (pr.get("labels") or {}).get("nodes", [])]
     if "blocked" not in labels:
         return False
-    return any(
-        "aviator" in _login(node).lower() and "conflict" in str(node.get("body", "")).lower()
-        for node in (pr.get("comments") or {}).get("nodes", [])
+    said = sorted(
+        (
+            node
+            for node in (pr.get("comments") or {}).get("nodes", [])
+            if "aviator" in _login(node).lower()
+        ),
+        key=lambda node: node.get("createdAt") or "",
     )
+    # Only what Aviator said last counts: an old conflict comment outlives the rebase that fixed it.
+    return bool(said) and "conflict" in str(said[-1].get("body", "")).lower()
 
 
 def conflict_prompt(number: int, base: str) -> str:
@@ -210,7 +223,24 @@ def conflict_prompt(number: int, base: str) -> str:
     return (
         f"PR #{number} has merge conflicts with {base}. Resolve them yourself now: rebase onto origin/{base} (never merge it in), "
         "keep the base's version and re-apply this PR's intent, run the touched tests, push with --force-with-lease, then run "
-        "~/.claude/spp/requeue.sh so Aviator re-queues it. Do not ask Elliot."
+        "~/.claude/spp/requeue.sh so Aviator re-queues it. Do not ask Elliot. "
+        f"The conflict is with {base}, the PR's own base, which for a stacked PR is the previous branch and not develop. "
+        f"Before you say it is resolved, check: `git merge-tree --write-tree HEAD origin/{base}` prints no CONFLICT line, "
+        f"and `gh pr view {number} --json mergeable` is no longer CONFLICTING (it can take a minute after the push)."
+    )
+
+
+def conflict_retry_prompt(number: int, base: str, head: str, attempt: int, limit: int) -> str:
+    """The follow-up when GitHub still reports the conflict after the builder said it was done."""
+    return (
+        f"PR #{number} is STILL conflicting with {base} on GitHub (head {head[:9]}); that is attempt {attempt} of {limit}. "
+        f"Your last fix did not work: either nothing was pushed, or it was rebased onto the wrong branch. "
+        f"The conflict is with `origin/{base}` (the PR's base), not develop. Do exactly this: `git fetch origin {base}`, "
+        f"then `git rebase origin/{base}`; if the base was rebased or force-pushed so the rebase replays its old commits, "
+        f"use `git rebase --onto origin/{base} <the old tip of {base} you built on, from git reflog> HEAD`. Resolve each file, "
+        f"`git merge-tree --write-tree HEAD origin/{base}` must print no CONFLICT line, run the touched tests, push with "
+        f"--force-with-lease, confirm `gh pr view {number} --json mergeable` stops saying CONFLICTING, then run "
+        "~/.claude/spp/requeue.sh. Do not tell me it is fixed until that check passes."
     )
 
 
@@ -240,6 +270,7 @@ def pr_state(pr: dict[str, Any]) -> dict[str, Any]:
         "open": pr["state"] == "OPEN",
         "merged": pr["state"] == "MERGED",
         "mergedAt": pr.get("mergedAt") or "",
+        "closedAt": pr.get("closedAt") or "",
         "head": pr.get("headRefOid", ""),
         "draft": bool(pr.get("isDraft")),
         "conflicting": pr.get("mergeable") == "CONFLICTING" or aviator_conflict(pr),
@@ -626,6 +657,42 @@ class CommentStore:
             if k in state["items"]
         ]
 
+    def unacted(
+        self,
+        key: str,
+        actions: dict[str, dict[str, str]],
+        now: float | None = None,
+        older_than: float = ACK_SECONDS,
+    ) -> list[str]:
+        """Delivered review items the builder has done nothing about: no recorded action, no decision of yours and
+        the thread still open on GitHub. A delivery can be lost (typed into a builder that was still loading)."""
+        state = self.pr(key)
+        now = time.time() if now is None else now
+        resolved = set(state.get("resolved_threads", []))
+        stale: list[str] = []
+        for item_key, item in state["items"].items():
+            delivered = float(item.get("delivered_at") or 0)
+            if (
+                delivered
+                and now - delivered > older_than
+                and item.get("kind") not in BUILDER_KINDS
+                and item_key not in actions
+                and not state["resolutions"].get(item_key)
+                and item.get("thread_id") not in resolved
+                and item_key in state["seen"]
+                and item_key not in state["pending"]
+            ):
+                stale.append(item_key)
+        return stale
+
+    def requeue(self, key: str, item_keys: list[str]) -> None:
+        """Send these again: back to pending, no longer counted as delivered."""
+        state = self.pr(key)
+        for item_key in item_keys:
+            if item_key in state["items"]:
+                state["items"][item_key]["delivered_at"] = 0
+        state["pending"] = list(dict.fromkeys([*state["pending"], *item_keys]))
+
     def set_state(self, key: str, state: dict[str, Any]) -> None:
         self.pr(key)["state"] = state
 
@@ -766,7 +833,7 @@ def review_stage(
     if state.get("conflicting"):
         base = state.get("base") or "the base branch"
         return {
-            "tone": "need",
+            "tone": "work",
             "headline": f"Merge conflicts with {base}",
             "next": "Aviator cannot merge it until they are resolved. The builder resolves them and re-queues the PR.",
         }
@@ -791,14 +858,16 @@ def review_stage(
     if blocking:
         who = ", ".join("@" + b for b in blocking)
         approvers = state.get("approvers", [])
+        # Every comment is already answered (the branches above catch the rest): this is a fact about the
+        # reviewer, not a job for you.
         return {
-            "tone": "need",
+            "tone": "wait",
             "headline": f"Changes requested by {who}",
             "next": (
-                f"{', '.join('@' + a for a in approvers)} approved. Once {who}'s comments are addressed, "
-                "the builder dismisses the request so the approval can merge."
+                f"{', '.join('@' + a for a in approvers)} approved. The comments are addressed; the builder "
+                f"dismisses {who}'s request so the approval can merge. Nothing for you to do."
                 if approvers
-                else "The builder picks the comments up on the next check."
+                else f"The comments are addressed. Waiting for {who} to look again; nothing for you to do."
             ),
         }
     if unresolved:
@@ -810,7 +879,7 @@ def review_stage(
     reruns = int(state.get("ciReruns") or 0)
     if ci == "failure":
         return {
-            "tone": "need",
+            "tone": "work",
             "headline": "CI is failing",
             "next": (
                 f"Re-run {reruns} time{'s' if reruns != 1 else ''} after an infrastructure failure. The builder looks at it now."
@@ -837,7 +906,7 @@ def review_stage(
                 "next": "Out for review. Aviator merges it once it is approved and green.",
             }
         return {
-            "tone": "need",
+            "tone": "review",
             "headline": "Ready for your review",
             "next": "Approve to add it to the merge queue, or request changes.",
         }
@@ -851,7 +920,7 @@ def review_stage(
         if requeue and requeue.get("status") == "refused":
             why = "; ".join(requeue.get("reasons") or []) or "a check failed"
             return {
-                "tone": "need",
+                "tone": "work",
                 "headline": "Blocked by Aviator, re-queue refused",
                 "next": f"Not re-queued: {why}.",
             }
@@ -921,6 +990,7 @@ def comments_view(
                 },
                 "state": state,
                 "foundAt": float(item.get("found_at") or 0),
+                "deliveredAt": float(item.get("delivered_at") or 0),
                 "reply": clean_draft(reply),
                 "options": builder_options(reply)
                 if item.get("kind") in BUILDER_KINDS and state == "needs_you"
@@ -965,6 +1035,14 @@ def comments_view(
             if r["state"] in ("fixed", "replied", "skipped", "posted", "answered")
         ),
         "needsYou": sum(1 for r in relevant if r["state"] == "needs_you"),
+        "stalled": sum(
+            1
+            for r in relevant
+            if r["state"] == "delivered"
+            and r["kind"] not in BUILDER_KINDS
+            and r["deliveredAt"]
+            and time.time() - r["deliveredAt"] > ACK_SECONDS
+        ),
         "waiting": sum(1 for r in relevant if r["state"] in ("queued", "delivered")),
         "heldSince": min(
             (r["foundAt"] for r in relevant if r["state"] == "queued" and r["foundAt"]), default=0

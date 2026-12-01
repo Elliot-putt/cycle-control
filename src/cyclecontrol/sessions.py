@@ -13,7 +13,7 @@ import time
 from dataclasses import asdict, dataclass, field
 from pathlib import Path
 
-from cyclecontrol import journal, locks
+from cyclecontrol import journal, locks, stackctl
 from cyclecontrol.activity import (
     TranscriptReader,
     newest_transcript,
@@ -22,6 +22,7 @@ from cyclecontrol.activity import (
     write_demo_transcript,
 )
 from cyclecontrol.busy import WATCHER
+from cyclecontrol.comments import REPO_MERGE_LABELS
 from cyclecontrol.config import Settings, TeamConfig
 from cyclecontrol.models import Health, Issue, Mode, Progress
 from cyclecontrol.progress import progress_stamp, read_progress
@@ -101,6 +102,13 @@ RESUME_NOTE = (
 )
 
 
+def with_stack_note(note: str, stack: str) -> str:
+    """Tell a waking builder its Docker stack was stopped while it slept and how to start it, if it has one."""
+    if not stack:
+        return note
+    return (note or RESUME_NOTE) + stackctl.STACK_NOTE.format(stack=stack)
+
+
 def resume_choice(worktree: Path, resume: bool, resume_id: str) -> tuple[bool, str, bool]:
     """Resume only when there is a conversation to resume. Returns (resume, resume_id, conversation_lost)."""
     if not resume or resume_id:
@@ -174,6 +182,20 @@ def drop_truncated(links: list[str]) -> list[str]:
     return [u for u in links if not any(o != u and o.startswith(u) for o in links)]
 
 
+def is_subsequence(short: str, full: str) -> bool:
+    letters = iter(full)
+    return all(ch in letters for ch in short)
+
+
+def prefer_recorded(scraped: list[str], recorded: list[str]) -> list[str]:
+    """Drop a scraped link that is a garbled copy of a recorded one.
+
+    The terminal screen can lose letters (AgentSftware/street-prtner-platform), so a scraped link with the
+    same PR number as a recorded one, but a different repo, is the recorded link misread."""
+    numbers = {u.rsplit("/", 1)[1]: u for u in recorded}
+    return [u for u in scraped if numbers.get(u.rsplit("/", 1)[1], u) == u]
+
+
 @dataclass
 class Session:
     issue: Issue
@@ -197,6 +219,7 @@ class Session:
     conflict_key: tuple = ()
     transcript_home: Path | None = None
     asleep: bool = False
+    stack: str = ""
     finished: bool = False
     finished_at: float = 0.0
     nudged_at: float = 0.0
@@ -254,17 +277,46 @@ class Session:
         links = self.pr_urls_from_chat()
         return links[-1] if links else ""
 
+    def _known_repos(self) -> set[str]:
+        repos = set(REPO_MERGE_LABELS)
+        try:
+            out = subprocess.run(
+                ["git", "--git-dir", str(self.git_dir), "config", "--get", "remote.origin.url"],
+                capture_output=True,
+                text=True,
+                timeout=5,
+                check=False,
+            ).stdout.strip()
+        except (OSError, subprocess.SubprocessError):
+            out = ""
+        match = re.search(r"github\.com[:/]([\w.-]+/[\w.-]+?)(?:\.git)?$", out)
+        if match:
+            repos.add(match.group(1))
+        for url in self.labelled:
+            match = re.match(r"https://github\.com/([\w.-]+/[\w.-]+)/pull/", url)
+            if match:
+                repos.add(match.group(1))
+        return repos
+
+    def _garbled(self, url: str) -> bool:
+        """The terminal can drop letters from a link (AgentSftware/street-prtner-platform): a repo that is
+        a known repo with letters missing is that repo misread, not another repo."""
+        match = re.match(r"https://github\.com/([\w.-]+/[\w.-]+)/pull/", url)
+        if not match or match.group(1) in (known := self._known_repos()):
+            return False
+        return any(is_subsequence(match.group(1), repo) for repo in known)
+
     def pr_urls_from_chat(self) -> list[str]:
         """Every distinct PR link the builder printed, in the order it first printed them: a stack prints several."""
         text = screen_text(self.pty.tail())
-        links = list(dict.fromkeys(PR_LINK.findall(text)))
+        links = [u for u in dict.fromkeys(PR_LINK.findall(text)) if not self._garbled(u)]
         # A link the terminal wrapped mid-number reads as a prefix of the real one (pull/36 for pull/36269).
         return drop_truncated(links)
 
     def pr_urls(self) -> list[str]:
-        links = self.pr_urls_from_chat()
-        recorded = [u for u in PR_LINK.findall(self.progress().pr_url) if u not in links]
-        return drop_truncated(links + recorded)
+        recorded = PR_LINK.findall(self.progress().pr_url)
+        links = prefer_recorded(self.pr_urls_from_chat(), recorded)
+        return drop_truncated(links + [u for u in recorded if u not in links])
 
     def live_activity(self) -> str:
         if not self.pty.is_alive():
@@ -300,6 +352,7 @@ class Session:
             "url": self.issue.url,
             "mode": self.mode,
             "health": self.health(waiting_after),
+            "idleSeconds": int(time.time() - self.pty.last_output),
             "outcome": self.outcome(waiting_after),
             "activity": self.live_activity(),
             "phase": progress.phase,
@@ -353,6 +406,7 @@ def flags_of(session: Session) -> dict:
         "approved": session.approved,
         "finished": session.finished,
         "finishedAt": session.finished_at,
+        "stack": session.stack,
         "memoryKillHandled": session.memory_kill_handled,
         "memoryNudges": session.memory_nudges,
         "memoryNudgePhase": session.memory_nudge_phase,
@@ -428,10 +482,22 @@ class SessionManager:
         """Every builder with a claude process, whatever its phase."""
         return [s for s in self.all() if s.pty.is_alive()]
 
-    def slot_free(self) -> bool:
+    def reviewing(self) -> list[Session]:
+        """Live builders that have handed the PR over: they only answer review comments and unblock the merge
+        queue, which is light work, so they do not take one of the working slots."""
+        return [s for s in self.live() if s.progress().phase == "human"]
+
+    def is_review_builder(self, issue_id: str) -> bool:
+        session = self._sessions.get(issue_id)
+        return bool(session and session.progress().phase == "human")
+
+    def slot_free(self, review: bool = False) -> bool:
+        """A working slot, or for a builder that is only reviewing, room under the (separate) review ceiling."""
+        if review:
+            return len(self.reviewing()) < self._settings.max_review_builders
         return (
             len(self.counted()) < self._settings.max_builders
-            and len(self.live()) < self._settings.max_live_builders
+            and len(self.live()) - len(self.reviewing()) < self._settings.max_live_builders
         )
 
     def queued_ids(self) -> set[str]:
@@ -470,7 +536,7 @@ class SessionManager:
         if issue.assignee and not issue.is_mine and not (force or resume or existing):
             raise NotYoursError(f"{issue.id} is assigned to {issue.assignee}.")
         team = self._team(issue)
-        if self.slot_free():
+        if self.slot_free(review=resume and self.is_review_builder(issue.id)):
             self.start(
                 issue,
                 mode,
@@ -514,8 +580,20 @@ class SessionManager:
         """Start queued builders while slots are free."""
         started: list[str] = []
         changed = False
-        while self._queue and self.slot_free():
-            entry = self._queue.pop(0)
+        while self._queue:
+            index = next(
+                (
+                    i
+                    for i, e in enumerate(self._queue)
+                    if self.slot_free(
+                        review=bool(e.get("resume")) and self.is_review_builder(e["issue"]["id"])
+                    )
+                ),
+                None,
+            )
+            if index is None:
+                break
+            entry = self._queue.pop(index)
             changed = True
             issue = Issue.from_dict(entry["issue"])
             try:
@@ -560,6 +638,9 @@ class SessionManager:
         worktree = ensure_worktree(team, issue, base)
         resume, resume_id, lost = resume_choice(worktree, resume, resume_id)
         resume_note = prompt if resume else ""
+        if resume and self._settings.sleep_stacks and not self._settings.demo:
+            known_stack = (existing.stack if existing else "") or (flags or {}).get("stack", "")
+            resume_note = with_stack_note(resume_note, known_stack)
         prompt = prompt or builder_prompt(issue, worktree, mode, base)
         if lost:
             logger.warning("No conversation to resume for %s; starting fresh", issue.id)
@@ -587,9 +668,13 @@ class SessionManager:
             base_sha=remote_sha(team.repo_path, base),
         )
         self._apply_flags(session, flags)
+        if not session.stack and existing:
+            session.stack = existing.stack
         self._write_base(session)
         self._sessions[issue.id] = session
         self.errors.pop(issue.id, None)
+        if resume:
+            self._revive_stack(session)
         self._persist()
         return session
 
@@ -603,6 +688,7 @@ class SessionManager:
         session.slack_links = {str(k): str(v) for k, v in flags.get("slackLinks", {}).items()}
         session.approved = bool(flags.get("approved"))
         session.finished = bool(flags.get("finished"))
+        session.stack = str(flags.get("stack") or "")
         session.finished_at = float(flags.get("finishedAt") or 0)
         session.memory_kill_handled = str(flags.get("memoryKillHandled") or "")
         session.memory_nudges = int(flags.get("memoryNudges") or 0)
@@ -720,6 +806,37 @@ class SessionManager:
         session.pty = SleepingPty()
         session.asleep = True
         session._reader = None
+        self._park_stack(session)
+
+    def _park_stack(self, session: Session) -> None:
+        """Stop the builder's Docker stack in the background so its memory is freed while it sleeps."""
+        if not self._settings.sleep_stacks or self._settings.demo:
+            return
+
+        def work() -> None:
+            try:
+                if not session.stack:
+                    session.stack = stackctl.find_stack(session.worktree)
+                    if session.stack:
+                        self._persist()
+                if session.stack:
+                    stackctl.stop_stack(session.stack)
+            except Exception:
+                logger.exception("Could not stop the docker stack for %s", session.issue.id)
+
+        threading.Thread(target=work, name=f"park-{session.issue.id}", daemon=True).start()
+
+    def _revive_stack(self, session: Session) -> None:
+        if not session.stack or not self._settings.sleep_stacks or self._settings.demo:
+            return
+
+        def work() -> None:
+            try:
+                stackctl.start_stack(session.stack)
+            except Exception:
+                logger.exception("Could not start the docker stack for %s", session.issue.id)
+
+        threading.Thread(target=work, name=f"revive-{session.issue.id}", daemon=True).start()
 
     def _register_saved(self, entry: dict, issue: Issue) -> None:
         """Register a saved builder without a process, so its lane, comments and Wake still work."""
@@ -856,6 +973,10 @@ class SessionManager:
         self._sessions.pop(issue_id, None)
         self.errors.pop(issue_id, None)
         self._persist()
+
+    def allow_restart(self, issue_id: str) -> None:
+        """You pressed Start on a ticket you nuked: that is a fresh decision, so lift the ban."""
+        self._nuked.discard(issue_id)
 
     def stop_all(self) -> None:
         for session in self.all():
@@ -1025,6 +1146,12 @@ class SessionManager:
 
 
 def notify(title: str, message: str) -> None:
+    """Record it in the journal and the app. No desktop popup: only `alert` interrupts."""
+    journal.note(title, message)
+
+
+def alert(title: str, message: str) -> None:
+    """A desktop popup, for the two things that need Elliot: a review comment to decide and a PR to approve."""
     journal.note(title, message)
     if os.environ.get("CYCLE_NO_NOTIFY"):
         return

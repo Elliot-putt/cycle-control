@@ -271,6 +271,9 @@ def rig(tmp_path, monkeypatch):
     settings = settings_for(tmp_path)
     manager = SessionManager(settings)
     session = add_session(manager, tmp_path, issue("ABC-12", team="ABC"))
+    session.started_at = (
+        0.0  # a builder that has been running a while; the rig's clock starts at 1000
+    )
     session.pty.sent = []
     session.pty.write = session.pty.sent.append
     monkeypatch.setattr(
@@ -738,7 +741,7 @@ def test_the_view_shows_clean_replies_links_and_who_is_being_picked_up(rig):
 def test_you_are_told_when_the_builder_picks_up_comments_and_once_per_item_that_needs_you(rig):
     watcher, _, session, fake, _, _ = rig
     notes = []
-    watcher._notify = lambda title, message: notes.append((title, message))
+    watcher._notify = watcher._alert = lambda title, message: notes.append((title, message))
     watcher.poll()
     fake.raw = pr(
         threads=[thread("T1", [c(1, "sam", "Rename")]), thread("T2", [c(2, "lee", "Add test")])]
@@ -1767,12 +1770,12 @@ def test_a_new_head_is_judged_ready_afresh(rig):
     assert notes == ["ABC-12 is ready to merge"] * 2
 
 
-def test_review_hand_offs_stop_after_three_rounds_and_tell_you_once(rig):
+def test_bot_feedback_stops_after_three_rounds_and_tells_you_once(rig):
     watcher, _, session, fake, _clock, _ = rig
     notes = []
     watcher._notify = lambda title, message: notes.append(title)
     watcher.poll()
-    fake.raw = pr(threads=[thread("T1", [c(1, "sam", "Rename this")])])
+    fake.raw = pr(threads=[thread("T1", [c(1, "coderabbitai", "Rename this")])])
     watcher.poll()
     session.pty.last_output = 0.0
     watcher._store.set_notified("rounds:o/abc#7", 3)
@@ -1781,6 +1784,30 @@ def test_review_hand_offs_stop_after_three_rounds_and_tell_you_once(rig):
     assert [n for n in notes if "3 review rounds" in n] == [
         "ABC-12 needs you: 3 review rounds and still not clean"
     ]
+    assert watcher.view(session)["roundsPaused"] is True
+
+
+def test_a_person_s_comment_is_never_held_back_by_the_round_cap(rig):
+    watcher, _, session, fake, _clock, _ = rig
+    watcher.poll()
+    fake.raw = pr(threads=[thread("T1", [c(1, "sam", "Rename this")])])
+    watcher.poll()
+    session.pty.last_output = 0.0
+    watcher._store.set_notified("rounds:o/abc#7", 3)
+    assert watcher.tick() == ["ABC-12"] and session.pty.sent
+    assert watcher.view(session)["roundsPaused"] is False
+
+
+def test_a_builder_that_reads_as_busy_but_has_been_silent_is_still_sent_its_feedback(rig):
+    watcher, _, session, fake, clock, _ = rig
+    watcher.poll()
+    fake.raw = pr(threads=[thread("T1", [c(1, "sam", "Rename this")])])
+    watcher.poll()
+    session.health = lambda waiting_after: "working"  # the phase file says it is mid-work
+    session.pty.last_output = clock["now"] - 5  # and it is printing now: genuinely busy
+    assert watcher.tick() == [] and session.pty.sent == []
+    session.pty.last_output = clock["now"] - 200  # silent for minutes: idle after all
+    assert watcher.tick() == ["ABC-12"] and session.pty.sent
 
 
 def test_a_closed_pr_by_someone_else_is_recorded_so_the_ticket_can_finish(rig):
@@ -1790,3 +1817,354 @@ def test_a_closed_pr_by_someone_else_is_recorded_so_the_ticket_can_finish(rig):
     watcher.poll()
     state = watcher._store.state_of("o/abc#7")
     assert state and state["open"] is False
+
+
+def _pr_with_aviator(*bodies, labels=("blocked",)):
+    return {
+        "labels": {"nodes": [{"name": n} for n in labels]},
+        "comments": {
+            "nodes": [
+                {
+                    "author": {"login": "aviator-app"},
+                    "createdAt": f"2026-11-25T10:{i:02d}:00Z",
+                    "body": body,
+                }
+                for i, body in enumerate(bodies)
+            ]
+        },
+    }
+
+
+def test_an_old_conflict_comment_does_not_keep_a_pr_conflicting():
+    from cyclecontrol.comments import aviator_conflict
+
+    conflict = "failed to merge: merge conflict detected, please resolve manually"
+    blocked = "failed to merge: blocked by Github, possibly missing approvals"
+    assert aviator_conflict(_pr_with_aviator(conflict))
+    assert not aviator_conflict(_pr_with_aviator(conflict, blocked))
+    assert aviator_conflict(_pr_with_aviator(blocked, conflict))
+    assert not aviator_conflict(_pr_with_aviator(conflict, labels=()))
+
+
+def test_a_teammates_pr_in_a_stack_is_dropped_and_not_added_back(rig):
+    watcher, _, session, fake, _, settings = rig
+    settings.github_login = "Owner"
+    team = watcher._team_of(session)
+    watcher.poll()
+    watcher._store.stacked[session.issue.id] = [8]
+    fake.raw = pr(author="sam")
+    assert watcher._poll_pr(session, team, 8, False) is False
+    assert watcher._store.stacked.get(session.issue.id, []) == []
+    session.pr_urls = lambda: [f"https://github.com/{team.github_repo}/pull/8"]
+    assert watcher._stacked(session, team) == []
+
+
+def test_a_closed_pr_from_a_scrapped_attempt_does_not_end_a_fresh_builder(rig):
+    from dataclasses import replace
+
+    watcher, _, session, fake, _, _ = rig
+    fresh = replace(session.progress(), phase="")
+    session.progress = lambda: fresh
+    watcher.poll()
+    fake.raw = pr(state="CLOSED")
+    watcher.poll()
+    assert session.pty.is_alive()
+    watcher.tick()
+    assert not session.finished
+
+
+def test_a_pr_closed_before_the_builder_started_does_not_end_it_even_with_a_stale_phase(rig):
+    from dataclasses import replace
+
+    watcher, _, session, fake, _, _ = rig
+    # The old attempt's progress file still says "human", so the phase alone cannot tell it is a new builder.
+    stale = replace(session.progress(), phase="human")
+    session.progress = lambda: stale
+    session.started_at = 2_000_000_000.0
+    fake.raw = {**pr(state="CLOSED"), "closedAt": "2020-01-01T00:00:00Z"}
+    watcher.poll()
+    watcher.tick()
+    assert not session.finished
+    session.started_at = 1_500_000_000.0
+    watcher.tick()
+    assert session.finished
+
+
+def test_closed_before_ignores_merged_and_unknown_times():
+    from cyclecontrol.commentwatch import closed_before
+
+    old = "2020-01-01T00:00:00Z"
+    assert closed_before({"open": False, "merged": False, "closedAt": old}, 2e9)
+    assert not closed_before({"open": False, "merged": True, "closedAt": old}, 2e9)
+    assert not closed_before({"open": False, "merged": False, "closedAt": ""}, 2e9)
+    assert not closed_before({"open": True, "closedAt": old}, 2e9)
+    assert not closed_before({"open": False, "merged": False, "closedAt": old}, 1e9)
+
+
+def test_a_fresh_start_forgets_the_old_attempts_pr_even_after_a_nuke(rig):
+    watcher, manager, session, _, _, _ = rig
+    watcher.poll()
+    assert watcher._store.peek("o/abc#7") is not None
+    manager._sessions.pop("ABC-12")
+    watcher.forget_prs("ABC-12", session.issue)
+    assert watcher._store.peek("o/abc#7") is None
+    assert "ABC-12" not in watcher._store.numbers
+
+
+def test_a_closed_pr_saved_without_a_close_time_is_read_once_more(rig):
+    watcher, _, _, fake, _, _ = rig
+    watcher.poll()
+    key = "o/abc#7"
+    watcher._store.set_state(key, {"open": False, "merged": False, "closedAt": ""})
+    fake.raw = {**pr(state="CLOSED"), "closedAt": "2020-01-01T00:00:00Z"}
+    watcher.poll()
+    assert watcher._store.state_of(key)["closedAt"] == "2020-01-01T00:00:00Z"
+
+
+def feedback_found(watcher, fake):
+    watcher.poll()
+    fake.raw = pr(threads=[thread("T1", [c(1, "sam", "Rename this")])])
+    assert watcher.poll() == ["ABC-12"]
+
+
+def test_a_builder_still_loading_is_not_sent_feedback_until_it_has_settled(rig):
+    watcher, _, session, fake, clock, _ = rig
+    feedback_found(watcher, fake)
+    session.started_at = clock["now"] - 3
+    session.pty.last_output = 0.0
+    assert watcher.tick() == [] and session.pty.sent == []
+    clock["now"] += 60
+    assert watcher.tick() == ["ABC-12"] and session.pty.sent
+
+
+def test_feedback_the_builder_never_acted_on_is_sent_again_then_escalated(rig):
+    watcher, _, session, fake, clock, _ = rig
+    feedback_found(watcher, fake)
+    key = "o/abc#7"
+    session.pty.last_output = 0.0
+    assert watcher.tick() == ["ABC-12"]
+    watcher._retry_unacted()
+    assert watcher._store.notified(f"redeliveries:{key}") is None  # not stale yet
+    for attempt in (1, 2, 3):
+        clock["now"] += 400
+        watcher._retry_unacted()
+        assert watcher._store.notified(f"redeliveries:{key}") == attempt
+        assert watcher.tick() == ["ABC-12"]
+    assert watcher._store.notified(f"rounds:{key}") == 1
+    clock["now"] += 400
+    watcher._retry_unacted()
+    assert watcher._store.notified(f"unacted-told:{key}") is True
+    assert watcher.view(session)["gaveUp"] is True
+    assert len(session.pty.sent) == 4
+
+
+def test_feedback_the_builder_acted_on_is_not_sent_again(rig):
+    watcher, _, session, fake, clock, _ = rig
+    feedback_found(watcher, fake)
+    session.pty.last_output = 0.0
+    assert watcher.tick() == ["ABC-12"]
+    (session.git_dir / "spp-comments.jsonl").write_text(
+        json.dumps({"id": "t:1", "action": "fixed", "reply": "done", "at": "2026-01-01T00:00:00"})
+        + "\n"
+    )
+    clock["now"] += 400
+    watcher._retry_unacted()
+    assert watcher._store.notified("redeliveries:o/abc#7") is None
+
+
+def test_only_a_comment_to_decide_and_a_pr_to_approve_pop_up_everything_else_is_journal_only(rig):
+    watcher, _, session, fake, _clock, _ = rig
+    popups, quiet = [], []
+    watcher._alert = lambda title, message: popups.append(title)
+    watcher._notify = lambda title, message: quiet.append(title)
+    watcher.poll()
+    fake.raw = pr(threads=[thread("T1", [c(1, "sam", "Rename")])])
+    watcher.poll()
+    session.pty.last_output = 0.0
+    watcher.tick()
+    assert "ABC-12 is picking up 1 review comment" in quiet and popups == []
+    (session.git_dir / "spp-comments.jsonl").write_text(
+        json.dumps({"id": "t:1", "action": "needs_you", "reply": "x"}) + "\n"
+    )
+    watcher.tick()
+    assert popups == ["ABC-12: a review comment needs you"]
+
+
+def test_a_pr_ready_for_you_to_approve_pops_up_once_per_head(rig, monkeypatch):
+    watcher, _, session, _fake, _, _ = rig
+    popups = []
+    watcher._alert = lambda title, message: popups.append(title)
+    watcher.poll()
+    key = "o/abc#7"
+    state = watcher._store.state_of(key)
+    monkeypatch.setattr(
+        session, "progress", lambda: type("P", (), {"phase": "human"})(), raising=False
+    )
+    watcher._store.set_state(
+        key, {**state, "open": True, "ci": "SUCCESS", "head": "aaa", "labels": []}
+    )
+    watcher._announce()
+    watcher._announce()
+    assert popups == ["ABC-12: PR ready for your review"]
+    watcher._store.set_state(key, {**watcher._store.state_of(key), "head": "bbb"})
+    watcher._announce()
+    assert len(popups) == 2
+    session.approved = True
+    watcher._store.set_state(key, {**watcher._store.state_of(key), "head": "ccc"})
+    watcher._announce()
+    assert len(popups) == 2
+
+
+def test_a_conflict_the_builder_called_fixed_but_github_still_reports_is_sent_again_then_escalated(
+    rig,
+):
+    watcher, manager, session, _fake, clock, _ = rig
+    key = "o/abc#7"
+    watcher.poll()
+    state = {
+        **watcher._store.state_of(key),
+        "open": True,
+        "conflicting": True,
+        "head": "h1",
+        "base": "feature/x",
+    }
+    watcher._store.set_state(key, state)
+    sent, quiet = [], []
+    watcher._notify = lambda title, message: quiet.append(title)
+    manager.wake = lambda issue_id, prompt="": sent.append(prompt) or "running"
+    watcher._store.set_notified(f"conflict-sent:{key}:h1", clock["now"])
+    watcher._store.set_notified(f"conflict-last:{key}", clock["now"])
+    watcher._retry_conflicts()
+    assert sent == []  # too soon
+    session.pty.last_output = 0.0
+    for attempt in (1, 2, 3):
+        clock["now"] += 700
+        watcher._retry_conflicts()
+        assert len(sent) == attempt
+    assert "STILL conflicting with feature/x" in sent[0] and "attempt 2 of 4" in sent[0]
+    clock["now"] += 700
+    watcher._retry_conflicts()
+    assert len(sent) == 3 and any("merge conflict is not getting fixed" in t for t in quiet)
+    assert watcher.view(session)["conflictStuck"] is True
+    watcher._store.set_state(key, {**state, "conflicting": False})
+    watcher._retry_conflicts()
+    assert watcher._store.notified(f"conflict-gaveup:{key}") is None
+
+
+def test_a_base_pr_s_review_goes_to_the_builder_that_opened_it_not_the_one_stacked_on_it(
+    rig, tmp_path, monkeypatch
+):
+    watcher, manager, base_builder, fake, _clock, _ = rig
+    stacked = add_session(manager, tmp_path, issue("ABC-13", team="ABC"))
+    stacked.started_at = 0.0
+    stacked.pty.sent = []
+    stacked.pty.write = stacked.pty.sent.append
+    feedback_found(watcher, fake)
+    watcher._store.numbers["ABC-13"] = 8
+    watcher._store.stacked["ABC-13"] = [7]
+    assert watcher.owner_elsewhere(stacked, "o/abc#7") == "ABC-12"
+    assert watcher.owner_elsewhere(base_builder, "o/abc#7") == ""
+    base_builder.pty.last_output = stacked.pty.last_output = 0.0
+    assert watcher.tick() == ["ABC-12"]
+    assert base_builder.pty.sent and stacked.pty.sent == []
+    view = watcher.view(stacked)
+    assert view["waiting"] == 0 and view["needsYou"] == 0
+    assert [p["owner"] for p in view["stack"]] == ["", "ABC-12"] or view["stack"][-1][
+        "owner"
+    ] == "ABC-12"
+
+
+def test_an_approved_pr_that_sits_behind_its_base_is_sent_back_to_its_builder_after_a_wait(rig):
+    watcher, manager, session, _fake, clock, _ = rig
+    watcher.poll()
+    key = "o/abc#7"
+    watcher._store.set_state(
+        key,
+        {
+            **watcher._store.state_of(key),
+            "open": True,
+            "approved": True,
+            "base": "feature/slm-9",
+            "failing": ["branch-up-to-date"],
+            "labels": ["mergequeue"],
+        },
+    )
+    sent = []
+    manager.wake = lambda issue_id, prompt="": sent.append((issue_id, prompt)) or "running"
+    session.pty.last_output = 0.0
+    watcher._unstick()
+    assert (
+        sent == [] and watcher.view(session)["stuck"]["who"] == "builder"
+    )  # noted, not yet acted on
+    clock["now"] += 700
+    watcher._unstick()
+    assert len(sent) == 1 and sent[0][0] == "ABC-12" and "origin/feature/slm-9" in sent[0][1]
+    clock["now"] += 100
+    watcher._unstick()
+    assert len(sent) == 1  # not again before the retry interval
+    quiet = []
+    watcher._notify = lambda title, message: quiet.append(title)
+    for _ in range(3):
+        clock["now"] += 1000
+        watcher._unstick()
+    assert len(sent) == 3 and any("still not merging" in t for t in quiet)
+
+
+def migrations_pr(watcher, repo, labels):
+    watcher.poll()
+    key = "o/abc#7"
+    watcher._store.set_state(
+        key,
+        {
+            **watcher._store.state_of(key),
+            "open": True,
+            "approved": True,
+            "failing": ["check-migrations-approved"],
+            "labels": labels,
+        },
+    )
+    return key
+
+
+def test_cycle_adds_approved_migrations_once_you_have_approved_a_street_pr_that_has_migrations(rig):
+    watcher, _, session, _fake, clock, _ = rig
+    added = []
+    watcher._add_label = lambda repo, number, label: added.append((repo, number, label))
+    migrations_pr(watcher, "AgentSoftware/street", ["DB Migration", "mergequeue"])
+    team = watcher._team_of(session)
+    # the rig's team is o/abc: pretend it is Street for this PR
+    street = type(team)(**{**team.__dict__, "github_repo": "AgentSoftware/street"})
+    watcher._team_of = lambda s: street
+    watcher._store.set_state("AgentSoftware/street#7", {**watcher._store.state_of("o/abc#7")})
+    watcher._store.numbers["ABC-12"] = 7
+    watcher._unstick()
+    assert added == []  # you have not approved it yet
+    session.approved = True
+    watcher._unstick()
+    assert added == [("AgentSoftware/street", 7, "Approved Migrations")]
+    watcher._unstick()
+    assert len(added) == 1  # not again while GitHub catches up
+    clock["now"] += 700
+    watcher._unstick()
+    assert len(added) == 2
+
+
+def test_the_migration_label_is_never_added_off_street_or_without_migrations(rig):
+    watcher, _, session, _fake, _clock, _ = rig
+    added = []
+    watcher._add_label = lambda repo, number, label: added.append(label)
+    session.approved = True
+    migrations_pr(watcher, "o/abc", ["DB Migration", "mergequeue"])  # not the street repo
+    watcher._unstick()
+    assert added == []
+    street = type(watcher._team_of(session))(
+        **{**watcher._team_of(session).__dict__, "github_repo": "AgentSoftware/street"}
+    )
+    watcher._team_of = lambda s: street
+    watcher._store.set_state(
+        "AgentSoftware/street#7",
+        {**watcher._store.state_of("o/abc#7"), "labels": ["mergequeue"]},
+    )  # street, but no DB Migration label
+    watcher._store.numbers["ABC-12"] = 7
+    watcher._unstick()
+    assert added == []

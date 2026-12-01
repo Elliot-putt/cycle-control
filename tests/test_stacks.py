@@ -146,3 +146,20 @@ def test_the_five_pr_stack_shape_without_any_hard_coded_names():
         ("ready", "other/parent-branch", ())
     ] * 3
     assert result["XYZ-105"] == ("blocked", "", ("XYZ-102", "XYZ-103", "XYZ-104"))
+
+
+def test_a_cancelled_blocker_does_not_hold_the_child():
+    c = child("ABC-13")
+    c = Issue(**{**c.__dict__, "blocked_by": (Blocker("ABC-11", "canceled"),)})
+    assert kinds(resolve_stack([c], {}, set(), set(), "main")) == {"ABC-13": ("ready", "main", ())}
+
+
+def test_a_duplicate_blocker_does_not_hold_the_child():
+    c = child("ABC-13")
+    c = Issue(**{**c.__dict__, "blocked_by": (Blocker("ABC-11", "duplicate"),)})
+    assert kinds(resolve_stack([c], {}, set(), set(), "main"))["ABC-13"][0] == "ready"
+
+
+def test_a_duplicate_issue_counts_as_cancelled():
+    c = child("ABC-14", status_type="duplicate")
+    assert c.is_cancelled and not c.is_open

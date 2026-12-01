@@ -37,7 +37,7 @@ fragment FamilyFields on Issue {
   parent { identifier }
   state { name type }
   assignee { id name }
-  inverseRelations(first: 8) { nodes { type issue { identifier state { type } } } }
+  inverseRelations(first: 25) { nodes { type issue { identifier state { type } } } }
 }
 """
 FAMILY_BATCH = 4
@@ -47,7 +47,7 @@ DASHBOARD_QUERY = (
 query Dashboard($team: String!) {
   viewer {
     id
-    assignedIssues(first: 100, filter: {state: {type: {nin: ["completed", "canceled"]}}}) {
+    assignedIssues(first: 100, filter: {state: {type: {nin: ["completed", "canceled", "duplicate"]}}}) {
       nodes { ...IssueFields }
     }
   }

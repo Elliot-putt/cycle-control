@@ -295,6 +295,14 @@ def test_review_stage_headline(state, needs, waiting, requeue, headline):
     assert review_stage(state, needs, waiting, requeue)["headline"] == headline
 
 
+def test_ready_for_review_is_its_own_tone_not_needs_you():
+    from cyclecontrol.comments import review_stage
+
+    assert review_stage(_state(approved=False), 0, 0, None)["tone"] == "review"
+    assert review_stage(_state(ci="FAILURE"), 0, 0, None)["tone"] == "work"  # the builder's job
+    assert review_stage(_state(), 1, 0, None)["tone"] == "need"  # only yours is amber
+
+
 def test_review_stage_is_empty_without_a_pr_state():
     from cyclecontrol.comments import review_stage
 
@@ -363,7 +371,8 @@ def test_changes_requested_alongside_an_approval_says_the_request_will_be_dismis
 
     stage = review_stage(_state(approved=False, blocking=["em"], approvers=["rio"]), 0, 0, None)
     assert stage["headline"] == "Changes requested by @em"
-    assert "@rio approved" in stage["next"] and "dismisses the request" in stage["next"]
+    assert "@rio approved" in stage["next"] and "dismisses @em's request" in stage["next"]
+    assert stage["tone"] == "wait" and "Nothing for you to do" in stage["next"]
     alone = review_stage(_state(approved=False, blocking=["em"], approvers=[]), 0, 0, None)
     assert "dismiss" not in alone["next"]
 
@@ -376,7 +385,7 @@ def test_a_merge_conflict_is_a_need_you_status_even_when_queued_and_approved():
     from cyclecontrol.comments import review_stage
 
     stage = review_stage(_conflicting(labels=["mergequeue"]), 0, 0, None)
-    assert stage["tone"] == "need" and stage["headline"] == "Merge conflicts with feature/pp-1052"
+    assert stage["tone"] == "work" and stage["headline"] == "Merge conflicts with feature/pp-1052"
 
 
 def test_a_conflicting_pr_is_neither_ready_to_merge_nor_a_requeue_candidate():
@@ -511,3 +520,32 @@ def test_the_street_merge_queue_label_counts_as_queued_everywhere():
     assert merge_label_for("AgentSoftware/street-partner-platform") == "mergequeue"
     assert merge_label_for("AgentSoftware/street-infra") == "", "no merge queue there"
     assert "" not in __import__("cyclecontrol.comments", fromlist=["MERGE_LABELS"]).MERGE_LABELS
+
+
+def test_amber_is_only_for_what_you_must_do():
+    """need = yours; review = your approval; work = a builder or Cycle is on it; wait = nothing to do yet."""
+    from cyclecontrol.comments import review_stage
+
+    changes_requested_and_answered = review_stage(
+        _state(approved=False, blocking=["rio"]), 0, 0, None
+    )
+    assert changes_requested_and_answered["tone"] == "wait"
+    assert (
+        "Nothing for you to do"
+        in review_stage(_state(approved=False, blocking=["rio"], approvers=["sam"]), 0, 0, None)[
+            "next"
+        ]
+        or "nothing for you to do" in changes_requested_and_answered["next"]
+    )
+    assert (
+        review_stage(_state(labels=["blocked"]), 0, 0, {"status": "refused", "reasons": ["x"]})[
+            "tone"
+        ]
+        == "work"
+    )
+    assert (
+        review_stage(_state(), 0, 0, None)["tone"] == "need"
+    )  # approved and ready: you add it to the queue
+    assert (
+        review_stage(_state(), 2, 0, None)["tone"] == "need"
+    )  # a comment waiting on your decision

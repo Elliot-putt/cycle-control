@@ -360,16 +360,43 @@ def test_resume_all_on_launch_resumes_every_saved_builder(tmp_path, monkeypatch)
     assert manager.restore() == ["PP-1"] and [i for i, _, _ in log] == ["PP-1"]
 
 
-def test_live_claude_processes_are_capped_whatever_their_phase(tmp_path, monkeypatch):
+def test_builders_only_reviewing_do_not_take_a_working_slot(tmp_path, monkeypatch):
     manager = SessionManager(settings_for(tmp_path, max_builders=3, max_live_builders=3))
+    started_log(manager, monkeypatch, tmp_path)
+    for n in (1, 2, 3):
+        add_session(manager, tmp_path, issue(f"PP-{n}"), phase="human")
+    assert manager.counted() == [] and len(manager.live()) == 3 and len(manager.reviewing()) == 3
+    assert manager.request_start(issue("PP-4"), "plan") == "started"
+
+
+def test_working_builders_are_still_capped_live(tmp_path, monkeypatch):
+    manager = SessionManager(settings_for(tmp_path, max_builders=9, max_live_builders=2))
+    started_log(manager, monkeypatch, tmp_path)
+    add_session(manager, tmp_path, issue("PP-1"), phase="execute")
+    add_session(manager, tmp_path, issue("PP-2"), phase="ci")
+    assert manager.request_start(issue("PP-3"), "plan") == "queued"
+    manager.stop("PP-1")
+    assert manager.drain() == ["PP-3"]
+
+
+def test_waking_a_reviewing_builder_is_not_queued_behind_working_ones(tmp_path, monkeypatch):
+    manager = SessionManager(settings_for(tmp_path, max_builders=1, max_live_builders=1))
+    log = started_log(manager, monkeypatch, tmp_path)
+    add_session(manager, tmp_path, issue("PP-1"), phase="execute")
+    asleep = add_session(manager, tmp_path, issue("PP-2"), phase="human", alive=False)
+    assert manager.request_start(asleep.issue, "plan", resume=True) == "started"
+    assert log == [("PP-2", "", True)]
+
+
+def test_the_review_ceiling_still_stops_a_pile_up(tmp_path, monkeypatch):
+    manager = SessionManager(settings_for(tmp_path, max_review_builders=2))
     started_log(manager, monkeypatch, tmp_path)
     add_session(manager, tmp_path, issue("PP-1"), phase="human")
     add_session(manager, tmp_path, issue("PP-2"), phase="human")
-    add_session(manager, tmp_path, issue("PP-3"), phase="human")
-    assert manager.counted() == [] and len(manager.live()) == 3
-    assert manager.request_start(issue("PP-4"), "plan") == "queued"
+    asleep = add_session(manager, tmp_path, issue("PP-3"), phase="human", alive=False)
+    assert manager.request_start(asleep.issue, "plan", resume=True) == "queued"
     manager.stop("PP-1")
-    assert manager.drain() == ["PP-4"]
+    assert manager.drain() == ["PP-3"]
 
 
 def test_an_idle_builder_at_the_human_phase_is_put_to_sleep_and_wake_resumes_its_conversation(
@@ -900,7 +927,8 @@ def test_a_pr_link_the_terminal_wrapped_mid_number_is_not_read_as_a_second_pr():
 
     base = "https://github.com/AgentSoftware/street/pull/"
     fake = SimpleNamespace(
-        pty=SimpleNamespace(tail=lambda: f"{base}36\n{base}36269 and {base}41".encode())
+        _garbled=lambda url: False,
+        pty=SimpleNamespace(tail=lambda: f"{base}36\n{base}36269 and {base}41".encode()),
     )
     assert sessions.Session.pr_urls_from_chat(fake) == [f"{base}36269", f"{base}41"]
 
@@ -941,3 +969,31 @@ def test_restore_keeps_a_builder_that_stays_locked_instead_of_dropping_it(tmp_pa
     assert manager.restore() == []
     kept = manager.get("PP-2")
     assert kept is not None and kept.asleep
+
+
+def test_a_scraped_link_with_dropped_letters_loses_to_the_recorded_one():
+    from cyclecontrol.sessions import prefer_recorded
+
+    good = "https://github.com/AgentSoftware/street-partner-platform/pull/2172"
+    bad = "https://github.com/AgentSftware/street-prtner-platform/pull/2172"
+    other = "https://github.com/AgentSoftware/street/pull/36645"
+    assert prefer_recorded([bad, other], [good]) == [other]
+    assert prefer_recorded([good], [good]) == [good]
+    assert prefer_recorded([bad], []) == [bad]
+
+
+def test_a_repo_with_letters_dropped_is_a_garbled_known_repo():
+    from cyclecontrol.sessions import is_subsequence
+
+    good = "AgentSoftware/street-partner-platform"
+    assert is_subsequence("AgentSftware/street-prtner-platform", good)
+    assert not is_subsequence("AgentSoftware/street-infra", good)
+
+
+def test_a_nuked_ticket_starts_again_once_you_press_start(tmp_path, monkeypatch):
+    manager = SessionManager(settings_for(tmp_path, max_builders=3))
+    started_log(manager, monkeypatch, tmp_path)
+    manager.nuke("PP-1")
+    assert manager.request_start(issue("PP-1"), "plan") == "nuked"
+    manager.allow_restart("PP-1")
+    assert manager.request_start(issue("PP-1"), "plan") == "started"

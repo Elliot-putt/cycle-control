@@ -507,3 +507,41 @@ def test_cancelled_issues_are_dropped_from_the_cycle_and_the_family():
     }
     merged = merge_family(issues, {"p": parent}, set())
     assert [i.id for i in merged] == ["SLM-1", "SLM-9", "SLM-4"]
+
+
+def test_a_sleep_during_a_slow_step_is_still_caught():
+    import asyncio
+
+    from cyclecontrol.server import CLOCK_JUMP_SECONDS, run_forever
+
+    wall = {"now": 1000.0}
+    mono = {"now": 0.0}
+    jumps = []
+
+    async def step():
+        if not jumps and wall["now"] == 1000.0:
+            wall["now"] += CLOCK_JUMP_SECONDS + 900  # the Mac slept inside the step
+
+    async def catch_up(away):
+        jumps.append(int(away))
+
+    async def run():
+        task = asyncio.create_task(
+            run_forever(
+                "watch",
+                step,
+                0.01,
+                after_jump=catch_up,
+                clock=lambda: wall["now"],
+                monotonic=lambda: mono["now"],
+            )
+        )
+        await asyncio.sleep(0.1)
+        task.cancel()
+        try:
+            await task
+        except asyncio.CancelledError:
+            pass
+
+    asyncio.run(run())
+    assert jumps and jumps[0] >= CLOCK_JUMP_SECONDS + 900 - 1

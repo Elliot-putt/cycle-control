@@ -35,6 +35,7 @@ from cyclecontrol.keepawake import KeepAwake
 from cyclecontrol.locks import BuilderLockedError
 from cyclecontrol.memwatch import CHECK_SECONDS as MEMORY_CHECK_SECONDS
 from cyclecontrol.memwatch import MemoryWatchdog
+from cyclecontrol.models import DISCARDED
 from cyclecontrol.nuke import Nuker
 from cyclecontrol.rebasewatch import RebaseWatcher
 from cyclecontrol.sessions import (
@@ -92,21 +93,25 @@ async def run_forever(
     delay_first: bool = False,
     after_jump: Callable[[float], Awaitable[None]] | None = None,
     clock: Callable[[], float] = time.time,
+    monotonic: Callable[[], float] = time.monotonic,
 ) -> None:
     """Run a step again and again. An error is logged and the loop carries on, so one bad tick never silences the app.
     When the wall clock jumps past the pause (the Mac slept), after_jump runs first with the seconds away."""
     if delay_first:
         await asyncio.sleep(seconds)
     while True:
+        # The monotonic clock stops while the Mac sleeps and the wall clock does not, so the gap
+        # between them over a whole round (step and pause) is the time asleep, even when the
+        # sleep struck in the middle of a slow step rather than during the pause.
+        began_wall, began_mono = clock(), monotonic()
         try:
             await step()
         except asyncio.CancelledError:
             raise
         except Exception:
             logger.exception("Background step %s failed; carrying on", name)
-        before = clock()
         await asyncio.sleep(seconds)
-        away = clock() - before - seconds
+        away = (clock() - began_wall) - (monotonic() - began_mono)
         if after_jump is not None and away > CLOCK_JUMP_SECONDS:
             try:
                 await after_jump(away)
@@ -158,7 +163,7 @@ class App:
                 "hasChildren": issue.has_children,
                 "teamKey": issue.team,
                 "blockedBy": [
-                    b.id for b in issue.blocked_by if b.status_type not in ("completed", "canceled")
+                    b.id for b in issue.blocked_by if b.status_type not in ("completed", *DISCARDED)
                 ],
                 **self._start_info(issue),
             }
@@ -177,7 +182,8 @@ class App:
             "queue": self.sessions.queue_view(),
             "maxBuilders": self.settings.max_builders,
             "slotsUsed": len(self.sessions.counted()),
-            "liveBuilders": len(self.sessions.live()),
+            "liveBuilders": len(self.sessions.live()) - len(self.sessions.reviewing()),
+            "reviewBuilders": len(self.sessions.reviewing()),
             "maxLiveBuilders": self.settings.max_live_builders,
             "queueErrors": self.sessions.errors,
             "nukes": self.nuker.view(),
@@ -188,6 +194,8 @@ class App:
     def _session_view(self, session, waiting_after: float) -> dict:
         view = session.summary(waiting_after)
         view["comments"] = self.comments.view(session)
+        if not session.progress().pr_url:
+            view["prUrl"] = self.comments.known_pr_url(session) or view["prUrl"]
         if view["comments"]["needsYou"] and view["outcome"] in ("working", "waiting"):
             view["outcome"] = "waiting"
         return view
@@ -296,8 +304,9 @@ class App:
             return web.json_response({"error": "Unknown issue."}, status=404)
         mode = "auto" if body.get("mode") == "auto" else "plan"
         resume = bool(body.get("resume"))
+        self.sessions.allow_restart(issue.id)
         if not resume:
-            self.comments.forget_prs(issue.id)
+            self.comments.forget_prs(issue.id, issue)
         try:
             outcome = await asyncio.to_thread(
                 self.sessions.request_start,
@@ -691,16 +700,14 @@ class App:
             self.awake.update(len(self.sessions.counted()))
             if self.settings.auto_comments:
                 await asyncio.to_thread(self.comments.tick)
-            fresh, reminders = self.sessions.check_waiting()
-            for session in fresh:
-                notify(f"{session.issue.id} is waiting on you", session.issue.title)
-            for session in reminders:
-                notify(f"{session.issue.id} is still waiting on you", session.issue.title)
+            # Waiting is shown on the cards; it is not worth a notification (or a journal line) every time.
+            self.sessions.check_waiting()
 
         async def catch_up_comments() -> None:
-            await comments_step(everything=True)
-            await asyncio.sleep(30)
-            await comments_step(everything=True)
+            # The network is often still down for a while after waking, so keep trying.
+            for pause in (0, 30, 60, 120):
+                await asyncio.sleep(pause)
+                await comments_step(everything=True)
 
         async def back_from_sleep(away: float) -> None:
             """A builder mid-response when the Mac slept is cut off; tell it to carry on before anything else,
@@ -733,11 +740,7 @@ class App:
                 logger.warning("Could not read the Slack channel: %s", failure)
                 return
             for session, url, _link in await asyncio.to_thread(self.sessions.mark_posted, found):
-                number = url.rsplit("/", 1)[-1]
-                notify(
-                    f"{session.issue.id}: you posted PR #{number} in Slack yourself",
-                    "Noted. Approve now only adds the merge-queue label.",
-                )
+                logger.info("%s: you posted %s in Slack yourself", session.issue.id, url)
 
         async def restore_sessions() -> None:
             try:

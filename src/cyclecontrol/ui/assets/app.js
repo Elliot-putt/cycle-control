@@ -133,10 +133,21 @@
     const held = heldFor > HELD_AFTER_SECONDS && outcomeOf(s) === "working";
     const pickup = c.waiting && !c.needsYou
       ? held
-        ? `<div class="chip held" data-comments="${esc(s.id)}" title="The builder is mid-work; the feedback goes in when it pauses">${c.waiting} review comment${c.waiting === 1 ? "" : "s"} held ${esc(ago(c.heldSince))} · builder busy</div>`
-        : `<div class="chip pickup" data-comments="${esc(s.id)}"><span class="pulse"></span>picking up ${c.waiting} review comment${c.waiting === 1 ? "" : "s"}</div>`
+        ? `<div class="chip dim" data-comments="${esc(s.id)}" title="The builder is mid-work; the feedback goes in when it pauses">${c.waiting} review comment${c.waiting === 1 ? "" : "s"} held ${esc(ago(c.heldSince))} · builder busy</div>`
+        : c.roundsPaused
+          ? `<div class="chip held" data-comments="${esc(s.id)}" title="Only bot comments are left and they keep coming back. Tell the builder to carry on, or dismiss them.">${c.waiting} bot comment${c.waiting === 1 ? "" : "s"} held after 3 review rounds · needs you</div>`
+          : c.gaveUp
+          ? `<div class="chip held" data-comments="${esc(s.id)}" title="It was sent the feedback several times and recorded nothing">${c.waiting} review comment${c.waiting === 1 ? "" : "s"} · builder is not acting on them</div>`
+          : c.stalled
+            ? `<div class="chip dim" data-comments="${esc(s.id)}" title="Sent, but nothing recorded yet. Cycle sends it again.">${c.stalled} comment${c.stalled === 1 ? "" : "s"} sent ${esc(ago(c.deliveredAt))} · no reply yet</div>`
+            : outcomeOf(s) === "sleeping"
+              ? `<div class="chip dim" data-comments="${esc(s.id)}">${c.waiting} review comment${c.waiting === 1 ? "" : "s"} · waiting for the builder to wake</div>`
+              : `<div class="chip pickup" data-comments="${esc(s.id)}"><span class="pulse"></span>picking up ${c.waiting} review comment${c.waiting === 1 ? "" : "s"}</div>`
       : "";
-    const poll = pollLine(c) ? `<div class="chip dim" data-comments="${esc(s.id)}" title="Click for details">${esc(pollLine(c))}</div>` : "";
+    const sat = c.stuck && c.stuck.since ? ` · sat ${ago(c.stuck.since)}` : "";
+    const stuckLine = c.stuck ? `<div class="chip ${c.stuck.who === "you" ? "held" : "dim"}" data-comments="${esc(s.id)}" title="${c.stuck.who === "builder" ? "Cycle is sending this to the builder" : c.stuck.who === "cycle" ? "Cycle is fixing this itself" : c.stuck.who === "you" ? "Only you can move this on" : "Nothing to do yet"}">${c.stuck.who === "you" ? "needs you: " : ""}${esc(c.stuck.reason)}${sat}</div>` : "";
+    const stuck = stuckLine + (c.conflictStuck ? `<div class="chip held" data-comments="${esc(s.id)}" title="Sent several times; GitHub still reports the conflict">merge conflict not fixed by the builder · needs you</div>` : "");
+    const poll = (stuck) + (pollLine(c) ? `<div class="chip dim" data-comments="${esc(s.id)}" title="Click for details">${esc(pollLine(c))}</div>` : "");
     const lane = (c.lane ? `<div class="chip lane k-${esc(c.lane.replace(/[^a-z]+/g, "-"))}" data-comments="${esc(s.id)}">${esc(c.lane)}</div>` : "") + (c.blockedNote ? `<div class="chip dim" data-comments="${esc(s.id)}">${esc(c.blockedNote)}</div>` : "");
     if (!c.addressed && !c.needsYou && !c.waiting) return lane + poll;
     if (pickup) return `${lane}${pickup}<div class="chip" data-comments="${esc(s.id)}">addressed ${c.addressed} · ${c.waiting} waiting</div>${poll}`;
@@ -145,14 +156,25 @@
     return `${lane}<div class="chip" data-comments="${esc(s.id)}" title="Show each comment, what was done and the reply">addressed ${c.addressed}${needs}${waiting}</div>${poll}`;
   }
 
+  // Waiting only for Elliot to read and approve the code: nothing is broken and no question is open.
+  const isReviewOnly = (s) => {
+    const stage = s.comments && s.comments.stage;
+    const c = s.comments || {};
+    if (!(s.prUrl || knownPrUrl(s)) || approvedOf(s) || s.slackLink || isMerged(s)) return false;
+    const o = outcomeOf(s);
+    if (o === "failed" || o === "ended" || o === "finished" || o === "done") return false;
+    if (c.needsYou > 0 || c.waiting > 0 || s.attention) return false;
+    return !stage || stage.tone === "review" || stage.tone === "work";
+  };
+
   // Which part of the Agents list a builder sits in: what needs Elliot, what is moving, what waits on others.
   function agentBucket(s) {
     const o = outcomeOf(s);
     const c = s.comments || {};
     if (o === "failed" || o === "ended") return "needs";
-    if (c.needsYou > 0 || s.attention) return "needs";
+    if (c.needsYou > 0 || s.attention || c.gaveUp || c.roundsPaused || c.conflictStuck || (c.stuck && c.stuck.who === "you")) return "needs";
+    if (isReviewOnly(s)) return "review";
     if (c.waiting > 0 || o === "working") return "working";
-    if (s.phase === "human" && !approvedOf(s) && !s.slackLink && !isMerged(s)) return "needs";
     if (approvedOf(s) || s.slackLink || isMerged(s) || o === "sleeping" || s.phase === "human") return "parked";
     return "working";
   }
@@ -162,14 +184,16 @@
     const st = stackOf(s);
     if (!st.length) return "";
     const merged = st.filter((p) => p.merged).length;
-    return `<div class="a-meta"><span class="${merged === st.length ? "stk-m" : merged ? "stk-p" : "needs"}">${merged} of ${st.length} PRs merged</span></div>`;
+    const handled = st.filter((p) => p.owner);
+    const owners = handled.length ? `<div class="chip dim" title="Its review comments go to the builder that opened it">review of ${handled.map((p) => `#${p.number}`).join(", ")} is with ${esc([...new Set(handled.map((p) => p.owner))].join(", "))}</div>` : "";
+    return owners + `<div class="a-meta"><span class="${merged === st.length ? "stk-m" : merged ? "stk-p" : "stk-n"}">${merged} of ${st.length} PRs merged</span></div>`;
   }
 
   function agentCard(s) {
     const o = outcomeOf(s);
     const label = (PHASES[phaseIndex(s.phase)] || [s.phase, s.phase === "starting" ? "starting" : s.phase])[1];
     let right = "";
-    if (s.comments && s.comments.stage) right = `<span class="${s.comments.stage.tone === "need" ? "needs" : ""}">${esc(s.comments.stage.headline.slice(0, 34))}</span>`;
+    if (s.comments && s.comments.stage) right = `<span class="${isReviewOnly(s) ? "review" : s.comments.stage.tone === "need" ? "needs" : ""}">${esc(s.comments.stage.headline.slice(0, 34))}</span>`;
     else if (approvedOf(s)) right = `<span>${noQueueOf(s) ? "you posted it in Slack" : "you added mergequeue"}</span>`;
     else if (s.slackLink) right = "<span>you posted it in Slack</span>";
     else if (o === "waiting") right = '<span class="needs">needs you</span>';
@@ -179,8 +203,8 @@
     else if (o === "finished") right = "<span>finished</span>";
     else if (o === "done") right = "<span>done</span>";
     else if (s.activity) right = `<span class="live">${esc(s.activity)}</span>`;
-    return `<div class="agent ${selected === s.id ? "sel" : ""} ${o === "waiting" ? "waiting" : ""}" data-open="${esc(s.id)}">
-      <div class="a-top"><span class="dot ${isMerged(s) ? "merged" : dotClass(o)}"></span><span class="id">${esc(s.id)}</span><span class="t" title="${esc(s.title)}">${esc(s.title)}</span></div>
+    return `<div class="agent ${selected === s.id ? "sel" : ""} ${o === "waiting" ? "waiting" : ""} ${agentBucket(s) === "review" ? "reviewing" : ""}" data-open="${esc(s.id)}">
+      <div class="a-top"><span class="dot ${isMerged(s) ? "merged" : agentBucket(s) === "review" ? "review" : dotClass(o)}"></span><span class="id">${esc(s.id)}</span><span class="t" title="${esc(s.title)}">${esc(s.title)}</span></div>
       <div class="strip">${strip(s)}</div>
       <div class="a-meta"><b>${esc(label)}</b>${right}</div>
       ${stackChip(s)}
@@ -216,11 +240,12 @@
 
   const KIND_TEXT = { done: "done", pr_open: "PR open", running: "running", queued: "queued", ready: "ready", blocked: "blocked" };
 
-  function childRow(c, issuesById) {
+  function childRow(c, issuesById, hasSession) {
     const issue = issuesById[c.id] || { id: c.id, startable: c.startable, startReason: c.startReason };
     const tag = c.kind === "pr_open" && c.prNumber ? `PR #${c.prNumber}` : c.kind === "blocked" ? `after ${c.waitingOn.join(", ")}` : KIND_TEXT[c.kind];
     const action = c.kind === "ready" ? startButton({ ...issue, startable: c.startable, startReason: c.startReason, isQueued: false }, c.base) : "";
-    const link = c.kind === "pr_open" && c.prUrl ? `<a class="tag link" href="${esc(safeUrl(c.prUrl))}" target="_blank">${esc(tag)}</a>` : `<span class="tag k-${c.kind}">${esc(tag)}</span>`;
+    // A task that has a session opens it from its end tag, whether it says running or a PR number.
+    const link = hasSession ? `<a class="tag link k-${c.kind}" data-open="${esc(c.id)}" title="Open the session">${esc(tag)}</a>` : c.kind === "pr_open" && c.prUrl ? `<a class="tag link" href="${esc(safeUrl(c.prUrl))}" target="_blank">${esc(tag)}</a>` : `<span class="tag k-${c.kind}">${esc(tag)}</span>`;
     return `<div class="row child">
       <i class="pri k-${c.kind}"></i>
       <a class="id" href="${esc(safeUrl(c.url))}" target="_blank">${esc(c.id)}</a>
@@ -249,7 +274,7 @@
         <span class="go-group">${startReady}</span>
       </div>
       <div class="strip g-strip">${segments}</div>
-      ${open ? g.children.map((c) => childRow(c, issuesById)).join("") : ""}
+      ${open ? g.children.map((c) => childRow(c, issuesById, !!sessionsById[c.id])).join("") : ""}
     </div>`;
   }
 
@@ -290,7 +315,7 @@
       $("list").innerHTML = section("Done", agents, agents.map(agentCard).join(""), "Nothing merged or closed yet. Done builders are forgotten after two weeks.");
       return;
     }
-    const bucket = { needs: [], working: [], parked: [] };
+    const bucket = { needs: [], review: [], working: [], parked: [] };
     for (const a of agents) bucket[agentBucket(a)].push(a);
     const sub = (title, rows, cls) => rows.length ? `<div class="sub ${cls}">${title}<span class="n">${rows.length}</span></div>` : "";
     const parkedOpen = expanded.has("__parked");
@@ -300,6 +325,7 @@
       : "";
     const agentHtml = nukes.map(nukeCard).join("") +
       sub("Needs you", bucket.needs, "s-needs") + bucket.needs.map(agentCard).join("") +
+      sub("Ready for review", bucket.review, "s-review") + bucket.review.map(agentCard).join("") +
       sub("Working", bucket.working, "s-work") + bucket.working.map(agentCard).join("") +
       parkedHead + parkedShown.map(agentCard).join("");
     $("list").innerHTML =
@@ -322,8 +348,8 @@
     $("m-title").title = s.title;
     const pill = $("m-pill");
     const stageNow = s.comments && s.comments.stage;
-    pill.className = `pill ${stageNow && stageNow.tone === "merged" ? "merged" : stageNow ? { need: "wait", work: "work", wait: "work", done: "done" }[stageNow.tone] : dotClass(o)}`;
-    pill.textContent = o === "sleeping" ? "Sleeping" : o === "finished" && !isMerged(s) ? "Closed" : stageNow ? { need: "Needs you", work: "In progress", wait: "Waiting", done: "Done", merged: "Merged" }[stageNow.tone] : { working: "Working", waiting: "Needs you", failed: "Failed", ended: "Ended", done: "Done" }[o];
+    pill.className = `pill ${isReviewOnly(s) ? "review" : stageNow && stageNow.tone === "merged" ? "merged" : stageNow ? { need: "wait", review: "review", work: "work", wait: "work", done: "done" }[stageNow.tone] : dotClass(o)}`;
+    pill.textContent = isReviewOnly(s) ? "Review" : o === "sleeping" ? "Sleeping" : o === "finished" && !isMerged(s) ? "Closed" : stageNow ? { need: "Needs you", review: "Review", work: "In progress", wait: "Waiting", done: "Done", merged: "Merged" }[stageNow.tone] : { working: "Working", waiting: "Needs you", failed: "Failed", ended: "Ended", done: "Done" }[o];
     $("m-linear").href = safeUrl(s.url);
     $("m-pr").hidden = !s.prUrl;
     $("m-pr").href = safeUrl(s.prUrl);

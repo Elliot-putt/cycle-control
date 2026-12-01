@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import subprocess
+import time
 from pathlib import Path
 
 from cyclecontrol.config import TeamConfig
@@ -17,6 +18,21 @@ def _git(*args: str) -> subprocess.CompletedProcess[str]:
     return subprocess.run(["git", *args], check=False, capture_output=True, text=True, timeout=180)
 
 
+def _fetch(repo: str, ref: str) -> subprocess.CompletedProcess[str]:
+    """Fetch, retrying when another fetch in the same repo wins the race to update a ref.
+
+    Builders run `git fetch origin` in the shared repo, so two fetches can collide on
+    refs/remotes/origin/<base>. That failure clears on its own a moment later.
+    """
+    for attempt in range(4):
+        result = _git("-C", repo, "fetch", "origin", ref)
+        racing = "cannot lock ref" in result.stderr or "unable to update local ref" in result.stderr
+        if result.returncode == 0 or not racing:
+            return result
+        time.sleep(0.5 * (attempt + 1))
+    return result
+
+
 def remote_sha(repo: Path, branch: str) -> str:
     result = _git("-C", str(repo), "ls-remote", "origin", f"refs/heads/{branch}")
     return result.stdout.split()[0] if result.returncode == 0 and result.stdout.strip() else ""
@@ -28,13 +44,13 @@ def ensure_worktree(team: TeamConfig, issue: Issue, base: str) -> Path:
     repo = str(team.repo_path)
     if path.exists():
         return path
-    fetched = _git("-C", repo, "fetch", "origin", base)
+    fetched = _fetch(repo, base)
     if fetched.returncode != 0 and "couldn't find remote ref" in fetched.stderr:
         # A stacked base (the blocker's PR branch) can live in another repo than the team's:
         # an SLM ticket for Street stacks on a Street branch. The builder works from the
         # base it is told; this worktree only needs somewhere to start.
         base = team.base_branch
-        fetched = _git("-C", repo, "fetch", "origin", base)
+        fetched = _fetch(repo, base)
     if fetched.returncode != 0:
         raise WorktreeError(f"git fetch failed: {fetched.stderr.strip()}")
     added = _git("-C", repo, "worktree", "add", str(path), "-b", issue.branch, f"origin/{base}")
@@ -51,7 +67,7 @@ def ensure_worktree_for_branch(team: TeamConfig, issue: Issue, branch: str) -> P
     if path.exists():
         return path
     repo = str(team.repo_path)
-    fetched = _git("-C", repo, "fetch", "origin", branch)
+    fetched = _fetch(repo, branch)
     if fetched.returncode != 0:
         raise WorktreeError(f"git fetch failed: {fetched.stderr.strip()}")
     added = _git("-C", repo, "worktree", "add", str(path), "-b", branch, f"origin/{branch}")

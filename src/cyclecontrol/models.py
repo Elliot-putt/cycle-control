@@ -7,6 +7,10 @@ Mode = Literal["plan", "auto"]
 Health = Literal["working", "waiting", "done"]
 
 
+# Linear types for work that will never be done: cancelled, and the separate "duplicate" type.
+DISCARDED = ("canceled", "duplicate")
+
+
 @dataclass(frozen=True)
 class Blocker:
     id: str
@@ -44,11 +48,11 @@ class Issue:
 
     @property
     def is_open(self) -> bool:
-        return self.status_type not in ("completed", "canceled")
+        return self.status_type not in ("completed", *DISCARDED)
 
     @property
     def is_cancelled(self) -> bool:
-        return self.status_type == "canceled"
+        return self.status_type in DISCARDED
 
     @property
     def is_started(self) -> bool:

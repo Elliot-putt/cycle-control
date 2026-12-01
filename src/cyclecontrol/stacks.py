@@ -5,7 +5,7 @@ from __future__ import annotations
 from dataclasses import dataclass
 from typing import Any, Literal
 
-from cyclecontrol.models import Issue
+from cyclecontrol.models import DISCARDED, Issue
 
 Kind = Literal["done", "pr_open", "running", "queued", "ready", "blocked"]
 
@@ -66,7 +66,8 @@ def branches_to_check(children: list[Issue], plan_stack: list[StackEntry]) -> di
 def _blocker_ids(child: Issue, plan_stack: list[StackEntry]) -> list[tuple[str, str]]:
     """(issue id, Linear status type) of what must finish first; the plan's `after` fills in when Linear has none."""
     if child.blocked_by:
-        return [(b.id, b.status_type) for b in child.blocked_by]
+        # A cancelled or duplicate blocker will never finish, so it must not hold the child.
+        return [(b.id, b.status_type) for b in child.blocked_by if b.status_type not in DISCARDED]
     entry = next((e for e in plan_stack if e.issue == child.id), None)
     if not entry:
         return []

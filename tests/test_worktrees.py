@@ -57,3 +57,20 @@ def test_a_stacked_base_missing_from_the_team_repo_starts_from_its_default_base(
     )
     path = worktrees.ensure_worktree(team, issue, "feature/other-repo-branch")
     assert path.exists()
+
+
+def test_fetch_retries_when_another_fetch_holds_the_ref(monkeypatch):
+    calls = []
+
+    def fake(*args):
+        import subprocess
+
+        calls.append(args)
+        if len(calls) < 3:
+            return subprocess.CompletedProcess(args, 1, "", "error: cannot lock ref 'x'")
+        return subprocess.CompletedProcess(args, 0, "", "")
+
+    monkeypatch.setattr(worktrees, "_git", fake)
+    monkeypatch.setattr(worktrees.time, "sleep", lambda s: None)
+    assert worktrees._fetch("/r", "develop").returncode == 0
+    assert len(calls) == 3

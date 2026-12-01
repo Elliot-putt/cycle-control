@@ -13,9 +13,12 @@ import subprocess
 import time
 from collections.abc import Callable
 from dataclasses import replace
+from datetime import datetime
 from pathlib import Path
 from typing import Any
 
+from cyclecontrol import stuck
+from cyclecontrol.busy import WATCHER
 from cyclecontrol.circleci import CircleCI
 from cyclecontrol.comments import (
     BUILDER_KINDS,
@@ -28,7 +31,9 @@ from cyclecontrol.comments import (
     comments_view,
     conflict_item,
     conflict_prompt,
+    conflict_retry_prompt,
     feedback_text,
+    is_bot_login,
     is_ready_to_merge,
     is_requeue_candidate,
     merge_label_for,
@@ -46,6 +51,7 @@ from cyclecontrol.comments import (
 from cyclecontrol.config import Settings, TeamConfig
 from cyclecontrol.github import (
     GithubError,
+    add_label,
     comment_on_pr,
     fetch_pr_feedback,
     find_pr_any_state,
@@ -55,13 +61,33 @@ from cyclecontrol.github import (
 )
 from cyclecontrol.journal import note
 from cyclecontrol.locks import BuilderLockedError
-from cyclecontrol.sessions import PR_OPEN_PHASES, Session, SessionManager, notify
-
-EARLY_PHASES = ("refine", "plan", "break", "breakdown", "build", "execute", "gates", "review")
+from cyclecontrol.sessions import PR_OPEN_PHASES, Session, SessionManager, alert, notify
 
 logger = logging.getLogger(__name__)
 
+
+def closed_before(state: dict[str, Any] | None, started_at: float) -> bool:
+    """A PR closed unmerged before this builder started: the attempt you scrapped, not this one's end."""
+    if not state or state.get("open", True) or state.get("merged") or not state.get("closedAt"):
+        return False
+    try:
+        closed = datetime.fromisoformat(str(state["closedAt"])).timestamp()
+    except ValueError:
+        return False
+    return closed < started_at
+
+
 MAX_REVIEW_ROUNDS = 3
+# A builder that was only just started is still loading: text typed into it is lost, so wait for it to settle.
+READY_AFTER_SECONDS = 45
+QUIET_SECONDS = 5
+MAX_REDELIVERIES = 3
+SILENT_SECONDS = 90
+CONFLICT_RECHECK_SECONDS = 600
+MAX_CONFLICT_TRIES = 3
+STUCK_ACT_AFTER_SECONDS = 600
+STUCK_RETRY_SECONDS = 900
+MAX_STUCK_TRIES = 3
 REQUEUE_RETRY_SECONDS = 300
 QUEUE_POLL_SECONDS = 60
 REQUEUE_SCRIPT = Path.home() / ".claude" / "spp" / "requeue.sh"
@@ -88,6 +114,8 @@ class CommentWatcher:
         find_pr: Callable[[str, str], Any] = find_latest_pr,
         clock: Callable[[], float] = time.time,
         notifier: Callable[[str, str], None] = notify,
+        alerter: Callable[[str, str], None] | None = None,
+        labeler: Callable[[str, int, str], None] = add_label,
         runner: Callable[..., Any] = subprocess.run,
         resolver: Callable[[str], None] = resolve_thread,
         find_by_issue: Callable[[str, str], tuple[str, int] | None] = find_pr_by_issue,
@@ -105,6 +133,9 @@ class CommentWatcher:
         self._discovered: dict[str, float] = {}
         self._clock = clock
         self._notify = notifier
+        self._add_label = labeler
+        # Popups are only for what needs Elliot. A custom notifier (tests) receives them too.
+        self._alert = alerter or (notifier if notifier is not notify else alert)
         self._run = runner
         self._warned: set[str] = set()
         self.last_poll: float | None = None
@@ -121,12 +152,18 @@ class CommentWatcher:
         repo = self._store.repos.get(session.issue.id)
         return replace(team, github_repo=repo) if team and repo else team
 
+    @staticmethod
+    def _rebuilding(session: Session) -> bool:
+        """A live builder that has not handed a PR over yet. A session that has only just started has no phase
+        at all, and a closed PR from the attempt you scrapped must not end it."""
+        return session.pty.is_alive() and session.progress().phase not in PR_OPEN_PHASES
+
     def _locate(self, session: Session) -> tuple[TeamConfig, int] | None:
         team = self._team_of(session)
         if team is None:
             return None
         number = self._store.numbers.get(session.issue.id)
-        rebuilding = session.pty.is_alive() and session.progress().phase in EARLY_PHASES
+        rebuilding = self._rebuilding(session)
         if number is not None and (rebuilding or not session.finished):
             old = self._store.state_of(self.pr_key(team, number)) or {}
             if old.get("open") is False and not old.get("merged"):
@@ -164,6 +201,8 @@ class CommentWatcher:
             if found is None or found.group(1) != team.github_repo:
                 continue
             number = int(found.group(2))
+            if self._store.notified(f"foreign-pr:{team.github_repo}#{number}"):
+                continue
             if number != primary and number not in known:
                 known.append(number)
         if known:
@@ -172,11 +211,21 @@ class CommentWatcher:
             self._store.stacked.pop(session.issue.id, None)
         return known
 
-    def forget_prs(self, issue_id: str) -> None:
+    def forget_prs(self, issue_id: str, issue: Any = None) -> None:
         """A fresh start (the ticket was scrapped and rewritten): the PRs of the old attempt are not this builder's."""
         session = self._sessions.get(issue_id)
         if session is not None and session.pty.is_alive():
             return
+        team = self._settings.team_for(issue.team) if issue is not None else None
+        if team is None and session is not None:
+            team = self._team_of(session)
+        keys = list(self._store.others.get(issue_id, []))
+        if team is not None:
+            repo = self._store.repos.get(issue_id) or team.github_repo
+            numbers = [self._store.numbers.get(issue_id), *self._store.stacked.get(issue_id, [])]
+            keys += [f"{repo}#{n}" for n in numbers if n is not None]
+        for key in keys:
+            self._store.drop(key)
         for table in (
             self._store.numbers,
             self._store.stacked,
@@ -228,6 +277,26 @@ class CommentWatcher:
         numbers = [number, *self._store.stacked.get(session.issue.id, [])]
         return [(team, n, self.pr_key(team, n)) for n in numbers] + self._other_prs(session, team)
 
+    def owner_elsewhere(self, session: Session, key: str) -> str:
+        """The other live builder whose own PR this is, or "". A stack's base PR belongs to the builder that opened
+        it: it answers that PR's review, and the builder stacked on top must neither be sent it nor ask you about it."""
+        for other in self._sessions.all():
+            if other.issue.id == session.issue.id or other.stopped or other.finished:
+                continue
+            number = self._store.numbers.get(other.issue.id)
+            team = self._team_of(other)
+            if team is not None and number is not None and self.pr_key(team, number) == key:
+                return other.issue.id
+        return ""
+
+    def known_pr_url(self, session: Session) -> str:
+        """The PR link from what Cycle recorded, not from the terminal, which can drop letters."""
+        known = self._known_prs(session)
+        if not known:
+            return ""
+        team, number, _ = known[0]
+        return f"https://github.com/{team.github_repo}/pull/{number}"
+
     def _find_elsewhere(self, team: TeamConfig, session: Session) -> tuple[TeamConfig, int] | None:
         try:
             found = self._find_by_issue(team.github_repo.split("/")[0], session.issue.id)
@@ -261,7 +330,11 @@ class CommentWatcher:
             if located is None:
                 continue
             team, number = located
-            numbers = [number, *self._stacked(session, team)]
+            numbers = [number] + [
+                n
+                for n in self._stacked(session, team)
+                if not self.owner_elsewhere(session, self.pr_key(team, n))
+            ]
             self._discover_others(session, team)
             polled = [self._poll_pr(session, team, n, only_due) for n in numbers]
             polled += [
@@ -277,7 +350,9 @@ class CommentWatcher:
         """Read one PR and record what is new on it. True when something fresh arrived."""
         key = self.pr_key(team, number)
         stored = self._store.state_of(key) or {}
-        if stored.get("open") is False or (only_due and not self._due(key)):
+        # A closed PR is not read again, except one saved before its close time was recorded: read it once more.
+        unknown_close = stored.get("merged") is False and not stored.get("closedAt")
+        if (stored.get("open") is False and not unknown_close) or (only_due and not self._due(key)):
             return False
         try:
             raw = self._fetch(team.github_repo, number)
@@ -287,6 +362,14 @@ class CommentWatcher:
         facts, items = parse_pr(raw)
         owner = self._settings.github_login.lower()
         foreign = bool(owner and facts.author and facts.author.lower() != owner)
+        if foreign and number != self._store.numbers.get(session.issue.id):
+            # A link the builder printed to a teammate's PR (the base it stacks on): not part of this stack.
+            self._store.set_notified(f"foreign-pr:{key}", True)
+            others = self._store.stacked.get(session.issue.id, [])
+            if number in others:
+                others.remove(number)
+                self._store.save()
+            return False
         if foreign and facts.state != "OPEN":
             # Someone else's PR that is merged or closed is still a fact about the ticket: record it so the
             # ticket can finish, but say nothing to the builder about it.
@@ -501,10 +584,14 @@ class CommentWatcher:
             known = self._known_prs(session)
             if not known:
                 continue
-            states = [self._store.state_of(k) for _, _, k in known]
-            rebuilding = session.pty.is_alive() and session.progress().phase in EARLY_PHASES
+            states = [
+                s
+                for s in (self._store.state_of(k) for _, _, k in known)
+                if not closed_before(s, session.started_at)
+            ]
+            rebuilding = self._rebuilding(session)
             rebuilding = rebuilding and not any(s and s.get("merged") for s in states)
-            if not rebuilding and all(s and not s.get("open", True) for s in states):
+            if states and not rebuilding and all(s and not s.get("open", True) for s in states):
                 if not session.finished:
                     note(
                         f"{session.issue.id} is done",
@@ -514,23 +601,298 @@ class CommentWatcher:
                 continue
             if session.finished:
                 continue
-            waiting = [(t, n, k) for t, n, k in known if self._store.pending_items(k)]
+            waiting = [
+                (t, n, k)
+                for t, n, k in known
+                if self._store.pending_items(k) and not self.owner_elsewhere(session, k)
+            ]
             if not waiting:
                 continue
             team, number, key = waiting[0]
             if not session.pty.is_alive():
                 self._revive(session, team, number)
             elif (
-                session.health(self._settings.waiting_after_seconds) == "waiting"
+                (
+                    session.health(self._settings.waiting_after_seconds) == "waiting"
+                    or self._silent_too_long(session)
+                )
                 and not session.attention
+                and self._ready_for_input(session)
             ):
                 if self._rounds_exhausted(session, key, number):
                     continue
                 self._deliver(session, team, number, key)
                 delivered.append(session.issue.id)
+        self._retry_unacted()
+        self._retry_conflicts()
+        self._unstick()
         self._try_requeue()
         self._announce()
         return delivered
+
+    def _silent_too_long(self, session: Session) -> bool:
+        """The terminal has printed nothing for a while and nothing heavy runs under it: it is idle, whatever the phase
+        file says (a builder compacting or one whose phase was never set reads as busy for hours)."""
+        return (
+            session.pty.is_alive()
+            and self._clock() - session.pty.last_output >= SILENT_SECONDS
+            and not WATCHER.running(getattr(session.pty, "pid", 0))
+        )
+
+    def _ready_for_input(self, session: Session) -> bool:
+        """A builder that has settled and is quiet: started a while ago and not printing right now."""
+        now = self._clock()
+        return (
+            now - session.started_at >= READY_AFTER_SECONDS
+            and now - session.pty.last_output >= QUIET_SECONDS
+        )
+
+    def _retry_unacted(self) -> None:
+        """Feedback the builder was sent but never acted on goes back out, a few times, then it is yours to look at."""
+        for session in list(self._sessions.all()):
+            if session.stopped or session.finished or session.attention:
+                continue
+            for _team, number, key in self._known_prs(session):
+                if self.owner_elsewhere(session, key):
+                    continue
+                actions = read_actions(session.git_dir)
+                stale = self._store.unacted(key, actions, self._clock())
+                outstanding = self._store.unacted(key, actions, self._clock(), older_than=-1)
+                count_flag, told_flag = f"redeliveries:{key}", f"unacted-told:{key}"
+                if not stale:
+                    if not outstanding and self._store.notified(count_flag):
+                        self._store.flags.pop(count_flag, None)
+                        self._store.flags.pop(told_flag, None)
+                    continue
+                count = int(self._store.notified(count_flag) or 0)
+                if count >= MAX_REDELIVERIES:
+                    if not self._store.notified(told_flag):
+                        self._store.set_notified(told_flag, True)
+                        self._store.save()
+                        self._notify(
+                            f"{session.issue.id} needs you: it is not acting on review comments",
+                            f"PR #{number}: {len(stale)} comment{'s' if len(stale) != 1 else ''} sent "
+                            f"{count + 1} times with no reply. Open the terminal and tell it yourself.",
+                        )
+                    continue
+                if not session.pty.is_alive():
+                    continue  # a sleeping builder is woken by the normal path with the items still pending
+                if not (
+                    session.health(self._settings.waiting_after_seconds) == "waiting"
+                    and self._ready_for_input(session)
+                ):
+                    continue
+                self._store.requeue(key, stale)
+                self._store.set_notified(count_flag, count + 1)
+                self._store.save()
+                logger.warning(
+                    "%s did not act on %d review comment(s) on %s; sending them again (%d of %d)",
+                    session.issue.id,
+                    len(stale),
+                    key,
+                    count + 1,
+                    MAX_REDELIVERIES,
+                )
+
+    def _retry_conflicts(self) -> None:
+        """A conflict the builder called fixed but GitHub still reports goes back to it, with the checks to run."""
+        for session in list(self._sessions.all()):
+            if session.stopped or session.finished:
+                continue
+            for _team, number, key in self._known_prs(session):
+                if self.owner_elsewhere(session, key):
+                    continue
+                state = self._store.state_of(key) or {}
+                tries_flag, gave_up_flag = f"conflict-tries:{key}", f"conflict-gaveup:{key}"
+                if not state.get("open") or not state.get("conflicting"):
+                    self._store.flags.pop(tries_flag, None)
+                    self._store.flags.pop(gave_up_flag, None)
+                    continue
+                head = state.get("head", "")
+                last = float(self._store.notified(f"conflict-last:{key}") or 0)
+                if not last or self._clock() - last < CONFLICT_RECHECK_SECONDS:
+                    continue
+                if not self._store.notified(f"conflict-sent:{key}:{head}"):
+                    continue  # a new head: the first dispatch handles it
+                tries = int(self._store.notified(tries_flag) or 0)
+                if tries >= MAX_CONFLICT_TRIES:
+                    if not self._store.notified(gave_up_flag):
+                        self._store.set_notified(gave_up_flag, True)
+                        self._store.save()
+                        self._notify(
+                            f"{session.issue.id} needs you: its merge conflict is not getting fixed",
+                            f"PR #{number} is still conflicting with {state.get('base', 'its base')} after "
+                            f"{tries + 1} attempts. Open the terminal and tell it yourself.",
+                        )
+                    continue
+                if session.pty.is_alive() and not (
+                    session.health(self._settings.waiting_after_seconds) == "waiting"
+                    and self._ready_for_input(session)
+                ):
+                    continue
+                try:
+                    self._sessions.wake(
+                        session.issue.id,
+                        conflict_retry_prompt(
+                            number,
+                            state.get("base") or "the base branch",
+                            head,
+                            tries + 2,
+                            MAX_CONFLICT_TRIES + 1,
+                        ),
+                    )
+                except Exception:
+                    logger.exception("Could not re-send the conflict on %s", key)
+                    continue
+                self._store.set_notified(tries_flag, tries + 1)
+                self._store.set_notified(f"conflict-last:{key}", self._clock())
+                self._store.save()
+                logger.warning(
+                    "%s still conflicts on %s after the builder's fix; sent it again (%d of %d)",
+                    session.issue.id,
+                    key,
+                    tries + 2,
+                    MAX_CONFLICT_TRIES + 1,
+                )
+
+    def _base_of(
+        self, team: TeamConfig, state: dict[str, Any]
+    ) -> tuple[Session | None, int | None, str]:
+        """The builder that owns the PR this one is stacked on, its PR number and key, from the base branch name."""
+        base = state.get("base", "")
+        if not base or base in stuck.DEFAULT_BASES:
+            return None, None, ""
+        for other in self._sessions.all():
+            if other.issue.branch == base and not other.stopped:
+                number = self._store.numbers.get(other.issue.id)
+                if number is not None:
+                    return other, number, self.pr_key(team, number)
+        return None, None, ""
+
+    def diagnosis(self, session: Session, team: TeamConfig, key: str) -> stuck.Stuck | None:
+        state = self._store.state_of(key)
+        _owner, _n, base_key = self._base_of(team, state or {})
+        base_state = self._store.state_of(base_key) if base_key else None
+        if base_state is None and state and state.get("base") not in stuck.DEFAULT_BASES:
+            base_state = None
+        number = key.rpartition("#")[2]
+        return stuck.diagnose(
+            state,
+            read_requeue(session.git_dir),
+            base_state,
+            base_has_builder=bool(_owner),
+            auto_migrations=self._migrations_approvable(session, team, int(number), state or {}),
+        )
+
+    @staticmethod
+    def _you_approved(session: Session, team: TeamConfig, number: int) -> bool:
+        """You approved it in Cycle, or posted it in the channel: either way you have looked at the PR."""
+        url = f"https://github.com/{team.github_repo}/pull/{number}"
+        return bool(
+            session.approved
+            or session.slack_link
+            or url in session.slack_links
+            or url in session.labelled
+        )
+
+    def _migrations_approvable(
+        self, session: Session, team: TeamConfig, number: int, state: dict[str, Any]
+    ) -> bool:
+        """Street only, and only a PR that really has migrations: your approval covers the migration check too."""
+        labels = state.get("labels", [])
+        return bool(
+            team.github_repo.endswith("/street")
+            and stuck.MIGRATION_LABEL in labels
+            and stuck.MIGRATIONS_LABEL not in labels
+            and self._you_approved(session, team, number)
+        )
+
+    def _unstick(self) -> None:
+        """An approved PR that is not merging: name why, and send the fix to whoever can do it."""
+        for session in list(self._sessions.all()):
+            if session.stopped or session.finished:
+                continue
+            for team, number, key in self._known_prs(session):
+                if self.owner_elsewhere(session, key):
+                    continue
+                found = self.diagnosis(session, team, key)
+                if found is not None and found.action == "approve-migrations":
+                    self._approve_migrations(session, team, number, key)
+                    continue
+                since_flag = f"stuck-since:{key}"
+                if found is None:
+                    for flag in (
+                        since_flag,
+                        f"stuck-tries:{key}",
+                        f"stuck-last:{key}",
+                        f"stuck-told:{key}",
+                    ):
+                        self._store.flags.pop(flag, None)
+                    continue
+                now = self._clock()
+                since = float(self._store.notified(since_flag) or 0)
+                if not since:
+                    self._store.set_notified(since_flag, now)
+                    self._store.save()
+                    continue
+                if found.who == stuck.WAIT or now - since < STUCK_ACT_AFTER_SECONDS:
+                    continue
+                if found.who == stuck.YOU or not found.action:
+                    if found.who == stuck.YOU and not self._store.notified(f"stuck-told:{key}"):
+                        self._store.set_notified(f"stuck-told:{key}", True)
+                        self._store.save()
+                        self._notify(
+                            f"{session.issue.id} needs you: approved but not merging",
+                            f"PR #{number}: {found.reason}",
+                        )
+                    continue
+                tries = int(self._store.notified(f"stuck-tries:{key}") or 0)
+                if (
+                    now - float(self._store.notified(f"stuck-last:{key}") or 0)
+                    < STUCK_RETRY_SECONDS
+                ):
+                    continue
+                if tries >= MAX_STUCK_TRIES:
+                    if not self._store.notified(f"stuck-told:{key}"):
+                        self._store.set_notified(f"stuck-told:{key}", True)
+                        self._store.save()
+                        self._notify(
+                            f"{session.issue.id} needs you: approved but still not merging",
+                            f"PR #{number}: {found.reason}. Tried {tries} times.",
+                        )
+                    continue
+                state = self._store.state_of(key) or {}
+                if found.action == "rebase-base":
+                    target, base_number, _ = self._base_of(team, state)
+                    if target is None or base_number is None:
+                        continue
+                    prompt = stuck.rebase_base_prompt(base_number, number, session.issue.id)
+                else:
+                    target = session
+                    prompt = stuck.rebase_prompt(
+                        number, state.get("base") or "develop", found.reason
+                    )
+                if target.pty.is_alive() and not (
+                    target.health(self._settings.waiting_after_seconds) == "waiting"
+                    and self._ready_for_input(target)
+                ):
+                    continue
+                try:
+                    self._sessions.wake(target.issue.id, prompt)
+                except Exception:
+                    logger.exception("Could not send %s the fix for %s", target.issue.id, key)
+                    continue
+                self._store.set_notified(f"stuck-tries:{key}", tries + 1)
+                self._store.set_notified(f"stuck-last:{key}", now)
+                self._store.save()
+                logger.warning(
+                    "%s: approved but not merging (%s); told %s to fix it (%d of %d)",
+                    key,
+                    found.reason,
+                    target.issue.id,
+                    tries + 1,
+                    MAX_STUCK_TRIES,
+                )
 
     def _try_requeue(self) -> None:
         """Run requeue.sh when the PR is blocked but otherwise ready. The script checks every condition itself."""
@@ -585,6 +947,8 @@ class CommentWatcher:
         announced: set[str] = set()
         for session in self._sessions.all():
             for _team, number, key in self._known_prs(session):
+                if self.owner_elsewhere(session, key):
+                    continue
                 if key in announced:
                     # Two builders can share a PR (a stack's base); judging it twice with different
                     # answers flips its flag every tick and notifies every time.
@@ -615,6 +979,27 @@ class CommentWatcher:
             self._notify(
                 f"{session.issue.id} is ready to merge", f"PR #{number}: {session.issue.title}"
             )
+        state = self._store.state_of(key) or {}
+        review_flag = f"review-ready:{key}"
+        for_you = bool(
+            state.get("open")
+            and not state.get("draft")
+            and not state.get("conflicting")
+            and str(state.get("ci", "")).upper() == "SUCCESS"
+            and view["needsYou"] == 0
+            and view["waiting"] == 0
+            and not session.approved
+            and not session.slack_link
+            and not queued(state.get("labels", []))
+            and session.progress().phase == "human"
+        )
+        if for_you and self._store.notified(review_flag) != (state.get("head") or True):
+            self._alert(
+                f"{session.issue.id}: PR ready for your review",
+                f"PR #{number}: {session.issue.title}",
+            )
+            self._store.set_notified(review_flag, state.get("head") or True)
+            self._store.save()
         if ready:
             self._store.flags.pop(f"rounds:{key}", None)
             self._store.flags.pop(f"rounds-told:{key}", None)
@@ -625,16 +1010,23 @@ class CommentWatcher:
             flag = f"needs:{key}:{row['key']}"
             if row["state"] == "needs_you" and not self._store.notified(flag):
                 first = str(row["body"]).strip().splitlines()[0][:120] if row["body"] else ""
-                self._notify(
+                self._alert(
                     f"{session.issue.id}: a review comment needs you",
                     f"@{row['author']}: {first}",
                 )
                 self._store.set_notified(flag, True)
                 self._store.save()
 
+    def _bots_only(self, key: str) -> bool:
+        items = self._store.pending_items(key)
+        return bool(items) and all(is_bot_login(i.author) for i in items)
+
     def _rounds_exhausted(self, session: Session, key: str, number: int) -> bool:
-        """After MAX_REVIEW_ROUNDS hand-offs on one PR with feedback still pending, stop and bring in a human."""
+        """After MAX_REVIEW_ROUNDS hand-offs on one PR with only bot feedback still coming, stop and bring in a human.
+        A person's comment is never held back by the cap: it is why the builder is there."""
         if int(self._store.notified(f"rounds:{key}") or 0) < MAX_REVIEW_ROUNDS:
+            return False
+        if not self._bots_only(key):
             return False
         flag = f"rounds-told:{key}"
         if not self._store.notified(flag):
@@ -647,9 +1039,11 @@ class CommentWatcher:
         return True
 
     def _deliver(self, session: Session, team: TeamConfig, number: int, key: str) -> None:
-        self._store.set_notified(
-            f"rounds:{key}", int(self._store.notified(f"rounds:{key}") or 0) + 1
-        )
+        if not self._store.notified(f"redeliveries:{key}"):
+            # A re-send of feedback the builder ignored is not a new review round.
+            self._store.set_notified(
+                f"rounds:{key}", int(self._store.notified(f"rounds:{key}") or 0) + 1
+            )
         items = self._store.pending_items(key)
         facts = PrFacts(number, "OPEN", "", session.issue.branch, "")
         path = session.git_dir / "spp-feedback" / f"{int(self._clock())}.md"
@@ -775,7 +1169,10 @@ class CommentWatcher:
         team = self._team_of(session)
         number = self._store.numbers.get(session.issue.id)
         known = self._known_prs(session)
-        records = [self._store.peek(k) for _, _, k in known]
+        raw_records = [self._store.peek(k) for _, _, k in known]
+        owners = [self.owner_elsewhere(session, k) for _, _, k in known]
+        # A base PR another builder owns is shown in the stack, but its comments are that builder's, not this one's.
+        records = [None if owner else r for r, owner in zip(raw_records, owners)]
         # The status shown is the first PR still open, so one merged PR of a stack never reads as the ticket merged.
         lead = next(
             (i for i, r in enumerate(records) if r and (r.get("state") or {}).get("open", True)), 0
@@ -790,8 +1187,9 @@ class CommentWatcher:
                 "url": f"https://github.com/{t.github_repo}/pull/{n}",
                 "merged": bool(r and (r.get("state") or {}).get("merged")),
                 "open": bool(r is None or (r.get("state") or {}).get("open", True)),
+                "owner": owner,
             }
-            for (t, n, _), r in zip(known, records)
+            for (t, n, _), r, owner in zip(known, raw_records, owners)
         ]
         view = comments_view(store_pr, read_actions(session.git_dir), read_requeue(session.git_dir))
         delivered = [i.get("delivered_at", 0) for i in (store_pr or {}).get("items", {}).values()]
@@ -808,12 +1206,54 @@ class CommentWatcher:
                 "checkedAt": (store_pr or {}).get("checked_at", 0),
                 "lastNew": (store_pr or {}).get("last_new", 0),
                 "deliveredAt": max(delivered, default=0),
+                "gaveUp": any(bool(self._store.notified(f"unacted-told:{k}")) for _, _, k in known),
+                "stuck": self._stuck_view(session, known),
+                "roundsPaused": any(
+                    int(self._store.notified(f"rounds:{k}") or 0) >= MAX_REVIEW_ROUNDS
+                    and self._bots_only(k)
+                    for _, _, k in known
+                ),
+                "conflictStuck": any(
+                    bool(self._store.notified(f"conflict-gaveup:{k}")) for _, _, k in known
+                ),
                 "intervalSeconds": self._settings.comment_poll_seconds,
                 "enabled": self._settings.auto_comments,
                 "repoUrl": f"https://github.com/{team.github_repo}" if team else "",
             }
         )
         return view
+
+    def _approve_migrations(
+        self, session: Session, team: TeamConfig, number: int, key: str
+    ) -> None:
+        flag = f"migrations-labelled:{key}"
+        if self._clock() - float(self._store.notified(flag) or 0) < 600:
+            return  # just added: GitHub has not re-run the check, and the stored state is a poll behind
+        try:
+            self._add_label(team.github_repo, number, stuck.MIGRATIONS_LABEL)
+        except GithubError:
+            logger.warning("Could not add %s to %s", stuck.MIGRATIONS_LABEL, key)
+            return
+        self._store.set_notified(flag, self._clock())
+        self._store.save()
+        logger.info("Added %s to %s: you approved it", stuck.MIGRATIONS_LABEL, key)
+        note(
+            f"{session.issue.id}: added {stuck.MIGRATIONS_LABEL} to PR #{number}",
+            "You approved it, so the migration check no longer blocks the merge queue.",
+        )
+
+    def _stuck_view(
+        self, session: Session, known: list[tuple[TeamConfig, int, str]]
+    ) -> dict[str, Any] | None:
+        for team, _number, key in known:
+            if self.owner_elsewhere(session, key):
+                continue
+            found = self.diagnosis(session, team, key)
+            if found is not None:
+                since = float(self._store.notified(f"stuck-since:{key}") or 0)
+                tries = int(self._store.notified(f"stuck-tries:{key}") or 0)
+                return {"reason": found.reason, "who": found.who, "since": since, "tries": tries}
+        return None
 
     def post_reply(self, session: Session, item_key: str, body: str, resolve: bool = False) -> None:
         """You approved or edited a drafted reply: post it, marked as the builder's so it is not re-delivered."""
