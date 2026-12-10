@@ -5,13 +5,14 @@ from __future__ import annotations
 import logging
 import math
 import re
+from collections.abc import Callable
 from dataclasses import replace
 from datetime import UTC, datetime
 from typing import Any
 
 import httpx
 
-from cyclecontrol.models import Blocker, Cycle, Issue
+from cyclecontrol.models import DISCARDED, Blocker, Cycle, Issue
 
 logger = logging.getLogger(__name__)
 
@@ -20,7 +21,7 @@ API_URL = "https://api.linear.app/graphql"
 
 ISSUE_FIELDS = """
 fragment IssueFields on Issue {
-  identifier title url branchName priority createdAt
+  identifier title url branchName priority createdAt description updatedAt
   team { key }
   parent { identifier }
   children(first: 1) { nodes { identifier } }
@@ -32,7 +33,7 @@ fragment IssueFields on Issue {
 
 FAMILY_FIELDS = """
 fragment FamilyFields on Issue {
-  identifier title url branchName priority createdAt
+  identifier title url branchName priority createdAt description updatedAt
   team { key }
   parent { identifier }
   state { name type }
@@ -80,6 +81,17 @@ mutation Unassign($id: String!) {
 }
 """
 
+FRESHNESS_QUERY = """
+query Freshness($id: String!) {
+  issue(id: $id) { updatedAt comments(first: 5) { nodes { createdAt updatedAt } } }
+}
+"""
+
+DEPENDENCY_TEXT = re.compile(
+    r"\b(?:once|after|wait(?:ing)?\s+for|depends?\s+on|blocked\s+by)\s+([A-Z][A-Z0-9]*-\d+)",
+    re.IGNORECASE,
+)
+
 IDENTIFIER = re.compile(r"^[A-Za-z0-9]+-\d+$")
 
 
@@ -121,6 +133,72 @@ class LinearError(RuntimeError):
     pass
 
 
+def text_dependencies(issue: Issue) -> list[str]:
+    """Issues the title or description says this one waits for ("once SLM-12", "depends on SLM-12")."""
+    found = DEPENDENCY_TEXT.findall(f"{issue.title}\n{issue.description}")
+    seen: dict[str, None] = {}
+    for key in found:
+        if key.upper() != issue.id.upper():
+            seen[key.upper()] = None
+    return list(seen)
+
+
+def dispatch_hold(issue: Issue, status_of: Callable[[str], str | None] | None = None) -> str:
+    """Why this issue should not be given to a builder yet, or an empty string when it can start.
+
+    status_of maps an issue id to its Linear status type, or None when unknown; unknown never holds."""
+    if issue.status_type == "completed":
+        return f"{issue.id} is already completed in Linear"
+    if issue.is_cancelled:
+        return f"{issue.id} is cancelled in Linear"
+    open_blockers = [
+        b.id for b in issue.blocked_by if b.status_type not in ("completed", *DISCARDED)
+    ]
+    if open_blockers:
+        return f"Blocked by {', '.join(open_blockers)} in Linear"
+    waiting: list[str] = []
+    for key in text_dependencies(issue):
+        known = {b.id.upper() for b in issue.blocked_by}
+        status = status_of(key) if status_of else None
+        if key not in known and status is not None and status not in ("completed", *DISCARDED):
+            waiting.append(key)
+    if waiting:
+        return f"The ticket says it waits for {', '.join(waiting)}, which is not completed"
+    return ""
+
+
+def newest_activity(node: dict[str, Any]) -> str:
+    """The latest of the issue's updatedAt and its newest comments' timestamps, as an ISO string."""
+    stamps = [node.get("updatedAt") or ""]
+    for comment in (node.get("comments") or {}).get("nodes", []):
+        stamps += [comment.get("createdAt") or "", comment.get("updatedAt") or ""]
+    parsed = [_parse(s) for s in stamps if s]
+    parsed = [p for p in parsed if p is not None]
+    return max(parsed).isoformat() if parsed else ""
+
+
+def _parse(stamp: str) -> datetime | None:
+    try:
+        return datetime.fromisoformat(stamp)
+    except ValueError:
+        return None
+
+
+def changed_since(newest: str, since: float) -> bool:
+    """True when a Linear timestamp is later than the epoch time the builder was last given the ticket."""
+    moment = _parse(newest)
+    return moment is not None and moment.timestamp() > since
+
+
+def ticket_changed_since(client: LinearClient, issue_id: str, since: float) -> bool:
+    """True when the ticket or one of its comments changed after `since`; a failed lookup says False."""
+    try:
+        return changed_since(client.ticket_activity(issue_id), since)
+    except (LinearError, httpx.HTTPError):
+        logger.warning("Could not check %s for changes", issue_id)
+        return False
+
+
 def _issue(node: dict[str, Any], in_cycle: bool, mine_ids: set[str]) -> Issue:
     state = node.get("state") or {}
     assignee = node.get("assignee") or {}
@@ -145,6 +223,8 @@ def _issue(node: dict[str, Any], in_cycle: bool, mine_ids: set[str]) -> Issue:
         has_children=bool((node.get("children") or {}).get("nodes")),
         blocked_by=blocked_by,
         created_at=node.get("createdAt", ""),
+        description=node.get("description") or "",
+        updated_at=node.get("updatedAt") or "",
     )
 
 
@@ -217,6 +297,11 @@ class LinearClient:
                 family = self._post(family_query(parent_ids[start : start + FAMILY_BATCH]), {})
                 issues = merge_family(issues, family, mine_ids)
         return cycle, issues
+
+    def ticket_activity(self, issue_id: str) -> str:
+        """ISO time of the ticket's last edit or newest comment."""
+        node = self._post(FRESHNESS_QUERY, {"id": issue_id}).get("issue") or {}
+        return newest_activity(node)
 
     def mark_in_progress(self, issue_id: str) -> None:
         states = self._post(STARTED_STATES_QUERY, {"team": self._team})["workflowStates"]["nodes"]

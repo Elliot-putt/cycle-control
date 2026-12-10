@@ -34,6 +34,8 @@ class Issue:
     has_children: bool = False
     blocked_by: tuple[Blocker, ...] = ()
     created_at: str = ""
+    description: str = ""
+    updated_at: str = ""
 
     @property
     def team(self) -> str:

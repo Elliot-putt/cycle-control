@@ -10,6 +10,7 @@ import subprocess
 import tempfile
 import threading
 import time
+from collections.abc import Callable
 from dataclasses import asdict, dataclass, field
 from pathlib import Path
 
@@ -24,6 +25,7 @@ from cyclecontrol.activity import (
 from cyclecontrol.busy import WATCHER
 from cyclecontrol.comments import REPO_MERGE_LABELS
 from cyclecontrol.config import Settings, TeamConfig
+from cyclecontrol.linear import dispatch_hold
 from cyclecontrol.models import Health, Issue, Mode, Progress
 from cyclecontrol.progress import progress_stamp, read_progress
 from cyclecontrol.pty import PtySession, SleepingPty, latest_line
@@ -138,6 +140,47 @@ RESTORE_LOCK_WAIT_SECONDS = 30.0
 RESTORE_LOCK_RETRY_SECONDS = 1.0
 
 
+def changed_files(worktree: Path, base: str) -> set[str]:
+    """Files a worktree has changed against its base: committed since the merge base plus uncommitted."""
+    found: set[str] = set()
+    for args in (["diff", "--name-only", f"origin/{base}...HEAD"], ["diff", "--name-only", "HEAD"]):
+        try:
+            result = subprocess.run(
+                ["git", "-C", str(worktree), *args],
+                check=False,
+                capture_output=True,
+                text=True,
+                timeout=15,
+            )
+        except (OSError, subprocess.SubprocessError):
+            continue
+        if result.returncode == 0:
+            found.update(line for line in result.stdout.splitlines() if line.strip())
+    return found
+
+
+def sibling_warning(issue: Issue, own_files: set[str], siblings: dict[str, set[str]]) -> str:
+    """Name the live builders already editing files this ticket names or this builder has changed."""
+    text = f"{issue.title}\n{issue.description}"
+    parts: list[str] = []
+    for sibling, files in sorted(siblings.items()):
+        shared = sorted(
+            f
+            for f in files
+            if f in own_files or f in text or (len(Path(f).stem) >= 5 and Path(f).stem in text)
+        )
+        if shared:
+            more = f" and {len(shared) - 4} more" if len(shared) > 4 else ""
+            parts.append(f"{sibling} ({', '.join(shared[:4])}{more})")
+    if not parts:
+        return ""
+    return (
+        "Another live builder is changing the same files: "
+        + "; ".join(parts)
+        + ". Expect conflicts; consider stacking."
+    )
+
+
 class UnmappedTeamError(RuntimeError):
     pass
 
@@ -232,6 +275,8 @@ class Session:
     memory_nudge_phase: str = ""
     memory_escalated: bool = False
     cut_off_logged_at: float | None = None
+    ticket_seen_at: float = 0.0
+    sibling_warning: str = ""
     _reader: TranscriptReader | None = None
     _progress: tuple[tuple, Progress] | None = None
 
@@ -374,6 +419,7 @@ class Session:
             "finished": self.finished,
             "latest": latest_line(self.pty.tail()),
             "worktree": str(self.worktree),
+            "siblingWarning": self.sibling_warning,
         }
 
 
@@ -443,6 +489,23 @@ class SessionManager:
         self._queue: list[dict] = []
         self.errors: dict[str, str] = {}
         self._nuked: set[str] = set()
+        self.status_of: Callable[[str], str | None] | None = None
+        self.fresh_issue: Callable[[Issue], Issue] | None = None
+
+    def hold_reason(self, issue: Issue) -> str:
+        """Why the ticket must not start yet, judged on the freshest Linear data the board has."""
+        current = self.fresh_issue(issue) if self.fresh_issue else issue
+        return dispatch_hold(current or issue, self.status_of)
+
+    def mark_ticket_seen(self, issue_id: str, when: float | None = None) -> None:
+        """Record that the builder was just given the ticket's current text."""
+        session = self._sessions.get(issue_id)
+        if session is not None:
+            session.ticket_seen_at = time.time() if when is None else when
+
+    def ticket_seen_at(self, issue_id: str) -> float:
+        session = self._sessions.get(issue_id)
+        return session.ticket_seen_at if session else 0.0
 
     def get(self, issue_id: str) -> Session | None:
         return self._sessions.get(issue_id)
@@ -510,6 +573,7 @@ class SessionManager:
                 "title": e["issue"].get("title", ""),
                 "base": e.get("base", ""),
                 "position": i + 1,
+                "hold": e.get("hold", ""),
             }
             for i, e in enumerate(self._queue)
         ]
@@ -533,12 +597,16 @@ class SessionManager:
         if existing and existing.pty.is_alive():
             return "running"
         if issue.id in self.queued_ids():
-            if not ignore_cap:
+            if not (ignore_cap or force):
                 return "queued"
             self._queue = [e for e in self._queue if e["issue"]["id"] != issue.id]
         if issue.assignee and not issue.is_mine and not (force or resume or existing):
             raise NotYoursError(f"{issue.id} is assigned to {issue.assignee}.")
         team = self._team(issue)
+        hold = "" if (force or resume or existing) else self.hold_reason(issue)
+        if hold:
+            self._hold(issue, mode, base or team.base_branch, flags, prompt, hold)
+            return "held"
         if ignore_cap or self.slot_free(review=resume and self.is_review_builder(issue.id)):
             self.start(
                 issue,
@@ -559,10 +627,43 @@ class SessionManager:
                 "flags": flags or {},
                 "resumeId": resume_id,
                 "prompt": prompt,
+                "force": force,
             }
         )
         self._persist()
         return "queued"
+
+    def _hold(
+        self, issue: Issue, mode: Mode, base: str, flags: dict | None, prompt: str, reason: str
+    ) -> None:
+        """Keep the ticket in the queue with the reason shown; drain starts it once the reason is gone."""
+        self._queue.append(
+            {
+                "issue": asdict(issue),
+                "mode": mode,
+                "base": base,
+                "resume": False,
+                "flags": flags or {},
+                "resumeId": "",
+                "prompt": prompt,
+                "hold": reason,
+            }
+        )
+        journal.note(f"{issue.id} held", reason)
+        self._persist()
+
+    def _release_holds(self) -> None:
+        """Re-judge every held entry; one whose reason is gone becomes an ordinary queued entry."""
+        for entry in self._queue:
+            if not entry.get("hold"):
+                continue
+            issue = Issue.from_dict(entry["issue"])
+            if self.fresh_issue:
+                issue = self.fresh_issue(issue) or issue
+                entry["issue"] = asdict(issue)
+            entry["hold"] = dispatch_hold(issue, self.status_of)
+            if not entry["hold"]:
+                journal.note(f"{issue.id} released", "Its blockers are done, so it can start.")
 
     def revive_for_comments(self, issue: Issue, mode: Mode, base: str, branch: str) -> str:
         """Bring an ended builder back to handle review feedback: worktree, provisioning, then resume."""
@@ -583,12 +684,14 @@ class SessionManager:
         """Start queued builders while slots are free."""
         started: list[str] = []
         changed = False
+        self._release_holds()
         while self._queue:
             index = next(
                 (
                     i
                     for i, e in enumerate(self._queue)
-                    if self.slot_free(
+                    if not e.get("hold")
+                    and self.slot_free(
                         review=bool(e.get("resume")) and self.is_review_builder(e["issue"]["id"])
                     )
                 ),
@@ -671,6 +774,8 @@ class SessionManager:
             base_sha=remote_sha(team.repo_path, base),
         )
         self._apply_flags(session, flags)
+        session.ticket_seen_at = time.time()
+        self._warn_siblings(session)
         if not session.stack and existing:
             session.stack = existing.stack
         self._write_base(session)
@@ -680,6 +785,17 @@ class SessionManager:
             self._revive_stack(session)
         self._persist()
         return session
+
+    def _warn_siblings(self, session: Session) -> None:
+        """Tell the new builder (card and journal) which live builders are editing the same files. Never blocks."""
+        others = [s for s in self.live() if s.issue.id != session.issue.id]
+        if not others:
+            return
+        siblings = {s.issue.id: changed_files(s.worktree, s.base or session.base) for s in others}
+        own = changed_files(session.worktree, session.base)
+        session.sibling_warning = sibling_warning(session.issue, own, siblings)
+        if session.sibling_warning:
+            journal.note(f"{session.issue.id} shares files", session.sibling_warning)
 
     @staticmethod
     def _apply_flags(session: Session, flags: dict | None) -> None:
