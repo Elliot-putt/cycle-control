@@ -142,12 +142,12 @@ def test_no_conflict_nudge_while_the_stacked_base_is_still_moving(tmp_path, monk
 
 
 def test_a_settled_base_does_not_hold_the_conflict_back(tmp_path, monkeypatch):
-    watcher, session, clock, sent, state = conflicting_stack(tmp_path, monkeypatch)
+    watcher, session, _clock, sent, state = conflicting_stack(tmp_path, monkeypatch)
     assert dispatch(watcher, session, state) is True and len(sent) == 1
 
 
 def test_identical_conflict_prompts_are_not_sent_within_ten_minutes(tmp_path, monkeypatch):
-    watcher, session, clock, sent, state = conflicting_stack(tmp_path, monkeypatch)
+    watcher, session, clock, sent, _state = conflicting_stack(tmp_path, monkeypatch)
     prompt = conflict_prompt(7, "develop")
     assert watcher._wake_conflict(session, KEY, prompt) is True
     clock["now"] += 599

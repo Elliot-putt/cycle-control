@@ -210,7 +210,7 @@ def test_repeat_journal_notices_are_kept_once_an_hour_per_ticket_and_kind(tmp_pa
 
 
 def dismiss_rig(tmp_path, monkeypatch, code):
-    watcher, session, fake, clock = make_rig(tmp_path, monkeypatch)
+    watcher, session, _fake, _clock = make_rig(tmp_path, monkeypatch)
     calls = []
     watcher._run = lambda argv, **kw: (
         calls.append((argv, kw.get("cwd"))) or subprocess.CompletedProcess(argv, code, "", "no")
@@ -278,6 +278,4 @@ def test_an_unchanged_ticket_adds_nothing_to_the_feedback_file(tmp_path, monkeyp
 
 def test_without_a_ticket_check_nothing_is_asked(tmp_path, monkeypatch):
     watcher, session, _fake, _clock = make_rig(tmp_path, monkeypatch)
-    assert (
-        watcher.ticket_edited(SimpleNamespace(**{"issue": session.issue, "started_at": 0})) is False
-    )
+    assert watcher.ticket_edited(SimpleNamespace(issue=session.issue, started_at=0)) is False
