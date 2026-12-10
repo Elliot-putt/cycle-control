@@ -46,7 +46,7 @@ from cyclecontrol.sessions import (
     notify,
     screen_text,
 )
-from cyclecontrol.slack import SlackError, post_pr_link, posted_pr_links
+from cyclecontrol.slack import SlackError, post_pr_link, post_pr_links, posted_pr_links
 from cyclecontrol.worktrees import WorktreeError
 
 logger = logging.getLogger(__name__)
@@ -119,6 +119,28 @@ async def run_forever(
                 raise
             except Exception:
                 logger.exception("Catch-up after sleep failed; carrying on")
+
+
+def stack_order(prs: list[tuple[str, PullRequest]]) -> list[tuple[str, PullRequest]]:
+    """Bottom of the stack first: a PR is placed after the PR whose branch it is based on."""
+    heads = {pr.head: (repo, pr) for repo, pr in prs if pr.head}
+    ordered: list[tuple[str, PullRequest]] = []
+    seen: set[int] = set()
+
+    def place(item: tuple[str, PullRequest], depth: int = 0) -> None:
+        pr = item[1]
+        if pr.number in seen:
+            return
+        below = heads.get(pr.base)
+        if below is not None and below[1].number != pr.number and depth < 20:
+            place(below, depth + 1)
+        if pr.number not in seen:
+            seen.add(pr.number)
+            ordered.append(item)
+
+    for item in prs:
+        place(item)
+    return ordered
 
 
 class App:
@@ -452,8 +474,14 @@ class App:
         return web.json_response(self.state())
 
     async def post_wake(self, request: web.Request) -> web.Response:
+        body = await request.json() if getattr(request, "can_read_body", False) else {}
         try:
-            outcome = await asyncio.to_thread(self.sessions.wake, request.match_info["issue_id"])
+            outcome = await asyncio.to_thread(
+                self.sessions.wake,
+                request.match_info["issue_id"],
+                "",
+                bool(body.get("force")),
+            )
         except BuilderLockedError as failure:
             return web.json_response({"error": str(failure)}, status=409)
         except (UnmappedTeamError, WorktreeError, OSError) as failure:
@@ -476,6 +504,8 @@ class App:
         if session is None:
             return web.json_response({"error": "No session."}, status=404)
         settings = self.settings
+        body = await request.json() if getattr(request, "can_read_body", False) else {}
+        post_slack = not bool(body.get("labelOnly"))
         try:
             if settings.demo:
                 session.label_done, session.slack_link = True, "https://app.slack.com/demo-message"
@@ -491,8 +521,7 @@ class App:
                         return web.json_response(
                             {"error": f"PR #{pr.number} is still a draft."}, status=400
                         )
-                for repo, pr in prs:
-                    await asyncio.to_thread(self._approve_pr, session, repo, pr)
+                await asyncio.to_thread(self._approve_prs, session, prs, post_slack)
         except (GithubError, SlackError) as failure:
             self.sessions.save()
             return web.json_response({"error": str(failure)}, status=502)
@@ -543,9 +572,11 @@ class App:
         """Every PR the builder opened, oldest first, so a stack is labelled and posted as a whole.
 
         A link that does not resolve (a builder can mistype a repo name in its output) is skipped while another does."""
+        urls = list(session.pr_urls())
+        urls.extend(self.comments.open_stack_urls(session))
         linked = [
             match
-            for url in session.pr_urls()
+            for url in dict.fromkeys(urls)
             if (match := re.match(r"https://github\.com/([\w.-]+/[\w.-]+)/pull/(\d+)", url))
         ]
         if not linked:
@@ -568,7 +599,7 @@ class App:
                     failure = failure or error
             if not prs and failure:
                 raise failure
-        return App._with_stack_bases(prs, session.base)
+        return stack_order(App._with_stack_bases(stack_order(prs), session.base))
 
     @staticmethod
     def _with_stack_bases(
@@ -592,24 +623,50 @@ class App:
             prs.insert(0, (repo, below))
         return prs
 
-    def _approve_pr(self, session, repo: str, pr: PullRequest) -> None:
+    def _note_label(self, repo: str, number: int, label: str) -> None:
+        """Show the label at once. The card reads the cached PR state, which is only refreshed on the next
+        poll, so without this the card still asks for the label you just added."""
+        store = self.comments._store
+        state = store.state_of(f"{repo}#{number}")
+        if state is not None and label not in (state.get("labels") or []):
+            state["labels"] = [*(state.get("labels") or []), label]
+            store.save()
+
+    def _approve_prs(
+        self, session, prs: list[tuple[str, PullRequest]], post_slack: bool = True
+    ) -> None:
+        """Label every PR of the stack, then post the ones Slack has not seen as a single message."""
         settings = self.settings
         if session.label_done and not session.labelled:
             session.labelled = [session.pr_url_from_chat()]
         if session.slack_link and not session.slack_links:
             session.slack_links = {session.pr_url_from_chat(): session.slack_link}
-        if pr.url not in session.labelled:
+        for repo, pr in prs:
             merge_label = merge_label_for(repo, settings.merge_label)
             if merge_label and merge_label not in pr.labels:
                 add_label(repo, pr.number, merge_label)
-            session.labelled.append(pr.url)
+                self._note_label(repo, pr.number, merge_label)
+            if pr.url not in session.labelled:
+                session.labelled.append(pr.url)
             session.label_done = True
             self.sessions.save()
-        if pr.url not in session.slack_links:
-            link = post_pr_link(settings.claude_bin, settings.slack_channel_id, pr.title, pr.url)
+        unposted = [pr for _, pr in prs if pr.url not in session.slack_links]
+        if not unposted or not post_slack:
+            return
+        if len(unposted) == 1:
+            link = post_pr_link(
+                settings.claude_bin, settings.slack_channel_id, unposted[0].title, unposted[0].url
+            )
+        else:
+            link = post_pr_links(
+                settings.claude_bin,
+                settings.slack_channel_id,
+                [(pr.title, pr.url) for pr in unposted],
+            )
+        for pr in unposted:
             session.slack_links[pr.url] = link
-            session.slack_link = session.slack_link or link
-            self.sessions.save()
+        session.slack_link = session.slack_link or link
+        self.sessions.save()
 
     async def post_send(self, request: web.Request) -> web.Response:
         session = self.sessions.get(request.match_info["issue_id"])

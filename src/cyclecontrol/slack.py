@@ -43,6 +43,17 @@ def prompt_for(channel_id: str, message: str, tool: str) -> str:
 def post_pr_link(
     claude_bin: str, channel_id: str, title: str, url: str, draft: bool = False
 ) -> str:
+    return _post(claude_bin, channel_id, link_message(title, url), draft)
+
+
+def post_pr_links(
+    claude_bin: str, channel_id: str, prs: list[tuple[str, str]], draft: bool = False
+) -> str:
+    """A stack goes to Slack as one message, one link per line, so the channel sees it as a single post."""
+    return _post(claude_bin, channel_id, "\n".join(link_message(t, u) for t, u in prs), draft)
+
+
+def _post(claude_bin: str, channel_id: str, message: str, draft: bool) -> str:
     tool = DRAFT_TOOL if draft else SEND_TOOL
     argv = [
         claude_bin,
@@ -59,7 +70,7 @@ def post_pr_link(
     with tempfile.TemporaryDirectory() as cwd:
         result = subprocess.run(
             argv,
-            input=prompt_for(channel_id, link_message(title, url), tool),
+            input=prompt_for(channel_id, message, tool),
             capture_output=True,
             text=True,
             check=False,

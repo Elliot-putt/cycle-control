@@ -94,7 +94,7 @@ REQUEUE_SCRIPT = Path.home() / ".claude" / "spp" / "requeue.sh"
 RESUME_GRACE_SECONDS = 45
 RESUME_GIVE_UP_SECONDS = 600
 REVIVE_RETRY_SECONDS = 60
-CONFLICT_COOLDOWN_SECONDS = 600
+CONFLICT_COOLDOWN_SECONDS = 120
 
 
 def find_latest_pr(repo: str, branch: str) -> Any:
@@ -102,6 +102,20 @@ def find_latest_pr(repo: str, branch: str) -> Any:
     if found is None:
         raise GithubError(f"No PR for {branch}")
     return found
+
+
+def pr_node(record: dict[str, Any] | None) -> dict[str, Any]:
+    """What the overview canvas draws for one PR: its CI, approval, conflicts and open threads."""
+    state = (record or {}).get("state") or {}
+    return {
+        "ci": state.get("ci") or "",
+        "failing": list(state.get("failing") or []),
+        "approved": bool(state.get("approved")),
+        "conflicting": bool(state.get("conflicting")),
+        "draft": bool(state.get("draft")),
+        "unresolved": int(state.get("unresolved") or 0),
+        "labels": list(state.get("labels") or []),
+    }
 
 
 class CommentWatcher:
@@ -627,6 +641,7 @@ class CommentWatcher:
         self._retry_conflicts()
         self._unstick()
         self._try_requeue()
+        self._nudge_dismiss()
         self._announce()
         return delivered
 
@@ -942,6 +957,42 @@ class CommentWatcher:
                     "requeue.sh failed for %s: %s", session.issue.id, str(result.stderr)[:200]
                 )
 
+    def _nudge_dismiss(self) -> None:
+        """One approval merges a PR. When someone approved but another reviewer's request for changes still
+        stands (the feedback is answered, CI is green), the app spots it and the builder, which owns the
+        script, dismisses it. Told once per head commit."""
+        for session in self._sessions.all():
+            team = self._team_of(session)
+            number = self._store.numbers.get(session.issue.id)
+            if session.stopped or team is None or number is None or not session.pty.is_alive():
+                continue
+            if session.health(self._settings.waiting_after_seconds) != "waiting":
+                continue
+            key = self.pr_key(team, number)
+            state = self._store.state_of(key) or {}
+            if not (
+                state.get("open")
+                and state.get("approved")
+                and state.get("blocking")
+                and state.get("unresolved", 1) == 0
+                and state.get("ci") == "SUCCESS"
+            ):
+                continue
+            flag = f"dismiss-nudge:{key}:{state.get('head', '')}"
+            if self._store.notified(flag):
+                continue
+            self._store.set_notified(flag, True)
+            self._store.save()
+            who = ", ".join("@" + b for b in state["blocking"])
+            session.send(
+                text=(
+                    f"PR #{number} is approved, but {who} still has a request for changes open. Every thread is "
+                    "answered and CI is green, and one approval is enough to merge. Run ~/.claude/spp/dismiss.sh "
+                    "on it, then ~/.claude/spp/requeue.sh if it lost its merge label, and tell me what you did."
+                )
+            )
+            logger.info("Told %s to dismiss %s's review on %s", session.issue.id, who, key)
+
     def _announce(self) -> None:
         """Tell you once when a PR becomes ready to merge, and when a re-queue was refused."""
         announced: set[str] = set()
@@ -1165,6 +1216,27 @@ class CommentWatcher:
         self._store.mark_delivered(key, self._clock())
         self._store.save()
 
+    def open_stack_urls(self, session: Session) -> list[str]:
+        """The still-open PRs of the builder's own stack, from what is already tracked (no network)."""
+        try:
+            known = self._known_prs(session)
+        except Exception:
+            logger.exception("Could not list the stack of %s", session.issue.id)
+            return []
+        if len(known) < 2:
+            return []
+        urls = []
+        for team, number, key in known:
+            state = self._store.state_of(key) or {}
+            if (
+                state.get("merged")
+                or state.get("open") is False
+                or self.owner_elsewhere(session, key)
+            ):
+                continue
+            urls.append(f"https://github.com/{team.github_repo}/pull/{number}")
+        return urls
+
     def view(self, session: Session) -> dict[str, Any]:
         team = self._team_of(session)
         number = self._store.numbers.get(session.issue.id)
@@ -1188,6 +1260,7 @@ class CommentWatcher:
                 "merged": bool(r and (r.get("state") or {}).get("merged")),
                 "open": bool(r is None or (r.get("state") or {}).get("open", True)),
                 "owner": owner,
+                **pr_node(r),
             }
             for (t, n, _), r, owner in zip(known, raw_records, owners)
         ]
@@ -1196,6 +1269,7 @@ class CommentWatcher:
         view.update(
             {
                 "stack": stack if len(stack) > 1 else [],
+                "prs": stack,
                 "hasPr": number is not None,
                 # Some repos (consumer-v3) have no merge queue: Approve there only posts to Slack.
                 "noQueue": bool(

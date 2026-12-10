@@ -19,8 +19,8 @@
 
   let state = null;
   let activity = { feed: [], question: null, unavailable: false };
-  let filter = store.get("filter", "mine");
-  let startAs = store.get("startAs", "plan");
+  let filter = "mine";
+  let startAs = "auto";
   let agentView = store.get("agentView", "open") === "open" ? "open" : "done";
   let selected = store.get("selected", "");
   let tab = "activity";
@@ -67,7 +67,9 @@
 
   const MERGE_LABELS = ["mergequeue", "Merge Queue: Good to Go"];
   // Approved here means "in the merge queue": Cycle's own flag, or the PR already carries the merge label.
-  const approvedOf = (s) => !!s.approved || !!(s.comments && s.comments.status && (s.comments.status.labels || []).some((l) => MERGE_LABELS.includes(l)));
+  const unqueuedOf = (s) => ((s.comments && s.comments.prs) || []).filter((p) => p.open && !p.merged && !p.owner && !p.draft && !/\/street-infra\//.test(p.url || "") && !(p.labels || []).some((l) => MERGE_LABELS.includes(l)));
+  const approvedOf = (s) => (!!s.approved || !!(s.comments && s.comments.status && (s.comments.status.labels || []).some((l) => MERGE_LABELS.includes(l)))) && unqueuedOf(s).length === 0;
+  const partialOf = (s) => !!s.approved && unqueuedOf(s).length > 0;
   const noQueueOf = (s) => !!(s.comments && s.comments.noQueue);
   const isMerged = (s) => !!(s.comments && s.comments.status && s.comments.status.merged);
 
@@ -160,7 +162,7 @@
   const isReviewOnly = (s) => {
     const stage = s.comments && s.comments.stage;
     const c = s.comments || {};
-    if (!(s.prUrl || knownPrUrl(s)) || approvedOf(s) || s.slackLink || isMerged(s)) return false;
+    if (!(s.prUrl || knownPrUrl(s)) || approvedOf(s) || (s.slackLink && !partialOf(s)) || isMerged(s)) return false;
     const o = outcomeOf(s);
     if (o === "failed" || o === "ended" || o === "finished" || o === "done") return false;
     if (c.needsYou > 0 || c.waiting > 0 || s.attention) return false;
@@ -175,7 +177,7 @@
     if (c.needsYou > 0 || s.attention || c.gaveUp || c.roundsPaused || c.conflictStuck || (c.stuck && c.stuck.who === "you")) return "needs";
     if (isReviewOnly(s)) return "review";
     if (c.waiting > 0 || o === "working") return "working";
-    if (approvedOf(s) || s.slackLink || isMerged(s) || o === "sleeping" || s.phase === "human") return "parked";
+    if (approvedOf(s) || (s.slackLink && !partialOf(s)) || isMerged(s) || o === "sleeping" || s.phase === "human") return "parked";
     return "working";
   }
 
@@ -284,8 +286,6 @@
     const slots = state.maxBuilders ? ` · ${state.slotsUsed}/${state.maxBuilders} builders · ${state.liveBuilders || 0}/${state.maxLiveBuilders || 0} live` : "";
     $("cycle-meta").textContent = c ? `${c.days_left}d left · ${c.done}/${c.total}${slots}` : "";
     $("burn").style.right = c && c.total ? `${100 - Math.round((c.done / c.total) * 100)}%` : "100%";
-    document.querySelectorAll("#filter button").forEach((b) => b.classList.toggle("on", b.dataset.filter === filter));
-    document.querySelectorAll("#startas button").forEach((b) => b.classList.toggle("on", b.dataset.startas === startAs));
     const err = $("error");
     err.hidden = !(state.error || message);
     err.textContent = message || state.error;
@@ -339,8 +339,9 @@
 
   function renderHead() {
     const s = session();
-    $("empty").hidden = !!s;
-    $("panel").hidden = !s;
+    const overviewOn = !$("overview").hidden;
+    $("empty").hidden = !!s || overviewOn;
+    $("panel").hidden = !s || overviewOn;
     if (!s) return;
     const o = outcomeOf(s);
     $("m-id").textContent = s.id;
@@ -407,7 +408,7 @@
       const title = { sleeping: "Sleeping", ended: "Ended", failed: "Crashed", finished: "Closed without merging" }[o];
       const why = finished ? "Its PR was closed without merging, so the builder was ended and will not restart on launch. It leaves the panel two weeks after closing." : o === "sleeping" ? "It was only waiting, so its process was ended to free memory. Its conversation is saved." : o === "ended" ? "Its process quit (Ctrl-C twice does that). Its conversation is saved." : "Its process crashed. Its conversation is saved.";
       const how = finished ? "Wake it only if you still need it." : "Sending a message wakes it with that message; new review feedback wakes it on its own.";
-      parts.push(`<div class="ask"><b>${title}</b><div class="md"><p>${why} ${how}</p></div><div class="actions"><button class="send" data-wake="${esc(s.id)}" ${busy ? "disabled" : ""}>${busy ? "Waking…" : "Wake"}</button></div></div>`);
+      parts.push(`<div class="ask"><b>${title}</b><div class="md"><p>${why} ${how}</p></div><div class="actions"><button class="send" data-wake="${esc(s.id)}" ${busy ? "disabled" : ""}>${busy ? "Waking…" : "Wake"}</button><button class="ghost danger" title="Start it now even though every builder slot is taken. It uses extra memory until another builder finishes." data-wake="${esc(s.id)}" data-force="1" ${busy ? "disabled" : ""}>Force wake: ignore the slot limit</button></div></div>`);
     }
     if (s.comments && s.comments.needsYou) {
       parts.push(`<div class="ask"><b>Review comments</b><div class="md"><p>${s.comments.needsYou} comment${s.comments.needsYou === 1 ? "" : "s"} need${s.comments.needsYou === 1 ? "s" : ""} you. The builder drafted a reply for each.</p></div><div class="actions"><button class="send" data-comments="${esc(s.id)}">Open comments</button></div></div>`);
@@ -417,11 +418,11 @@
     } else if (s.prUrl || knownPrUrl(s)) {
       const prUrl = s.prUrl || knownPrUrl(s);
       const busy = approving.has(s.id);
-      const posted = !approvedOf(s) && s.slackLink ? `<p class="okline">You posted it in Slack yourself: <a href="${esc(safeUrl(s.slackLink))}" target="_blank" rel="noopener">message</a>. Approve now only adds the merge-queue label.</p>` : "";
-      const done = approvedOf(s)
-        ? `<p class="okline">${noQueueOf(s) ? "This repo has no merge queue, so no label was added" : "You added mergequeue"}${s.slackLink ? `${noQueueOf(s) ? "; you posted it in Slack" : " and posted in Slack"}: <a href="${esc(safeUrl(s.slackLink))}" target="_blank" rel="noopener">message</a>` : ""}.</p>`
-        : `${posted}<div class="actions"><button class="ghost" data-changes="${esc(s.id)}">Request changes</button><button class="send" data-approve="${esc(s.id)}" ${busy ? "disabled" : ""}>${busy ? "Approving…" : confirming === s.id ? "Confirm approve" : "Approve"}</button></div>`;
-      parts.push(`<div class="ask pr ${approvedOf(s) ? "approved" : ""}"><b>${approvedOf(s) ? (noQueueOf(s) ? "Posted in Slack by you, merge it yourself once approved" : "Added to the merge queue by you") : s.slackLink ? "Posted in Slack by you, not queued yet" : "PR needs you: review it and approve"}</b><p>${rich(prUrl)}</p>${done}</div>`);
+      const plan = planOf(s);
+      const slackLine = s.slackLink ? ` <a href="${esc(safeUrl(s.slackLink))}" target="_blank" rel="noopener">Slack message</a>.` : "";
+      const button = plan.button ? `<div class="actions"><button class="ghost" data-changes="${esc(s.id)}">Request changes</button><button class="send" data-approve="${esc(s.id)}" ${busy ? "disabled" : ""}>${busy ? plan.busy : confirming === s.id ? "Confirm: " + plan.button : plan.button}</button></div>` : "";
+      const done = `<p class="okline">${plan.note}${slackLine}</p>${button}`;
+      parts.push(`<div class="ask pr ${plan.mode === "done" ? "approved" : ""}"><b>${plan.title}</b>${[...new Set([...String(prUrl).split(/\s+/).filter(Boolean), ...stackOf(s).filter((p) => p.open && !p.merged && !p.owner).map((p) => p.url)])].map((u) => `<p>${rich(u)}</p>`).join("")}${done}</div>`);
     } else if (q || waiting) {
       const raw = q ? q.text : s.latest || "The agent is idle and waiting for your input.";
       const text = q && q.kind === "text" && q.options.length ? raw.split("\n").filter((l) => !/^\s*\d+[.)]\s/.test(l)).join("\n").trim() : raw;
@@ -583,6 +584,7 @@
   }
 
   function select(id) {
+    if (window.cycleOverviewOff) window.cycleOverviewOff();
     selected = id;
     store.set("selected", id);
     tab = "activity";
@@ -723,7 +725,7 @@
     }
     if (d.changes) return requestChanges();
     if (d.approve) return approve(d.approve);
-    if (d.wake) return wake(d.wake);
+    if (d.wake) return wake(d.wake, !!d.force);
     if (d.key) return send({ key: d.key });
     if (d.opt) return d.kind === "text" ? send({ text: d.opt }) : send({ key: d.opt });
     if (t.id === "m-stop") { state = await api(`/api/sessions/${encodeURIComponent(selected)}/stop`, {}); return render(); }
@@ -749,6 +751,27 @@
     if (!c || !c.hasPr || !c.repoUrl || !c.prNumber) return "";
     return `${c.repoUrl}/pull/${c.prNumber}`;
   }
+  function planOf(s) {
+    const st = (s.comments && s.comments.status) || {};
+    const queued = approvedOf(s);
+    const unq = unqueuedOf(s).length || 1;
+    const prs = unq === 1 ? "1 PR" : `${unq} PRs`;
+    if (noQueueOf(s)) {
+      return s.slackLink
+        ? { mode: "done", title: "Posted in Slack, merge it yourself once approved", note: "This repo has no merge queue, so there is no label to add. You posted it in Slack:" }
+        : { mode: "slack", title: "PR needs you: review it and post it", note: "This repo has no merge queue. The button only posts the PR links to Slack.", button: "Post to Slack", busy: "Posting to Slack…" };
+    }
+    if (queued && s.slackLink) return { mode: "done", title: "Added to the merge queue by you", note: "mergequeue is on, and it is posted in Slack:" };
+    if (queued) return { mode: "slack", title: "In the merge queue, not posted in Slack yet", note: "mergequeue is already on. The button only posts the PR links to Slack; no labels change.", button: "Post to Slack", busy: "Posting to Slack…" };
+    const fresh = partialOf(s) ? "New PRs came in after you approved. " : "";
+    if (s.slackLink || st.approved) {
+      const why = s.slackLink ? "It is already posted in Slack." : "A reviewer already approved it.";
+      return { mode: "label", title: `${fresh || ""}Add the mergequeue label`, note: `${fresh}${why} The button adds mergequeue to ${prs} and posts nothing to Slack.`, button: "Add mergequeue label", busy: "Adding label…" };
+    }
+    return { mode: "both", title: `${fresh}PR needs you: review it and approve`, note: `${fresh}The button adds mergequeue to ${prs} and posts the links to Slack.`, button: "Approve: add mergequeue and post to Slack", busy: "Approving…" };
+  }
+  const labelOnlyOf = (s) => planOf(s).mode === "label";
+
   async function approve(id) {
     if (confirming !== id) {
       confirming = id;
@@ -763,7 +786,7 @@
     bodyJson = "";
     render();
     try {
-      state = await api(`/api/sessions/${encodeURIComponent(id)}/approve`, {});
+      state = await api(`/api/sessions/${encodeURIComponent(id)}/approve`, { labelOnly: labelOnlyOf(state.sessions.find((x) => x.id === id) || {}) });
     } catch (e) {
       message = /^(404 )?Not Found$/i.test(e.message) ? "Restart Cycle Control to enable Approve." : `Approve failed: ${e.message}`;
     } finally {
@@ -774,13 +797,13 @@
     }
   }
 
-  async function wake(id) {
+  async function wake(id, force = false) {
     waking.add(id);
     message = "";
     bodyJson = "";
     render();
     try {
-      state = await api(`/api/sessions/${encodeURIComponent(id)}/wake`, {});
+      state = await api(`/api/sessions/${encodeURIComponent(id)}/wake`, { force });
       if ((state.queue || []).some((q) => q.id === id)) message = `${id} is queued: ${state.liveBuilders}/${state.maxLiveBuilders} builders are live. It wakes when a slot frees.`;
     } catch (e) {
       message = /not found/i.test(e.message) ? "Restart Cycle Control to enable Wake." : `Wake ${id}: ${e.message}`;
@@ -939,6 +962,28 @@
     render();
   }
 
+  window.cycleInfo = (s) => {
+    const c = s.comments || {};
+    const stage = c.stage;
+    const bucket = isMerged(s) ? "merged" : agentBucket(s);
+    const notes = [];
+    if (approvedOf(s)) notes.push(noQueueOf(s) ? "You posted it in Slack" : "You added mergequeue");
+    else if (s.slackLink) notes.push("You posted it in Slack");
+    if (c.needsYou) notes.push(`${c.needsYou} comment${c.needsYou > 1 ? "s" : ""} need you`);
+    if (c.addressed) notes.push(`addressed ${c.addressed}`);
+    if (c.waiting) notes.push(`${c.waiting} waiting`);
+    if (c.lane) notes.push(c.lane);
+    if (c.gaveUp) notes.push("builder gave up");
+    if (c.conflictStuck) notes.push("conflict stuck");
+    if (c.roundsPaused) notes.push("review rounds paused");
+    if (c.stuck && c.stuck.who === "you") notes.push("stuck on you");
+    return { bucket, headline: stage ? stage.headline : "", tone: stage ? stage.tone : "", queued: approvedOf(s), slack: !!s.slackLink || (approvedOf(s) && noQueueOf(s)), notes, merged: isMerged(s) };
+  };
+  window.cycleMergeLabels = MERGE_LABELS;
+  window.cycleState = () => state;
+  window.cycleSelect = select;
+  window.cycleSelected = () => selected && session();
+  window.cycleRender = () => { headJson = ""; bodyJson = ""; render(); };
   let assetsVersion = "";
   async function poll() {
     try {
@@ -952,8 +997,6 @@
   }
   // The server remembers these across restarts; the page's own storage is only a first guess.
   fetch("/api/prefs").then((r) => r.json()).then((p) => {
-    if (p.filter) filter = p.filter;
-    if (p.startAs) startAs = p.startAs;
     if (p.agentView) agentView = p.agentView === "open" ? "open" : "done";
     railJson = ""; bodyJson = "";
     if (state) render();

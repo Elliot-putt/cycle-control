@@ -210,6 +210,17 @@ def test_a_builder_at_the_human_phase_does_not_hold_a_slot(tmp_path, monkeypatch
     assert manager.request_start(issue("PP-4"), "plan") == "queued"
 
 
+def test_ignore_cap_starts_a_builder_even_when_every_slot_is_taken_and_clears_its_queue_entry(
+    tmp_path, monkeypatch
+):
+    manager = SessionManager(settings_for(tmp_path, max_builders=1))
+    started_log(manager, monkeypatch, tmp_path)
+    manager.request_start(issue("PP-1"), "plan")
+    assert manager.request_start(issue("PP-2"), "plan") == "queued"
+    assert manager.request_start(issue("PP-2"), "plan", ignore_cap=True) == "started"
+    assert manager.queued_ids() == set()
+
+
 def test_cancelling_a_queued_builder_removes_it(tmp_path, monkeypatch):
     manager = SessionManager(settings_for(tmp_path, max_builders=1))
     started_log(manager, monkeypatch, tmp_path)
@@ -612,13 +623,21 @@ def test_approving_a_stack_labels_and_posts_every_pr_and_skips_what_was_already_
         "Frontend: https://github.com/o/abc/pull/35122\n"
     )
     session.label_done, session.slack_link = True, "https://x.slack.com/front"
-    labelled, posted = [], []
+    labelled, posted, on_github = [], [], {35122}
     monkeypatch.setattr(
         server,
         "get_pr",
-        lambda repo, n: PullRequest(n, f"PR {n}", f"https://github.com/{repo}/pull/{n}", False, []),
+        lambda repo, n: PullRequest(
+            n,
+            f"PR {n}",
+            f"https://github.com/{repo}/pull/{n}",
+            False,
+            [settings.merge_label] if n in on_github else [],
+        ),
     )
-    monkeypatch.setattr(server, "add_label", lambda repo, n, label: labelled.append((n, label)))
+    monkeypatch.setattr(
+        server, "add_label", lambda repo, n, label: (labelled.append((n, label)), on_github.add(n))
+    )
     monkeypatch.setattr(
         server,
         "post_pr_link",
@@ -832,7 +851,7 @@ def test_approving_a_stacked_pr_walks_down_to_its_base_pr(tmp_path, monkeypatch)
         return opened[branch]
 
     monkeypatch.setattr(server, "find_open_pr", find_open)
-    settings = settings_for(tmp_path)
+    settings = settings_for(tmp_path, comments_file=str(tmp_path / "c.json"))
     app = server.App(settings)
     session = add_session(app.sessions, tmp_path, issue("SLM-1428", "ABC"), phase="ci")
     session.pty = ChattyPty("no links here\n")
@@ -997,3 +1016,85 @@ def test_a_nuked_ticket_starts_again_once_you_press_start(tmp_path, monkeypatch)
     assert manager.request_start(issue("PP-1"), "plan") == "nuked"
     manager.allow_restart("PP-1")
     assert manager.request_start(issue("PP-1"), "plan") == "started"
+
+
+def test_approving_a_stack_posts_every_pr_in_one_slack_message(tmp_path, monkeypatch):
+    import asyncio
+    from types import SimpleNamespace
+
+    from cyclecontrol import server
+    from cyclecontrol.github import PullRequest
+
+    settings = settings_for(tmp_path, comments_file=str(tmp_path / "c.json"))
+    app = server.App(settings)
+    session = add_session(app.sessions, tmp_path, issue("SLM-1904", "ABC"), phase="human")
+    session.pty = ChattyPty("https://github.com/o/abc/pull/30\n")
+    monkeypatch.setattr(
+        app.comments,
+        "open_stack_urls",
+        lambda s: [f"https://github.com/o/abc/pull/{n}" for n in (30, 10, 20)],
+    )
+    heads = {10: ("a", "develop"), 20: ("b", "a"), 30: ("c", "b")}
+    monkeypatch.setattr(
+        server,
+        "get_pr",
+        lambda repo, n: PullRequest(
+            n, f"PR {n}", f"https://github.com/{repo}/pull/{n}", False, [], heads[n][1], heads[n][0]
+        ),
+    )
+    monkeypatch.setattr(server, "find_open_pr", lambda *a: (_ for _ in ()).throw(AssertionError))
+    labelled, single, many = [], [], []
+    monkeypatch.setattr(server, "add_label", lambda repo, n, label: labelled.append(n))
+    monkeypatch.setattr(server, "post_pr_link", lambda *a: single.append(a[2]) or "x")
+    monkeypatch.setattr(
+        server,
+        "post_pr_links",
+        lambda b, c, prs: many.append([t for t, _ in prs]) or "https://x.slack.com/s",
+    )
+    request = SimpleNamespace(match_info={"issue_id": "SLM-1904"})
+    assert asyncio.run(app.post_approve(request)).status == 200
+    assert labelled == [10, 20, 30], "bottom of the stack first"
+    assert single == [] and many == [["PR 10", "PR 20", "PR 30"]], "one message, all three"
+    assert set(session.slack_links.values()) == {"https://x.slack.com/s"}
+
+
+def test_the_overview_node_carries_each_prs_ci_approval_and_conflicts():
+    from cyclecontrol.commentwatch import pr_node
+
+    node = pr_node(
+        {"state": {"ci": "FAILURE", "failing": ["lint"], "approved": True, "unresolved": 2}}
+    )
+    assert (node["ci"], node["failing"], node["approved"], node["unresolved"]) == (
+        "FAILURE",
+        ["lint"],
+        True,
+        2,
+    )
+    assert pr_node(None)["approved"] is False
+
+
+def test_approving_with_label_only_adds_the_label_and_posts_nothing_to_slack(tmp_path, monkeypatch):
+    import asyncio
+    from types import SimpleNamespace
+
+    from cyclecontrol import server
+    from cyclecontrol.github import PullRequest
+
+    app = server.App(settings_for(tmp_path, comments_file=str(tmp_path / "c.json")))
+    session = add_session(app.sessions, tmp_path, issue("SLM-1955", "ABC"), phase="human")
+    session.pty = ChattyPty("https://github.com/o/abc/pull/5\n")
+    monkeypatch.setattr(
+        server,
+        "get_pr",
+        lambda repo, n: PullRequest(n, "PR", f"https://github.com/{repo}/pull/{n}", False, []),
+    )
+    labelled, posted = [], []
+    monkeypatch.setattr(server, "add_label", lambda repo, n, label: labelled.append(n))
+    monkeypatch.setattr(server, "post_pr_link", lambda *a: posted.append(a) or "x")
+
+    async def body():
+        return {"labelOnly": True}
+
+    request = SimpleNamespace(match_info={"issue_id": "SLM-1955"}, json=body, can_read_body=True)
+    assert asyncio.run(app.post_approve(request)).status == 200
+    assert labelled == [5] and posted == [] and session.slack_link == ""

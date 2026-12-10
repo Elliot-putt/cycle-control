@@ -505,8 +505,9 @@ def test_cancelled_issues_are_dropped_from_the_cycle_and_the_family():
     parent["children"] = {
         "nodes": [node("SLM-3", "canceled", "SLM-9"), node("SLM-4", "unstarted", "SLM-9")]
     }
-    merged = merge_family(issues, {"p": parent}, set())
+    merged = merge_family(issues, {"p": parent}, {"SLM-4"})
     assert [i.id for i in merged] == ["SLM-1", "SLM-9", "SLM-4"]
+    assert [i.id for i in merge_family(issues, {"p": parent}, set())] == ["SLM-1", "SLM-9"]
 
 
 def test_a_sleep_during_a_slow_step_is_still_caught():

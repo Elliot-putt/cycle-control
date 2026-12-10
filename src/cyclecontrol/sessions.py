@@ -524,19 +524,22 @@ class SessionManager:
         resume_id: str = "",
         prompt: str = "",
         force: bool = False,
+        ignore_cap: bool = False,
     ) -> str:
-        """Start now if a slot is free, else queue. Returns started, queued or running."""
+        """Start now if a slot is free (or ignore_cap), else queue. Returns started, queued or running."""
         if issue.id in self._nuked:
             return "nuked"
         existing = self._sessions.get(issue.id)
         if existing and existing.pty.is_alive():
             return "running"
         if issue.id in self.queued_ids():
-            return "queued"
+            if not ignore_cap:
+                return "queued"
+            self._queue = [e for e in self._queue if e["issue"]["id"] != issue.id]
         if issue.assignee and not issue.is_mine and not (force or resume or existing):
             raise NotYoursError(f"{issue.id} is assigned to {issue.assignee}.")
         team = self._team(issue)
-        if self.slot_free(review=resume and self.is_review_builder(issue.id)):
+        if ignore_cap or self.slot_free(review=resume and self.is_review_builder(issue.id)):
             self.start(
                 issue,
                 mode,
@@ -715,7 +718,7 @@ class SessionManager:
         ]
         write_registry(self._settings.state_path, sessions, self._queue)
 
-    def wake(self, issue_id: str, prompt: str = "") -> str:
+    def wake(self, issue_id: str, prompt: str = "", ignore_cap: bool = False) -> str:
         """Bring a sleeping builder back with its conversation, and give it the prompt if there is one.
 
         Returns started, queued or running. A running builder is given the prompt directly.
@@ -741,6 +744,7 @@ class SessionManager:
             flags=flags_of(session),
             resume_id=found.stem if found else "",
             prompt=prompt,
+            ignore_cap=ignore_cap,
         )
 
     def sleep_idle(self, now: float | None = None) -> list[Session]:

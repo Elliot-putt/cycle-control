@@ -221,11 +221,12 @@ def aviator_conflict(pr: dict[str, Any]) -> bool:
 def conflict_prompt(number: int, base: str) -> str:
     """What the builder is told, with no human in the loop, when its PR conflicts with the base."""
     return (
-        f"PR #{number} has merge conflicts with {base}. Resolve them yourself now: rebase onto origin/{base} (never merge it in), "
+        f"PR #{number} has merge conflicts with {base}. Resolve them yourself now: `git fetch origin {base}` first (the base keeps moving, "
+        f"so an old fetch hides the conflict), then rebase onto origin/{base} (never merge it in), "
         "keep the base's version and re-apply this PR's intent, run the touched tests, push with --force-with-lease, then run "
-        "~/.claude/spp/requeue.sh so Aviator re-queues it. Do not ask Elliot. "
+        "~/.claude/spp/requeue.sh so Aviator re-queues it (Aviator puts `blocked` back when a merge attempt fails, so if requeue.sh says the PR is not blocked, look at the labels on GitHub again a minute later). Do not ask Elliot. "
         f"The conflict is with {base}, the PR's own base, which for a stacked PR is the previous branch and not develop. "
-        f"Before you say it is resolved, check: `git merge-tree --write-tree HEAD origin/{base}` prints no CONFLICT line, "
+        f"Before you say it is resolved, run `git fetch origin {base}` AGAIN and check `git merge-tree --write-tree HEAD origin/{base}` prints no CONFLICT line, "
         f"and `gh pr view {number} --json mergeable` is no longer CONFLICTING (it can take a minute after the push)."
     )
 
@@ -837,7 +838,8 @@ def review_stage(
             "headline": f"Merge conflicts with {base}",
             "next": "Aviator cannot merge it until they are resolved. The builder resolves them and re-queues the PR.",
         }
-    if mergeability_pending(state):
+    ready_but_unchecked = state.get("approved") and ci == "success" and not unresolved
+    if mergeability_pending(state) and not ready_but_unchecked:
         return {
             "tone": "wait",
             "headline": "GitHub is still checking for conflicts",
@@ -930,9 +932,9 @@ def review_stage(
             "next": "The app re-queues it within 5 minutes if you added mergequeue; otherwise add it yourself.",
         }
     return {
-        "tone": "need",
-        "headline": "Approved and ready to merge",
-        "next": "Press Add to merge queue.",
+        "tone": "review",
+        "headline": "Ready for your approval",
+        "next": "A reviewer already approved it. Approve here to add mergequeue; nothing else is left.",
     }
 
 

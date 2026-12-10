@@ -284,7 +284,7 @@ def _state(**over):
             {"status": "refused", "reasons": ["CI is failure"]},
             "Blocked by Aviator, re-queue refused",
         ),
-        (_state(), 0, 0, None, "Approved and ready to merge"),
+        (_state(), 0, 0, None, "Ready for your approval"),
         (_state(open=False, merged=True), 0, 0, None, "Merged"),
         (_state(open=False), 0, 0, None, "Closed without merging"),
     ],
@@ -421,7 +421,11 @@ def test_an_unknown_mergeable_is_not_ready_and_is_rechecked_soon():
         )
         is False
     )
-    assert review_stage(unknown, 0, 0, None)["headline"] == "GitHub is still checking for conflicts"
+    unapproved = pr_state(full_pr(mergeable="UNKNOWN", reviews={"nodes": []}))
+    assert (
+        review_stage(unapproved, 0, 0, None)["headline"] == "GitHub is still checking for conflicts"
+    )
+    assert review_stage(unknown, 0, 0, None)["headline"] == "Ready for your approval"
     assert is_ready_to_merge(pr_state(full_pr(mergeable="MERGEABLE"))) is True
 
 
@@ -544,7 +548,7 @@ def test_amber_is_only_for_what_you_must_do():
         == "work"
     )
     assert (
-        review_stage(_state(), 0, 0, None)["tone"] == "need"
+        review_stage(_state(), 0, 0, None)["tone"] == "review"
     )  # approved and ready: you add it to the queue
     assert (
         review_stage(_state(), 2, 0, None)["tone"] == "need"

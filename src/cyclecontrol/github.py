@@ -19,6 +19,7 @@ class PullRequest:
     is_draft: bool
     labels: list[str]
     base: str = ""
+    head: str = ""
 
 
 def _gh(*args: str) -> str:
@@ -54,7 +55,7 @@ def find_open_pr(repo: str, branch: str) -> PullRequest:
         "--limit",
         "1",
         "--json",
-        "number,title,url,isDraft,labels,baseRefName",
+        "number,title,url,isDraft,labels,baseRefName,headRefName",
     )
     found = json.loads(out)
     if not found:
@@ -67,6 +68,7 @@ def find_open_pr(repo: str, branch: str) -> PullRequest:
         pr["isDraft"],
         [label["name"] for label in pr["labels"]],
         pr.get("baseRefName", ""),
+        pr.get("headRefName", ""),
     )
 
 
@@ -124,7 +126,7 @@ def get_pr(repo: str, number: int) -> PullRequest:
         "--repo",
         repo,
         "--json",
-        "number,title,url,isDraft,labels,baseRefName",
+        "number,title,url,isDraft,labels,baseRefName,headRefName",
     )
     pr = json.loads(out)
     return PullRequest(
@@ -134,6 +136,7 @@ def get_pr(repo: str, number: int) -> PullRequest:
         pr["isDraft"],
         [label["name"] for label in pr["labels"]],
         pr.get("baseRefName", ""),
+        pr.get("headRefName", ""),
     )
 
 

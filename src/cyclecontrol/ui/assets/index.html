@@ -24,15 +24,8 @@
   <div id="app" class="app" hidden>
     <aside class="rail">
       <div class="rail-h">
-        <div class="cycle"><b id="cycle-name">Cycle</b><span id="cycle-meta"></span></div>
+        <div class="cycle"><b id="cycle-name">Cycle</b><span id="cycle-meta"></span><button class="ov-btn" id="ov-btn">Overview</button></div>
         <div class="burn"><i id="burn"></i></div>
-        <div class="lane-mode">
-          <div class="seg" id="filter"><button data-filter="mine">Mine</button><button data-filter="team">Team</button></div>
-          <div class="startas">
-            <small>Start as</small>
-            <div class="seg" id="startas"><button data-startas="plan">Plan</button><button data-startas="auto">Auto</button></div>
-          </div>
-        </div>
         <div class="agentview-row"><div class="seg" id="agentview"><button data-agentview="open">Open</button><button data-agentview="done">Done</button></div></div>
         <p id="error" class="err-text" hidden></p>
       </div>
@@ -41,6 +34,16 @@
 
     <main class="main">
       <div id="empty" class="empty">Start an issue, or select an agent to see what it needs.</div>
+      <section id="overview" class="overview" hidden>
+        <div class="ov-bar"><b>Overview</b><span id="ov-count" class="mono"></span><span class="ov-hint mono">drag to pan · pinch or ctrl+scroll to zoom</span><button class="ghost" id="ov-fit">Fit</button></div>
+        <div id="ov-canvas" class="ov-canvas"><div id="ov-world" class="ov-world"></div><div id="ov-empty" class="empty" hidden>No open sessions.</div></div>
+        <div id="ov-dispatch" class="ov-dispatch" hidden>
+          <b id="ov-d-title"></b>
+          <textarea id="ov-d-text" rows="4"></textarea>
+          <p id="ov-d-err" class="err-text"></p>
+          <div><button class="ghost" id="ov-d-cancel">Cancel</button><button class="send" id="ov-d-send">Send to builder</button></div>
+        </div>
+      </section>
       <section id="panel" class="panel" hidden>
         <div class="m-h">
           <div class="m-title">
@@ -75,5 +78,6 @@
   <script src="https://cdn.jsdelivr.net/npm/xterm-addon-fit@0.8.0/lib/xterm-addon-fit.js"></script>
   <script src="/static/md.js"></script>
   <script src="/static/app.js"></script>
+  <script src="/static/overview.js"></script>
 </body>
 </html>
