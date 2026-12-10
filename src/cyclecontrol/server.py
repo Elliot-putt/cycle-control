@@ -183,6 +183,8 @@ class App:
         self.board = Board(settings)
         self.awake = KeepAwake(settings.keep_awake and not settings.demo)
         self.sessions = SessionManager(settings)
+        self.sessions.status_of = self._status_type_of
+        self.sessions.fresh_issue = lambda issue: self.board.find(issue.id) or issue
         self.family = FamilyService(settings, self.board, self.sessions)
         self.rebases = RebaseWatcher(settings, self.sessions)
         store = CommentStore(settings.comments_path)
@@ -194,6 +196,10 @@ class App:
         self.memory = MemoryWatchdog(self.sessions, notify)
         self.journal = ThrottledJournal(settings.journal_path)
         install(self.journal)
+
+    def _status_type_of(self, issue_id: str) -> str | None:
+        found = self.board.find(issue_id)
+        return found.status_type if found else None
 
     def _ticket_changed(self, issue_id: str, since: float) -> bool:
         if not self.settings.linear_api_key:

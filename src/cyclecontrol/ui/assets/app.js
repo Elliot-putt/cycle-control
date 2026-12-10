@@ -310,7 +310,7 @@
     const next = shown.filter((i) => !i.isStarted && !i.blockedBy.length);
     const section = (title, rows, html, empty) =>
       `<div class="sec">${title}<span class="n">${rows.length}</span></div>` + (rows.length ? html : `<div class="none">${empty}</div>`);
-    const queueRow = (q) => `<div class="row"><i class="pri k-queued"></i><span class="id">${esc(q.id)}</span><span class="t" title="${esc(q.title)}">${esc(q.title)}</span><span class="tag">#${q.position}</span><span class="go-group"><button class="go off" data-cancelq="${esc(q.id)}" title="Remove from the queue">Cancel</button></span></div>`;
+    const queueRow = (q) => `<div class="row"><i class="pri k-queued"></i><span class="id">${esc(q.id)}</span><span class="t" title="${esc(q.title)}">${esc(q.title)}</span><span class="tag" title="${esc(q.hold || "")}">${q.hold ? "held" : "#" + q.position}</span><span class="go-group"><button class="go off" data-cancelq="${esc(q.id)}" title="Remove from the queue">Cancel</button></span></div>`;
     if (agentView === "done") {
       $("list").innerHTML = section("Done", agents, agents.map(agentCard).join(""), "Nothing merged or closed yet. Done builders are forgotten after two weeks.");
       return;

@@ -122,3 +122,22 @@ def test_a_started_builder_remembers_when_it_was_given_the_ticket(tmp_path):
     manager.mark_ticket_seen("PP-5", 123.0)
     assert manager.ticket_seen_at("PP-5") == 123.0
     assert manager.ticket_seen_at("PP-404") == 0.0
+
+
+def test_the_app_wires_the_board_into_the_hold_check(tmp_path):
+    from cyclecontrol.config import Settings
+    from cyclecontrol.server import App
+
+    app = App(
+        Settings(
+            demo=True,
+            state_file=str(tmp_path / "s.json"),
+            comments_file=str(tmp_path / "c.json"),
+        )
+    )
+    assert app.sessions.status_of is not None
+    assert app.sessions.status_of("NOPE-0") is None
+    known = issue(status_type="started")
+    app.board.find = lambda key: known if key == known.id else None
+    assert app.sessions.status_of(known.id) == "started"
+    assert app.sessions.fresh_issue(known) is known
