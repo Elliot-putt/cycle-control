@@ -22,9 +22,19 @@ OTHER_BOTS = {
     "codecov",
 }
 PRAISE_ONLY = re.compile(
-    r"^(lgtm|looks good( to me)?|approved?|ship it|nice( one)?|great|thanks?( you)?|:\+1:|👍|✅)[\s.!]*$",
+    r"^(lgtm|looks good( to me)?|approv(ed?|ing)|ship it|nice( one)?|great|thanks?( you)?|:\+1:|👍|✅)[\s.!]*$",
     re.IGNORECASE,
 )
+CODERABBIT_FINDINGS = re.compile(
+    r"nitpick comments|outside diff range comments|duplicate comments|additional comments",
+    re.IGNORECASE,
+)
+CODERABBIT_ACK = re.compile(
+    r"^\W*(?:addressed in commits?|confirmed as addressed|this (?:has been|is now) (?:addressed|fixed|resolved)|resolved)\b",
+    re.IGNORECASE,
+)
+SETTLED_ACTIONS = ("fixed", "replied", "skipped")
+MAX_ITEM_LINES = 400
 HTML_COMMENT = re.compile(r"<!--.*?-->", re.DOTALL)
 MAX_SEEN = 600
 MAX_ITEMS = 200
@@ -52,6 +62,12 @@ def points_inline(body: str) -> bool:
     """An approval body that only says its comments are inline asks for nothing itself."""
     text = visible(body)
     return bool(PRAISE_ONLY.match(text) or INLINE_ONLY.match(text))
+
+
+def noop_body(body: str) -> bool:
+    """A review or comment body that asks for nothing: empty, or only praise such as "Approving" or "LGTM"."""
+    text = visible(body)
+    return not text or bool(PRAISE_ONLY.match(text))
 
 
 def visible(text: str) -> str:
@@ -277,6 +293,7 @@ def pr_state(pr: dict[str, Any]) -> dict[str, Any]:
         "conflicting": pr.get("mergeable") == "CONFLICTING" or aviator_conflict(pr),
         "mergeable": pr.get("mergeable") or "",
         "base": pr.get("baseRefName", ""),
+        "branch": pr.get("headRefName", ""),
         "approved": approval.approved,
         "approvers": list(approval.approvers),
         "blocking": list(approval.blocking),
@@ -424,10 +441,19 @@ def parse_pr(pr: dict[str, Any]) -> tuple[PrFacts, list[ReviewItem]]:
         login = _login(last)
         if _skip_bot(last):
             continue
+        if (
+            len(comments) > 1
+            and is_coderabbit(login)
+            and CODERABBIT_ACK.match(visible(last["body"]))
+        ):
+            continue
         conversation = "\n".join(
             f"{'builder' if MARKER in c['body'] else '@' + _login(c)}: {visible(c['body'].replace(MARKER, ''))}"
             for c in comments
         )
+        hidden = int((thread.get("comments") or {}).get("totalCount") or 0) - len(comments)
+        if hidden > 0:
+            conversation += f"\n[{hidden} later comment(s) of this thread are not shown here; read the thread at {last.get('url', '')}]"
         items.append(
             ReviewItem(
                 key=f"t:{last['databaseId']}",
@@ -469,10 +495,12 @@ def parse_pr(pr: dict[str, Any]) -> tuple[PrFacts, list[ReviewItem]]:
             or not body.strip()
             or review["state"] in ("DISMISSED", "PENDING")
             or (review["state"] == "APPROVED" and points_inline(body))
+            or (review["state"] != "CHANGES_REQUESTED" and noop_body(body))
             or _skip_bot(review)
-            or is_coderabbit(login)
+            or (is_coderabbit(login) and not CODERABBIT_FINDINGS.search(visible(body)))
         ):
             continue
+        body = visible(body) if is_coderabbit(login) else body
         items.append(
             ReviewItem(
                 f"r:{review['databaseId']}",
@@ -529,12 +557,31 @@ def plan_context(git_dir: Path, ticket_url: str = "") -> str:
     return "\n".join(lines)
 
 
+def _body_lines(item: ReviewItem, spill_dir: Path | None) -> list[str]:
+    """The item's text, quoted. Past MAX_ITEM_LINES it is cut, and the file says so and points at the full text."""
+    lines = item.body.strip().splitlines()
+    if len(lines) <= MAX_ITEM_LINES:
+        return ["> " + ln for ln in lines]
+    where = item.url
+    if spill_dir is not None:
+        spill_dir.mkdir(parents=True, exist_ok=True)
+        full = spill_dir / (re.sub(r"[^\w.-]", "_", item.key) + ".md")
+        full.write_text(item.body)
+        where = f"{full} (also {item.url})" if item.url else str(full)
+    shown = ["> " + ln for ln in lines[:MAX_ITEM_LINES]]
+    return [
+        *shown,
+        f"[CUT: {MAX_ITEM_LINES} of {len(lines)} lines shown. Read the full text at {where} before you judge scope.]",
+    ]
+
+
 def feedback_text(
     repo: str,
     facts: PrFacts,
     items: list[ReviewItem],
     state: dict[str, Any] | None = None,
     context: str = "",
+    spill_dir: Path | None = None,
 ) -> str:
     lines = [
         f"# Review feedback on PR #{facts.number} ({repo})",
@@ -557,7 +604,7 @@ def feedback_text(
         lines += [f"## {n}. id `{item.key}` · {item.kind} · @{item.author} · {who}{where}"]
         if item.thread_id:
             lines.append(f"Thread node id `{item.thread_id}`. Reply to comment `{item.reply_to}`.")
-        lines += [item.url, "", *["> " + ln for ln in item.body.strip().splitlines()[:60]], ""]
+        lines += [item.url, "", *_body_lines(item, spill_dir), ""]
     return "\n".join(lines)
 
 
@@ -685,6 +732,49 @@ class CommentStore:
             ):
                 stale.append(item_key)
         return stale
+
+    def drop_settled(self, key: str, actions: dict[str, dict[str, str]]) -> list[str]:
+        """Pending items that need no builder: already recorded as fixed, replied or skipped (or decided by you),
+        in a thread resolved since, empty or only praise, or the same words from the same person as an item
+        already recorded. They are settled as skipped and never delivered."""
+        state = self.pr(key)
+        resolved = set(state.get("resolved_threads", []))
+
+        def recorded(item_key: str) -> bool:
+            return bool(
+                actions.get(item_key, {}).get("action") in SETTLED_ACTIONS
+                or state["resolutions"].get(item_key)
+            )
+
+        said = {
+            (item.get("author"), visible(str(item.get("body", ""))))
+            for item_key, item in state["items"].items()
+            if recorded(item_key) and item.get("kind") in ("review", "comment")
+        }
+        dropped: list[str] = []
+        for item_key in state["pending"]:
+            item = state["items"].get(item_key)
+            if (
+                not item
+                or item.get("kind") in BUILDER_KINDS
+                or actions.get(item_key, {}).get("action") == "needs_you"
+            ):
+                continue
+            body_only = item.get("kind") in ("review", "comment")
+            if (
+                recorded(item_key)
+                or (item.get("thread_id") and item["thread_id"] in resolved)
+                or (body_only and noop_body(str(item.get("body", ""))))
+                or (body_only and (item.get("author"), visible(str(item.get("body", "")))) in said)
+            ):
+                dropped.append(item_key)
+        for item_key in dropped:
+            if not recorded(item_key):
+                self.resolve(
+                    key, item_key, "skipped", "Nothing to act on: already handled or only praise."
+                )
+        self.mark_seen(key, dropped)
+        return dropped
 
     def requeue(self, key: str, item_keys: list[str]) -> None:
         """Send these again: back to pending, no longer counted as delivered."""

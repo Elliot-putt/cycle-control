@@ -6,6 +6,7 @@ and an ended builder is resumed, or restarted with the PR number if it cannot be
 
 from __future__ import annotations
 
+import hashlib
 import json
 import logging
 import re
@@ -95,6 +96,10 @@ RESUME_GRACE_SECONDS = 45
 RESUME_GIVE_UP_SECONDS = 600
 REVIVE_RETRY_SECONDS = 60
 CONFLICT_COOLDOWN_SECONDS = 120
+SAME_PROMPT_SECONDS = 600
+BASE_SETTLE_SECONDS = 600
+DISMISS_SCRIPT = Path.home() / ".claude" / "spp" / "dismiss.sh"
+DISMISS_POLL_SECONDS = 60
 
 
 def find_latest_pr(repo: str, branch: str) -> Any:
@@ -134,7 +139,9 @@ class CommentWatcher:
         resolver: Callable[[str], None] = resolve_thread,
         find_by_issue: Callable[[str, str], tuple[str, int] | None] = find_pr_by_issue,
         circleci: CircleCI | None = None,
+        ticket_changed: Callable[[str, float], bool] | None = None,
     ) -> None:
+        self.ticket_changed = ticket_changed
         self._circleci = circleci or CircleCI()
         self._settings = settings
         self._resolver = resolver
@@ -294,12 +301,15 @@ class CommentWatcher:
     def owner_elsewhere(self, session: Session, key: str) -> str:
         """The other live builder whose own PR this is, or "". A stack's base PR belongs to the builder that opened
         it: it answers that PR's review, and the builder stacked on top must neither be sent it nor ask you about it."""
+        branch = (self._store.state_of(key) or {}).get("branch", "")
         for other in self._sessions.all():
             if other.issue.id == session.issue.id or other.stopped or other.finished:
                 continue
             number = self._store.numbers.get(other.issue.id)
             team = self._team_of(other)
             if team is not None and number is not None and self.pr_key(team, number) == key:
+                return other.issue.id
+            if branch and other.issue.branch == branch and branch != session.issue.branch:
                 return other.issue.id
         return ""
 
@@ -329,7 +339,11 @@ class CommentWatcher:
             if queued(state.get("labels", []))
             or "blocked" in state.get("labels", [])
             or mergeability_pending(state)
-            else self._settings.comment_poll_seconds
+            else (
+                DISMISS_POLL_SECONDS
+                if state.get("approved") and state.get("blocking")
+                else self._settings.comment_poll_seconds
+            )
         )
         checked = (self._store.peek(key) or {}).get("checked_at")
         return checked is None or self._clock() - checked >= seconds
@@ -492,8 +506,13 @@ class CommentWatcher:
         last = self._store.notified(f"conflict-last:{key}")
         if last and self._clock() - float(last) < CONFLICT_COOLDOWN_SECONDS:
             return False
+        if self._base_moving(session, key, state):
+            return False
         try:
-            self._sessions.wake(session.issue.id, conflict_prompt(number, state.get("base") or ""))
+            if not self._wake_conflict(
+                session, key, conflict_prompt(number, state.get("base") or "")
+            ):
+                return False
         except Exception:
             logger.exception("Could not hand the conflict on %s to the builder", key)
             return False
@@ -507,6 +526,38 @@ class CommentWatcher:
             "Handed to the builder to resolve.",
         )
         return True
+
+    def _wake_conflict(self, session: Session, key: str, prompt: str) -> bool:
+        """Send a conflict prompt unless this exact text went to this PR's builder in the last ten minutes."""
+        flag = f"conflict-prompt:{key}"
+        digest = hashlib.sha1(prompt.encode()).hexdigest()
+        previous = self._store.notified(flag)
+        if (
+            previous
+            and previous[0] == digest
+            and self._clock() - float(previous[1]) < SAME_PROMPT_SECONDS
+        ):
+            return False
+        self._sessions.wake(session.issue.id, prompt)
+        self._store.set_notified(flag, [digest, self._clock()])
+        return True
+
+    def _base_moving(self, session: Session, key: str, state: dict[str, Any]) -> bool:
+        """A stacked PR's base got a new head in the last BASE_SETTLE_SECONDS: a conflict now may vanish once the
+        base settles, so the builder is not sent after it yet."""
+        team = self._team_of(session)
+        if team is None:
+            return False
+        _owner, _number, base_key = self._base_of(team, state)
+        if not base_key:
+            return False
+        head = (self._store.state_of(base_key) or {}).get("head", "")
+        flag = f"base-head:{key}"
+        seen = self._store.notified(flag)
+        if not seen or seen[0] != head:
+            self._store.set_notified(flag, [head, self._clock()])
+            return bool(seen)
+        return self._clock() - float(seen[1]) < BASE_SETTLE_SECONDS
 
     def _answer_old_conflicts(self) -> None:
         """A conflict the builder raised as needs-you under the old rules is dispatched to it instead."""
@@ -615,6 +666,10 @@ class CommentWatcher:
                 continue
             if session.finished:
                 continue
+            actions = read_actions(session.git_dir)
+            for _t, _n, known_key in known:
+                if self._store.drop_settled(known_key, actions):
+                    self._store.save()
             waiting = [
                 (t, n, k)
                 for t, n, k in known
@@ -641,6 +696,7 @@ class CommentWatcher:
         self._retry_conflicts()
         self._unstick()
         self._try_requeue()
+        self._auto_dismiss()
         self._nudge_dismiss()
         self._announce()
         return delivered
@@ -745,9 +801,12 @@ class CommentWatcher:
                     and self._ready_for_input(session)
                 ):
                     continue
+                if self._base_moving(session, key, state):
+                    continue
                 try:
-                    self._sessions.wake(
-                        session.issue.id,
+                    if not self._wake_conflict(
+                        session,
+                        key,
                         conflict_retry_prompt(
                             number,
                             state.get("base") or "the base branch",
@@ -755,7 +814,8 @@ class CommentWatcher:
                             tries + 2,
                             MAX_CONFLICT_TRIES + 1,
                         ),
-                    )
+                    ):
+                        continue
                 except Exception:
                     logger.exception("Could not re-send the conflict on %s", key)
                     continue
@@ -883,6 +943,17 @@ class CommentWatcher:
                         continue
                     prompt = stuck.rebase_base_prompt(base_number, number, session.issue.id)
                 else:
+                    if self._base_already_in(session, state):
+                        if not self._store.notified(f"stuck-told:{key}"):
+                            self._store.set_notified(f"stuck-told:{key}", True)
+                            self._store.save()
+                            self._notify(
+                                f"{session.issue.id} needs you: behind develop, not behind its base",
+                                f"PR #{number}: {found.reason}. The check compares with develop and "
+                                f"{state.get('base')} is already in this branch, so rebasing onto it changes "
+                                "nothing. Rebase the base onto develop first, then this PR.",
+                            )
+                        continue
                     target = session
                     prompt = stuck.rebase_prompt(
                         number, state.get("base") or "develop", found.reason
@@ -908,6 +979,34 @@ class CommentWatcher:
                     tries + 1,
                     MAX_STUCK_TRIES,
                 )
+
+    def _base_already_in(self, session: Session, state: dict[str, Any]) -> bool:
+        """A stacked PR whose base branch is already part of its HEAD: it is not behind its base, whatever a
+        check that compares with develop says. False when that cannot be told."""
+        base = state.get("base", "")
+        if not base or base in stuck.DEFAULT_BASES:
+            return False
+        cwd = str(session.worktree)
+        try:
+            self._run(
+                ["git", "fetch", "origin", base],
+                cwd=cwd,
+                capture_output=True,
+                text=True,
+                check=False,
+                timeout=120,
+            )
+            result = self._run(
+                ["git", "merge-base", "--is-ancestor", f"origin/{base}", "HEAD"],
+                cwd=cwd,
+                capture_output=True,
+                text=True,
+                check=False,
+                timeout=60,
+            )
+        except (OSError, subprocess.SubprocessError):
+            return False
+        return result.returncode == 0
 
     def _try_requeue(self) -> None:
         """Run requeue.sh when the PR is blocked but otherwise ready. The script checks every condition itself."""
@@ -955,6 +1054,49 @@ class CommentWatcher:
             elif result.returncode != 0 and not note:
                 logger.warning(
                     "requeue.sh failed for %s: %s", session.issue.id, str(result.stderr)[:200]
+                )
+
+    def _auto_dismiss(self) -> None:
+        """Another reviewer approved but a stale request for changes still blocks: run dismiss.sh from the worktree
+        once per head, without waiting for the builder. The script checks every condition itself."""
+        for session in self._sessions.all():
+            team = self._team_of(session)
+            number = self._store.numbers.get(session.issue.id)
+            if session.stopped or session.finished or team is None or number is None:
+                continue
+            key = self.pr_key(team, number)
+            state = self._store.state_of(key) or {}
+            if not (
+                state.get("open")
+                and state.get("approved")
+                and state.get("blocking")
+                and state.get("unresolved", 1) == 0
+                and state.get("ci") == "SUCCESS"
+            ):
+                continue
+            flag = f"dismiss-auto:{key}:{state.get('head', '')}"
+            if self._store.notified(flag):
+                continue
+            self._store.set_notified(flag, True)
+            self._store.save()
+            try:
+                result = self._run(
+                    ["bash", str(DISMISS_SCRIPT), str(number)],
+                    cwd=str(session.worktree),
+                    capture_output=True,
+                    text=True,
+                    check=False,
+                    timeout=120,
+                )
+            except (OSError, subprocess.SubprocessError):
+                logger.warning("dismiss.sh could not run for %s", key)
+                continue
+            if result.returncode == 0:
+                self._store.set_notified(f"dismiss-nudge:{key}:{state.get('head', '')}", True)
+                self._store.save()
+                note(
+                    f"{session.issue.id} dismissed a stale request for changes on PR #{number}",
+                    ", ".join("@" + b for b in state["blocking"]) + " dismissed after an approval.",
                 )
 
     def _nudge_dismiss(self) -> None:
@@ -1101,8 +1243,16 @@ class CommentWatcher:
         path.parent.mkdir(parents=True, exist_ok=True)
         self._write_pr_pointer(session, team, number)
         context = plan_context(session.git_dir, session.issue.url)
+        context = "\n".join(filter(None, [context, self._ticket_note(session)]))
         path.write_text(
-            feedback_text(team.github_repo, facts, items, self._store.state_of(key), context)
+            feedback_text(
+                team.github_repo,
+                facts,
+                items,
+                self._store.state_of(key),
+                context,
+                path.with_suffix(".full"),
+            )
         )
         session.send(
             text=(
@@ -1116,6 +1266,24 @@ class CommentWatcher:
         self._notify(
             f"{session.issue.id} is picking up {len(items)} review comment{'s' if len(items) != 1 else ''}",
             f"From {who}",
+        )
+
+    def ticket_edited(self, session: Session) -> bool:
+        """The Linear ticket or a comment on it changed since the builder was last given it. False when this
+        cannot be told (no check wired up, or Linear did not answer)."""
+        if self.ticket_changed is None:
+            return False
+        since = float(self._store.notified(f"ticket-seen:{session.issue.id}") or session.started_at)
+        return bool(self.ticket_changed(session.issue.id, since))
+
+    def _ticket_note(self, session: Session) -> str:
+        """A line for the feedback file when the ticket changed: the builder rereads it before acting."""
+        if not self.ticket_edited(session):
+            return ""
+        self._store.set_notified(f"ticket-seen:{session.issue.id}", self._clock())
+        return (
+            f"## The ticket changed\n{session.issue.url} was edited or commented on since you last read it. "
+            "Re-read its description, Decisions and newest comments before you act on the items below."
         )
 
     @staticmethod
@@ -1200,7 +1368,16 @@ class CommentWatcher:
                 PrFacts(number, "OPEN", "", session.issue.branch, ""),
                 items,
                 self._store.state_of(key),
-                plan_context(session.git_dir, session.issue.url),
+                "\n".join(
+                    filter(
+                        None,
+                        [
+                            plan_context(session.git_dir, session.issue.url),
+                            self._ticket_note(session),
+                        ],
+                    )
+                ),
+                path.with_suffix(".full"),
             )
         )
         prompt = (

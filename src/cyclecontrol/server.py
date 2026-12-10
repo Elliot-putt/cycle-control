@@ -30,8 +30,9 @@ from cyclecontrol.github import (
     get_pr,
     viewer_login,
 )
-from cyclecontrol.journal import Journal, install, note
+from cyclecontrol.journal import ISSUE, Journal, install, note
 from cyclecontrol.keepawake import KeepAwake
+from cyclecontrol.linear import LinearClient, ticket_changed_since
 from cyclecontrol.locks import BuilderLockedError
 from cyclecontrol.memwatch import CHECK_SECONDS as MEMORY_CHECK_SECONDS
 from cyclecontrol.memwatch import MemoryWatchdog
@@ -65,6 +66,37 @@ def assets_version() -> str:
         return str(max(int(path.stat().st_mtime) for path in ASSETS.iterdir() if path.is_file()))
     except (OSError, ValueError):
         return ""
+
+
+REPEAT_NOTICE_SECONDS = 3600
+REPEAT_NOTICES = (
+    ("picking up", re.compile(r"is picking up \d+ review comment", re.IGNORECASE)),
+    ("waiting on you", re.compile(r"waiting on you", re.IGNORECASE)),
+    ("not re-queued", re.compile(r"was not re-queued", re.IGNORECASE)),
+    ("posted in slack", re.compile(r"posted .* in slack yourself", re.IGNORECASE)),
+)
+
+
+class ThrottledJournal(Journal):
+    """A journal that keeps one notice per hour per ticket for the kinds that repeat without news."""
+
+    def __init__(self, path: Path, clock: Callable[[], float] = time.time) -> None:
+        super().__init__(path, clock)
+        self._last_notice: dict[tuple[str, str], float] = {}
+
+    def record(self, title: str, message: str = "", issue_id: str = "") -> dict:
+        found = ISSUE.match(title)
+        who = issue_id or (found.group(1) if found else "")
+        kind = next((name for name, rx in REPEAT_NOTICES if rx.search(f"{title} {message}")), "")
+        if kind and who:
+            now = self._clock()
+            if (
+                now - self._last_notice.get((who, kind), -REPEAT_NOTICE_SECONDS)
+                < REPEAT_NOTICE_SECONDS
+            ):
+                return {}
+            self._last_notice[(who, kind)] = now
+        return super().record(title, message, issue_id)
 
 
 @web.middleware
@@ -157,10 +189,17 @@ class App:
         self.comments = CommentWatcher(settings, self.sessions, store)
         if not settings.demo:
             self.comments.find_all_by_issue = find_prs_by_issue
+            self.comments.ticket_changed = self._ticket_changed
         self.nuker = Nuker(settings, self.sessions, self.board, store)
         self.memory = MemoryWatchdog(self.sessions, notify)
-        self.journal = Journal(settings.journal_path)
+        self.journal = ThrottledJournal(settings.journal_path)
         install(self.journal)
+
+    def _ticket_changed(self, issue_id: str, since: float) -> bool:
+        if not self.settings.linear_api_key:
+            return False
+        client = LinearClient(self.settings.linear_api_key, self.settings.linear_team_key)
+        return ticket_changed_since(client, issue_id, since)
 
     def state(self) -> dict:
         waiting_after = self.settings.waiting_after_seconds
@@ -527,6 +566,11 @@ class App:
             return web.json_response({"error": str(failure)}, status=502)
         session.approved = True
         self.sessions.save()
+        if self.comments.ticket_edited(session):
+            note(
+                f"{session.issue.id} was approved but its ticket changed since the builder last read it",
+                "Check the ticket's newest comments against the PR.",
+            )
         return web.json_response(self.state())
 
     def nudge_green_ci(self, now: float | None = None) -> list:

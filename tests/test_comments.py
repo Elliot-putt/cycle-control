@@ -143,7 +143,7 @@ def test_review_bodies_count_for_requested_changes_and_never_for_coderabbit():
             ]
         )
     )
-    assert keys(items) == ["r:21"]
+    assert keys(items) == ["r:21", "r:23"]
 
 
 def test_the_first_look_delivers_unresolved_threads_but_baselines_old_comments(tmp_path):

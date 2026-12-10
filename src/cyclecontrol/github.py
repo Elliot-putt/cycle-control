@@ -216,7 +216,7 @@ query($owner: String!, $repo: String!, $number: Int!) {
         ... on StatusContext { context state targetUrl }
       } } } } } }
       reviewThreads(first: 100) { nodes { id isResolved isOutdated path line
-        comments(first: 30) { nodes { databaseId author { login __typename } body url createdAt } } } }
+        comments(first: 30) { totalCount nodes { databaseId author { login __typename } body url createdAt } } } }
       comments(last: 50) { nodes { databaseId author { login __typename } body url createdAt } }
       reviews(last: 30) { nodes { databaseId author { login __typename } state body url submittedAt } }
     }
