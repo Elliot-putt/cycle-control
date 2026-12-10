@@ -29,7 +29,7 @@ Why the old ones failed: they ran PHP tests, TIA and a test container (kit commi
 | G7 No silent scripted edits | hook | Block `python ... replace` and `sed -i` on tracked files, or force a diff-stat check after | 45 of 50 transcripts, all 10 in one batch of 100 |
 | G8 Blockers merged | dispatch | Do not start a builder while Linear `blockedBy` is unmerged or the ticket says "once SLM-N" | about 9 wasted sessions |
 
-Moved out of the gates: "run each new test with the production change reverted" is the right check but too slow for a gate. Make it a reviewer step that records `test / reverted line / result` in the self-assessment.
+Dropped: "run each new test with the production change reverted". CI now checks that new tests fail without the code change, so neither the builder nor a gate runs it. The reviewer still judges statically whether a test could pass without the change.
 
 ## 2. The two reviewers: how they fit
 
