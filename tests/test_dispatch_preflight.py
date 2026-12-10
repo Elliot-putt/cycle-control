@@ -137,7 +137,7 @@ def test_the_app_wires_the_board_into_the_hold_check(tmp_path):
     )
     assert app.sessions.status_of is not None
     assert app.sessions.status_of("NOPE-0") is None
-    known = issue(status_type="started")
+    known = issue()
     app.board.find = lambda key: known if key == known.id else None
-    assert app.sessions.status_of(known.id) == "started"
+    assert app.sessions.status_of(known.id) == "unstarted"
     assert app.sessions.fresh_issue(known) is known
