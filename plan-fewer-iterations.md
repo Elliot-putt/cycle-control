@@ -3,16 +3,16 @@
 Everything here is a proposal for Elliot to review. Nothing in this file has been applied.
 Evidence: `retro-last-100-sessions.md` (129 sessions, every PR merged) and the retro of 50 before it. Effort and saving columns are my judgement, not measured.
 
-## 0. Decisions needed from Elliot
+## 0. Decisions (answered by Elliot)
 
-| # | Question | My recommendation |
-|---|---|---|
-| D1 | Size limit counts: 20 files and 300 lines. Do tests count toward the 300? | Exclude tests, lockfiles and generated files; count added plus deleted lines |
-| D2 | Who can grant a size exemption (a TypeScript conversion, say)? | Only a Linear label `bulk-change` set by you. The builder cannot grant it. PR body must name the codemod or command that made the change |
-| D3 | Run `laravel-review` and `qa-swarm` in parallel before every PR opens? | Yes, once at PR open and once after review fixes that touch logic. Not on every push |
-| D4 | Where does the self-assessment live? | One sticky PR comment, upserted, with a hidden JSON block. Not the PR description |
-| D5 | Should QA Swarm post its inline comments on our own PRs? | No. Run it with no PR number so it posts nothing. Fold its findings into the self-assessment |
-| D6 | Overnight pickup lag: is the Mac or the poller asleep overnight? | Check first. It may be a one-line keep-awake fix and it hit about 15 of 129 tickets |
+| # | Decision |
+|---|---|
+| D1 | Limit is 20 files and 300 lines. The agent decides what counts as test, generated or mechanical and states the count it used in the self-assessment. The gate still blocks over the limit. Default counting: added plus deleted, excluding tests, lockfiles and generated files |
+| D2 | No exemption for now. Big mechanical changes are rare, so the limit has no bypass. Revisit if one comes up. The size check runs before a PR reaches Elliot, never after |
+| D3 | Run `spp-reviewer` (with `laravel-review`) and `qa-swarm` in parallel once the builder is happy with its own code, before the PR needs Elliot. Re-run only after a fix that touches logic |
+| D4 | The self-assessment is a sticky PR comment, and it carries a short summary of what the reviews found and what was done about it |
+| D5 | QA Swarm posts nothing on our own PRs. Its findings go into the self-assessment only |
+| D6 | The Mac sleeps overnight. Cause found, see C4 below. Elliot has not chosen a fix yet |
 
 ## 1. Gates: slim, static, under a few seconds in total
 
@@ -21,7 +21,6 @@ Why the old ones failed: they ran PHP tests, TIA and a test container (kit commi
 | Gate | Blocks | Mechanism | Evidence |
 |---|---|---|---|
 | G1 Size | `ci` to `human` | `git diff --numstat` against the base, minus tests, lockfiles and generated. Over 20 files or 300 lines: refuse and require a split plan. Also check the plan JSON file list at plan time so a 45-file plan is never built | 1904 (62 files), 2223 (2183 lines), 2226 (1848), 2179 (34 files, then 7 PRs closed) |
-| G1b Bulk exemption | same | Only if the ticket has label `bulk-change`. Body needs a `Bulk-change:` line naming the command. Diff must be mostly one repeated edit shape. Still split by folder | Elliot's TypeScript example |
 | G2 Screenshots | hand-over | Reject "environment fault" text matching ENOENT, `not found in $PATH`, MCP, failed to connect. Required when the diff touches `.vue`, `.blade.php`, `.js`, `.css` or visible `.php`. Before and after both required for a "no visual change" claim. After the last push, each image URL returns 200 and is not a single colour. Add the Pest browser route and plain CDP Chrome to the fallback ladder | about 20 tickets, loophole reused in the same minute by two builders |
 | G3 Required checks | `ci` phase | `gh pr checks` has zero failing or pending, including `codecov/patch` | 1894, 1934 |
 | G4 Description truth | hand-over | PR title and body edited after the last code push. Backticked identifiers and file names in the body exist in the diff. Block "can't be reached", "not fully tested", "Screenshots pending" | about 15 tickets |
@@ -46,7 +45,7 @@ What goes wrong today:
 
 Proposed flow:
 1. Builder finishes, G5 and G6 gates pass.
-2. In one message, in parallel: `spp-reviewer` (which keeps `laravel-review` plus only the baseline passes that are specific to your rules) and `qa-swarm` on the branch diff with no PR number. No posting.
+2. Once the builder is happy with its own code, in one message and in parallel: `spp-reviewer` (which keeps `laravel-review` plus only the baseline passes that are specific to your rules) and `qa-swarm` on the branch diff with no PR number. No posting.
 3. Merge and dedupe findings. A finding two lenses reach independently is high confidence.
 4. Builder fixes every blocking finding. It may decline one only by showing the failing behaviour at the boundary the finding names, and the decline is logged.
 5. Re-run both only if a fix touched logic, a condition, a query or authorisation (not a rename, import or docblock).
@@ -67,6 +66,7 @@ Contents:
 - **Rounds table:** round, commit sha, who reviewed (spp-reviewer, laravel-review, qa-swarm, CodeRabbit, human), findings, fixed, declined with the reason.
 - **What changed after self-review:** the fix commits for each fixed finding (from `git log`, not prose).
 - **Checks run:** gates passed with seconds, screenshots (with URL status), test-can-fail results.
+- **Summary:** three or four lines at the top: how many findings the self-review raised, how many were fixed, how many declined and why, and whether anything needs the reviewer's eye.
 - **Open questions for the reviewer:** decisions the builder made that it wants confirmed, each one line.
 - **Hidden JSON block:** the same data for the retro and for Cycle Control (round counts, time to merge).
 
@@ -103,7 +103,7 @@ Risks: comment noise (mitigate: one comment, edited in place), and CodeRabbit or
 | C1 | Dispatch pre-flight: unmerged blockers, wrong repo, already built, duplicate dependency-bump PR | high: about 9 wasted sessions |
 | C2 | Stop re-delivering recorded feedback; skip praise-only and no-op approvals; collapse repeat notices; re-queue gate compares to the head recorded at the last push, not local HEAD (it fired 30 times on reply-only rounds) | high: about 25 tickets of noise |
 | C3 | Stacked builders must not receive the base PR's review items; compute the real cause before a "behind" nudge; stop conflict nudges while the base moves; auto-rebase children when the parent merges | high: 24 to 29 h lost on 1561 and 2148 |
-| C4 | Pickup lag: wake a sleeping builder immediately on an approval with minors; keep-awake overnight; restart prompt carries your last open question | high: about 15 of 129 tickets |
+| C4 | Pickup lag. Cause found: `keepawake.py` holds the Mac awake (`caffeinate -i`) only while at least one builder is running. Once the last builder is idle or waiting on review it lets go, the Mac sleeps, and the comment poller stops with it, so evening reviews wait until morning. `caffeinate -i` also does not hold a closed lid awake. Options: (a) accept it; (b) also stay awake while a PR awaits review, until an hour you set; (c) the one that works even asleep: queue an approved PR for merge when its remaining inline comments are all optional, without waiting for the builder (a PR blocked on an unreplied optional thread sat 15 to 20 h on 1551 and 1561); (d) on wake, handle approvals first. Restart prompt also carries your last open question | high: about 15 of 129 tickets |
 | C5 | Feedback files never truncate a review body | medium |
 | C6 | Body-only CodeRabbit findings count as comments | medium |
 | C7 | Ticket freshness: fetch Linear `updatedAt` and Slack decisions before each delivery and before hand-over; on resume replay unhandled feedback | medium |
