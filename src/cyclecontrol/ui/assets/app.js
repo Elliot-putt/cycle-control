@@ -150,7 +150,8 @@
     const stuckLine = c.stuck ? `<div class="chip ${c.stuck.who === "you" ? "held" : "dim"}" data-comments="${esc(s.id)}" title="${c.stuck.who === "builder" ? "Cycle is sending this to the builder" : c.stuck.who === "cycle" ? "Cycle is fixing this itself" : c.stuck.who === "you" ? "Only you can move this on" : "Nothing to do yet"}">${c.stuck.who === "you" ? "needs you: " : ""}${esc(c.stuck.reason)}${sat}</div>` : "";
     const stuck = stuckLine + (c.conflictStuck ? `<div class="chip held" data-comments="${esc(s.id)}" title="Sent several times; GitHub still reports the conflict">merge conflict not fixed by the builder · needs you</div>` : "");
     const noReview = s.selfReview && s.selfReview.status === "missing" ? `<div class="chip held" title="No self-review was recorded for this PR">no self-review</div>` : "";
-    const poll = (stuck) + noReview + (pollLine(c) ? `<div class="chip dim" data-comments="${esc(s.id)}" title="Click for details">${esc(pollLine(c))}</div>` : "");
+    const staleBody = s.bodyCheck && s.bodyCheck.status === "stale" ? `<div class="chip held" title="The PR description has not been updated since the latest push">description out of date</div>` : "";
+    const poll = (stuck) + noReview + staleBody + (pollLine(c) ? `<div class="chip dim" data-comments="${esc(s.id)}" title="Click for details">${esc(pollLine(c))}</div>` : "");
     const lane = (c.lane ? `<div class="chip lane k-${esc(c.lane.replace(/[^a-z]+/g, "-"))}" data-comments="${esc(s.id)}">${esc(c.lane)}</div>` : "") + (c.blockedNote ? `<div class="chip dim" data-comments="${esc(s.id)}">${esc(c.blockedNote)}</div>` : "");
     if (!c.addressed && !c.needsYou && !c.waiting) return lane + poll;
     if (pickup) return `${lane}${pickup}<div class="chip" data-comments="${esc(s.id)}">addressed ${c.addressed} · ${c.waiting} waiting</div>${poll}`;

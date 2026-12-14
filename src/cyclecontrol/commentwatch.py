@@ -19,6 +19,7 @@ from pathlib import Path
 from typing import Any
 
 from cyclecontrol import stuck
+from cyclecontrol.bodycheck import BodyChecker
 from cyclecontrol.busy import WATCHER
 from cyclecontrol.circleci import CircleCI
 from cyclecontrol.comments import (
@@ -165,6 +166,9 @@ class CommentWatcher:
         self._revive_tried_at: dict[str, float] = {}
         self.webhook_healthy: Callable[[str], bool] | None = None
         self.selfassess = SelfAssessor(
+            lambda: settings.teams, sessions, store, clock=clock, runner=runner
+        )
+        self.bodycheck = BodyChecker(
             lambda: settings.teams, sessions, store, clock=clock, runner=runner
         )
 
@@ -456,6 +460,7 @@ class CommentWatcher:
         self._store.set_state(key, state)
         self._store.pr(key)["resolved_threads"] = resolved_thread_ids(raw)
         self.selfassess.observe(session, team, number, key, raw, state)
+        self.bodycheck.observe(session, team, number, key, raw, state)
         handed_over = session.progress().phase in PR_OPEN_PHASES
         repo_url = f"https://github.com/{team.github_repo}"
         conflict = conflict_item(state, repo_url, number)

@@ -73,6 +73,40 @@ def branch_worktree(run: Callable[..., Any], repo: Path, branch: str) -> Path | 
     return None
 
 
+def find_worktree(
+    run: Callable[..., Any],
+    teams: Callable[[], dict[str, TeamConfig]],
+    session: Session,
+    team: TeamConfig,
+    branch: str,
+) -> Path | None:
+    repos = [session.worktree, team.repo_path]
+    repos += [t.repo_path for t in teams().values()]
+    seen: set[Path] = set()
+    for repo in repos:
+        if repo in seen:
+            continue
+        seen.add(repo)
+        found = branch_worktree(run, repo, branch)
+        if found is not None:
+            return found
+    return None
+
+
+def git_dir(run: Callable[..., Any], worktree: Path) -> Path | None:
+    try:
+        result = run(
+            ["git", "-C", str(worktree), "rev-parse", "--absolute-git-dir"],
+            capture_output=True,
+            text=True,
+            check=False,
+            timeout=30,
+        )
+    except (OSError, subprocess.SubprocessError):
+        return None
+    return Path(result.stdout.strip()) if result.returncode == 0 else None
+
+
 class SelfAssessor:
     def __init__(
         self,
@@ -122,30 +156,10 @@ class SelfAssessor:
             logger.warning(message)
 
     def _dirs(self, session: Session, team: TeamConfig, branch: str) -> Path | None:
-        repos = [session.worktree, team.repo_path]
-        repos += [t.repo_path for t in self._teams().values()]
-        seen: set[Path] = set()
-        for repo in repos:
-            if repo in seen:
-                continue
-            seen.add(repo)
-            found = branch_worktree(self._run, repo, branch)
-            if found is not None:
-                return found
-        return None
+        return find_worktree(self._run, self._teams, session, team, branch)
 
     def _git_dir(self, worktree: Path) -> Path | None:
-        try:
-            result = self._run(
-                ["git", "-C", str(worktree), "rev-parse", "--absolute-git-dir"],
-                capture_output=True,
-                text=True,
-                check=False,
-                timeout=30,
-            )
-        except (OSError, subprocess.SubprocessError):
-            return None
-        return Path(result.stdout.strip()) if result.returncode == 0 else None
+        return git_dir(self._run, worktree)
 
     def observe(
         self,

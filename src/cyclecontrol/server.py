@@ -333,6 +333,7 @@ class App:
         view = session.summary(waiting_after)
         view["comments"] = self.comments.view(session)
         view["selfReview"] = self.comments.selfassess.view(session)
+        view["bodyCheck"] = self.comments.bodycheck.view(session)
         if not session.progress().pr_url:
             view["prUrl"] = self.comments.known_pr_url(session) or view["prUrl"]
         if view["comments"]["needsYou"] and view["outcome"] in ("working", "waiting"):
