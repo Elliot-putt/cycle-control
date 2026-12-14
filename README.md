@@ -56,6 +56,25 @@ Every `COMMENT_POLL_SECONDS` (300) the app runs one `gh api graphql` call per op
 - The builder records each item with `comment.sh`. The lane shows "addressed N · M needs you"; click it for each comment, the action and the reply. A needs-you item shows the drafted reply to edit and post, or dismiss.
 - The builder's replies end with `<!-- spp-builder -->`, so they are never delivered back as new feedback. Set `AUTO_COMMENTS=false` to turn polling off.
 
+## Webhooks for faster comment pickup (off by default)
+
+Polling waits up to `COMMENT_POLL_SECONDS` (300) to see a new review comment. For chosen repos Cycle Control can be told sooner by GitHub webhooks. Add this to `.env` and restart:
+
+```
+WEBHOOK_REPOS=AgentSoftware/street-partner-platform
+```
+
+Comma separate several repos. A secret is generated into `.env` as `WEBHOOK_SECRET` the first time. Other repos keep polling exactly as before.
+
+- For each repo the app runs `gh webhook forward` (the `gh` extension) pointed at `http://127.0.0.1:<port>/api/webhooks/github`, for the five PR events (reviews, review comments, review threads, issue comments and `pull_request`). It needs `gh auth` with admin rights on the repo.
+- A signed event only pokes: the PR it names is read at once (events within 3 s become one read) and the usual delivery to the builder follows. The body is never logged. A wrong or missing `X-Hub-Signature-256` gets a 401 and nothing happens.
+- While a forwarder has been alive for 20 s, that repo's PRs are polled every `WEBHOOK_POLL_SECONDS` (900) instead of every 300. If it dies they go back to 300 at once, and the app restarts it after 5 s, doubling to 120 s.
+- Waking from sleep restarts the forwarders and still does the full catch-up poll.
+- The forwarder removes its temporary repo hook when stopped with SIGTERM, which the app does on exit. If the app crashes, the next start deletes leftover hooks named `cli` that point at `webhook-forwarder.github.com` and no other hook.
+- `/api/state` shows `webhooks` per repo: `healthy`, `lastEventAt` and `events`.
+
+If anything here fails (no `gh`, no network, no rights) polling carries on as if the feature were off.
+
 ## Approval, ready to merge and re-queue
 
 Our convention: an approval with comments means address the feedback, then it is ready to merge. A reviewer approves when their latest review is APPROVED, or COMMENTED after they approved; only a latest CHANGES_REQUESTED blocks. The feedback file tells the builder which case applies, so it re-requests review only when the PR is not approved.
