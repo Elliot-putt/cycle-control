@@ -332,6 +332,7 @@ class App:
     def _session_view(self, session, waiting_after: float) -> dict:
         view = session.summary(waiting_after)
         view["comments"] = self.comments.view(session)
+        view["selfReview"] = self.comments.selfassess.view(session)
         if not session.progress().pr_url:
             view["prUrl"] = self.comments.known_pr_url(session) or view["prUrl"]
         if view["comments"]["needsYou"] and view["outcome"] in ("working", "waiting"):

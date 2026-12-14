@@ -61,6 +61,7 @@ from cyclecontrol.github import (
     resolve_thread,
 )
 from cyclecontrol.journal import note
+from cyclecontrol.selfassess import SelfAssessor
 from cyclecontrol.locks import BuilderLockedError
 from cyclecontrol.sessions import PR_OPEN_PHASES, Session, SessionManager, alert, notify
 
@@ -163,6 +164,9 @@ class CommentWatcher:
         self._resumed_at: dict[str, tuple[float, Session]] = {}
         self._revive_tried_at: dict[str, float] = {}
         self.webhook_healthy: Callable[[str], bool] | None = None
+        self.selfassess = SelfAssessor(
+            lambda: settings.teams, sessions, store, clock=clock, runner=runner
+        )
 
     @staticmethod
     def pr_key(team: TeamConfig, number: int) -> str:
@@ -451,6 +455,7 @@ class CommentWatcher:
         state = pr_state(raw)
         self._store.set_state(key, state)
         self._store.pr(key)["resolved_threads"] = resolved_thread_ids(raw)
+        self.selfassess.observe(session, team, number, key, raw, state)
         handed_over = session.progress().phase in PR_OPEN_PHASES
         repo_url = f"https://github.com/{team.github_repo}"
         conflict = conflict_item(state, repo_url, number)
