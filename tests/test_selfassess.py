@@ -71,7 +71,7 @@ class Env:
         self.calls.append((argv, kwargs.get("cwd")))
         if argv[0] == "git" and "worktree" in argv:
             repo = argv[2]
-            if repo == str(self.street) and not self.branch_tree == self.home:
+            if repo == str(self.street) and self.branch_tree != self.home:
                 out = f"worktree {self.street}\nbranch refs/heads/main\n\nworktree {self.branch_tree}\nbranch refs/heads/feature/x\n"
             elif repo == str(self.home) and self.branch_tree == self.home:
                 out = f"worktree {self.home}\nbranch refs/heads/feature/x\n"

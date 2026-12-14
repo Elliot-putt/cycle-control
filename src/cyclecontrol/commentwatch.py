@@ -61,8 +61,8 @@ from cyclecontrol.github import (
     resolve_thread,
 )
 from cyclecontrol.journal import note
-from cyclecontrol.selfassess import SelfAssessor
 from cyclecontrol.locks import BuilderLockedError
+from cyclecontrol.selfassess import SelfAssessor
 from cyclecontrol.sessions import PR_OPEN_PHASES, Session, SessionManager, alert, notify
 
 logger = logging.getLogger(__name__)

@@ -11,7 +11,7 @@ import subprocess
 import threading
 import time
 from collections.abc import Callable
-from datetime import datetime, timezone
+from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
@@ -39,7 +39,7 @@ MISSING_PROMPT = (
 
 def parse_created(value: Any) -> float | None:
     try:
-        return datetime.fromisoformat(str(value).replace("Z", "+00:00")).timestamp()
+        return datetime.fromisoformat(str(value)).timestamp()
     except ValueError:
         return None
 
@@ -112,7 +112,7 @@ class SelfAssessor:
         status, at = max(mine, key=lambda v: SEVERITY[v[0]])
         return {
             "status": status,
-            "checkedAt": datetime.fromtimestamp(at, timezone.utc).isoformat(),
+            "checkedAt": datetime.fromtimestamp(at, UTC).isoformat(),
         }
 
     def _warn_once(self, message: str) -> None:
