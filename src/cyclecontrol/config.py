@@ -76,6 +76,9 @@ class Settings(BaseSettings):
     journal_file: str = "~/.cycle-control/journal.jsonl"
     log_file: str = "~/.cycle-control/cycle-control.log"
     rebase_poll_seconds: int = 60
+    webhook_repos: str = ""
+    webhook_secret: str = ""
+    webhook_poll_seconds: int = 900
     demo: bool = False
 
     model_config = {"env_file": str(ENV_PATH), "extra": "ignore"}
