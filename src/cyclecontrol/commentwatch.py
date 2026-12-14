@@ -162,6 +162,7 @@ class CommentWatcher:
         self.last_poll: float | None = None
         self._resumed_at: dict[str, tuple[float, Session]] = {}
         self._revive_tried_at: dict[str, float] = {}
+        self.webhook_healthy: Callable[[str], bool] | None = None
 
     @staticmethod
     def pr_key(team: TeamConfig, number: int) -> str:
@@ -332,6 +333,35 @@ class CommentWatcher:
         self._store.repos[session.issue.id] = repo
         return replace(team, github_repo=repo), number
 
+    def _base_seconds(self, key: str) -> int:
+        """The usual gap between reads of a PR: longer while a webhook forwarder is healthy for its repo."""
+        repo = key.rpartition("#")[0]
+        if self.webhook_healthy is not None and self.webhook_healthy(repo):
+            return self._settings.webhook_poll_seconds
+        return self._settings.comment_poll_seconds
+
+    def poke(self, repo: str, number: int) -> list[str]:
+        """Read one PR now, whatever its due time: a webhook said something changed. Returns the builders woken."""
+        key = f"{repo}#{number}"
+        woken: list[str] = []
+        for session in list(self._sessions.all()):
+            if session.stopped:
+                continue
+            for team, n, known_key in self._known_prs(session):
+                if known_key == key and self._poll_pr(session, team, n, False):
+                    woken.append(session.issue.id)
+        self._store.save()
+        return woken
+
+    def owns_pr(self, repo: str, number: int) -> bool:
+        key = f"{repo}#{number}"
+        return any(
+            known_key == key
+            for session in self._sessions.all()
+            if not session.stopped
+            for _t, _n, known_key in self._known_prs(session)
+        )
+
     def _due(self, key: str) -> bool:
         state = self._store.state_of(key) or {}
         seconds = (
@@ -342,7 +372,7 @@ class CommentWatcher:
             else (
                 DISMISS_POLL_SECONDS
                 if state.get("approved") and state.get("blocking")
-                else self._settings.comment_poll_seconds
+                else self._base_seconds(key)
             )
         )
         checked = (self._store.peek(key) or {}).get("checked_at")

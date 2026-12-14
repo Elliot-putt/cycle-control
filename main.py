@@ -4,8 +4,11 @@ from __future__ import annotations
 
 import argparse
 import asyncio
+import atexit
 import logging
 import os
+import signal
+import sys
 import threading
 import time
 from logging.handlers import RotatingFileHandler
@@ -68,14 +71,20 @@ def main() -> None:
     ready = threading.Event()
     threading.Thread(target=serve, args=(app, ready), daemon=True, name="server").start()
     ready.wait(10)
+    atexit.register(app.stop_webhooks)
+    signal.signal(signal.SIGTERM, lambda *_: sys.exit(0))
 
     if args.no_window:
         print(f"Cycle Control: {url}")
-        while True:
-            time.sleep(3600)
+        try:
+            while True:
+                time.sleep(3600)
+        finally:
+            app.stop_webhooks()
 
     open_window(url, settings)
     try:
+        app.stop_webhooks()
         app.sessions.stop_all()
     finally:
         logging.shutdown()

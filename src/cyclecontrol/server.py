@@ -7,6 +7,7 @@ import json
 import logging
 import os
 import re
+import secrets
 import sys
 import threading
 import time
@@ -48,6 +49,14 @@ from cyclecontrol.sessions import (
     screen_text,
 )
 from cyclecontrol.slack import SlackError, post_pr_link, post_pr_links, posted_pr_links
+from cyclecontrol.webhooks import (
+    ENDPOINT_PATH,
+    Debouncer,
+    WebhookSupervisor,
+    parse_repos,
+    pr_of_event,
+    signature_valid,
+)
 from cyclecontrol.worktrees import WorktreeError
 
 logger = logging.getLogger(__name__)
@@ -189,6 +198,15 @@ class App:
         self.rebases = RebaseWatcher(settings, self.sessions)
         store = CommentStore(settings.comments_path)
         self.comments = CommentWatcher(settings, self.sessions, store)
+        self.webhooks: WebhookSupervisor | None = None
+        self._webhook_debounce = Debouncer(self._poke_pr)
+        repos = parse_repos(settings.webhook_repos)
+        if repos and not settings.demo:
+            if not settings.webhook_secret:
+                settings.webhook_secret = secrets.token_hex(32)
+                save_env_value("WEBHOOK_SECRET", settings.webhook_secret)
+            self.webhooks = WebhookSupervisor(repos, settings.port, settings.webhook_secret)
+            self.comments.webhook_healthy = self.webhooks.healthy
         if not settings.demo:
             self.comments.find_all_by_issue = find_prs_by_issue
             self.comments.ticket_changed = self._ticket_changed
@@ -196,6 +214,58 @@ class App:
         self.memory = MemoryWatchdog(self.sessions, notify)
         self.journal = ThrottledJournal(settings.journal_path)
         install(self.journal)
+
+    def _poke_pr(self, target: tuple[str, int]) -> None:
+        """A webhook said this PR changed: read it now and run the same delivery step a normal poll leads to."""
+        repo, number = target
+        if not self.comments.owns_pr(repo, number):
+            logger.debug("Webhook for %s#%s: no builder owns it", repo, number)
+            return
+        woken = self.comments.poke(repo, number)
+        if woken:
+            logger.info("Webhook: new review feedback for: %s", ", ".join(woken))
+        if self.settings.auto_comments:
+            self.comments.tick()
+
+    async def on_wake(self, away: float, start_catch_up: Callable[[], None]) -> None:
+        """A builder mid-response when the Mac slept is cut off; tell it to carry on before anything else, restart
+        the webhook forwarders whose connection died, and poll the PRs in a task of their own so the watch tick is
+        never held up by slow network calls."""
+        minutes = int(away // 60)
+        note(f"Back after {minutes} min asleep", "Checking every PR now and again in 30 s.")
+        logger.info("Clock jumped %s s: the Mac slept. Polling every PR now.", int(away))
+        for session in await asyncio.to_thread(self.sessions.nudge_cut_off):
+            logger.info("Nudged %s after a cut-off response, on waking", session.issue.id)
+        if self.webhooks is not None:
+            await asyncio.to_thread(self.webhooks.restart_all)
+        if not self.settings.auto_comments or self.settings.demo:
+            return
+        start_catch_up()
+
+    def stop_webhooks(self) -> None:
+        self._webhook_debounce.cancel_all()
+        if self.webhooks is not None:
+            self.webhooks.stop()
+
+    async def post_webhook(self, request: web.Request) -> web.Response:
+        if self.webhooks is None:
+            return web.Response(status=404)
+        body = await request.read()
+        if not signature_valid(
+            self.settings.webhook_secret, body, request.headers.get("X-Hub-Signature-256")
+        ):
+            return web.Response(status=401)
+        event = request.headers.get("X-GitHub-Event", "")
+        try:
+            payload = json.loads(body)
+        except ValueError:
+            return web.Response(status=200)
+        target = pr_of_event(event, payload) if isinstance(payload, dict) else None
+        if target is None or not self.webhooks.covers(target[0]):
+            return web.Response(status=200)
+        self.webhooks.note_event(target[0])
+        self._webhook_debounce.trigger(target)
+        return web.Response(status=200)
 
     def _status_type_of(self, issue_id: str) -> str | None:
         found = self.board.find(issue_id)
@@ -256,6 +326,7 @@ class App:
             "nukes": self.nuker.view(),
             "journal": self.journal.recent(),
             "assets": assets_version(),
+            **({"webhooks": self.webhooks.view()} if self.webhooks is not None else {}),
         }
 
     def _session_view(self, session, waiting_after: float) -> dict:
@@ -805,6 +876,8 @@ class App:
             await asyncio.to_thread(self.sessions.drain)
             await asyncio.to_thread(self.sessions.release_dead)
             self.awake.update(len(self.sessions.counted()))
+            if self.webhooks is not None:
+                await asyncio.to_thread(self.webhooks.check)
             if self.settings.auto_comments:
                 await asyncio.to_thread(self.comments.tick)
             # Waiting is shown on the cards; it is not worth a notification (or a journal line) every time.
@@ -817,16 +890,7 @@ class App:
                 await comments_step(everything=True)
 
         async def back_from_sleep(away: float) -> None:
-            """A builder mid-response when the Mac slept is cut off; tell it to carry on before anything else,
-            and poll the PRs in a task of their own so the watch tick is never held up by slow network calls."""
-            minutes = int(away // 60)
-            note(f"Back after {minutes} min asleep", "Checking every PR now and again in 30 s.")
-            logger.info("Clock jumped %s s: the Mac slept. Polling every PR now.", int(away))
-            for session in await asyncio.to_thread(self.sessions.nudge_cut_off):
-                logger.info("Nudged %s after a cut-off response, on waking", session.issue.id)
-            if not self.settings.auto_comments or self.settings.demo:
-                return
-            tasks.append(asyncio.create_task(catch_up_comments()))
+            await self.on_wake(away, lambda: tasks.append(asyncio.create_task(catch_up_comments())))
 
         async def memory_step() -> None:
             await asyncio.to_thread(self.memory.check)
@@ -862,6 +926,9 @@ class App:
             await restored
             await run_forever(name, step, seconds)
 
+        async def start_webhooks() -> None:
+            await asyncio.to_thread(self.webhooks.start)
+
         restored = asyncio.create_task(restore_sessions())
         tasks = [
             restored,
@@ -873,6 +940,8 @@ class App:
             tasks.append(
                 asyncio.create_task(after_restore("comments", comments_step, QUEUE_POLL_SECONDS))
             )
+        if self.webhooks is not None:
+            tasks.append(asyncio.create_task(start_webhooks()))
         if not self.settings.demo and sys.platform == "darwin":
             tasks.append(
                 asyncio.create_task(run_forever("memory", memory_step, MEMORY_CHECK_SECONDS))
@@ -895,6 +964,7 @@ class App:
         for task in tasks:
             task.cancel()
         self.awake.stop()
+        await asyncio.to_thread(self.stop_webhooks)
         self.sessions.stop_all()
 
     def build(self) -> web.Application:
@@ -917,6 +987,7 @@ class App:
                 web.post("/api/queue/{issue_id}/cancel", self.post_cancel_queued),
                 web.post("/api/sessions/{issue_id}/clear-attention", self.post_clear_attention),
                 web.post("/api/comments/poll", self.post_comments_poll),
+                web.post(ENDPOINT_PATH, self.post_webhook),
                 web.post("/api/sessions/{issue_id}/comments/{key}/reply", self.post_comment_reply),
                 web.post(
                     "/api/sessions/{issue_id}/comments/{key}/dismiss", self.post_comment_dismiss
