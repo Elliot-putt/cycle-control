@@ -319,7 +319,7 @@ def make_app(tmp_path, monkeypatch, **extra):
         tmp_path,
         comments_file=str(tmp_path / "c.json"),
         journal_file=str(tmp_path / "j.jsonl"),
-        **extra,
+        **{"webhook_repos": "", "webhook_secret": "", **extra},
     )
     app = server.App(settings)
     return app, saved
