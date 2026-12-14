@@ -145,6 +145,7 @@ def test_street_pr_runs_in_the_worktree_of_the_other_repo(tmp_path, monkeypatch)
 def test_missing_marker_without_a_record_flags_wakes_once_and_posts_nothing(tmp_path, monkeypatch):
     lines = titles(monkeypatch)
     env = Env(tmp_path, record=False)
+    env.store.flags["selfassess-enabled-at"] = CREATED_TS - 60
     env.observe()
     env.now += 400
     env.observe()
@@ -196,3 +197,25 @@ def test_script_not_installed_fails_soft(tmp_path, monkeypatch):
     env.observe()
     assert env.node_calls() == [] and lines == []
     assert env.assessor.view(env.session)["status"] == "pending"
+
+
+def test_a_pr_opened_before_the_check_was_enabled_is_never_flagged_or_woken(tmp_path, monkeypatch):
+    lines = titles(monkeypatch)
+    env = Env(tmp_path, record=False)
+    env.observe()
+    env.now += 400
+    env.observe()
+    assert lines == []
+    assert env.sessions.woken == []
+    assert env.node_calls() == []
+    assert env.assessor.view(env.session)["status"] == "pending"
+    assert env.store.flags["selfassess-enabled-at"] == CREATED_TS + 600
+
+
+def test_a_pr_opened_before_the_check_was_enabled_still_gets_its_comment_when_a_round_exists(
+    tmp_path, monkeypatch
+):
+    titles(monkeypatch)
+    env = Env(tmp_path, record=True)
+    env.observe()
+    assert len(env.node_calls()) == 1

@@ -25,6 +25,7 @@ SELF_ASSESSMENT_MARKER = "<!-- builder-self-assessment -->"
 RECORD_FILE = "spp-selfreview.jsonl"
 SCRIPT = Path("~/.claude/spp/self-assessment.mjs")
 MIN_AGE_SECONDS = 120
+ENABLED_FLAG = "selfassess-enabled-at"
 CHECK_EVERY_SECONDS = 300
 MAX_ATTEMPTS = 3
 BACKOFF_SECONDS = 300
@@ -195,8 +196,19 @@ class SelfAssessor:
         url = f"https://github.com/{team.github_repo}/pull/{number}"
         if recorded:
             self._post(session, key, number, url, worktree)
-        else:
+        elif created >= self._enabled_at(now):
             self._flag_missing(session, key, number, url, state)
+        else:
+            self._set(session, key, "pending")
+
+    def _enabled_at(self, now: float) -> float:
+        """When this check first ran: a PR opened before then predates the process and is never flagged or woken."""
+        stored = self._store.flags.get(ENABLED_FLAG)
+        if isinstance(stored, (int, float)):
+            return float(stored)
+        self._store.flags[ENABLED_FLAG] = now
+        self._store.save()
+        return now
 
     def _flag_missing(
         self, session: Session, key: str, number: int, url: str, state: dict[str, Any]
