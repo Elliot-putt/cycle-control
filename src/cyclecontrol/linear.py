@@ -118,7 +118,7 @@ def merge_family(issues: list[Issue], family: dict[str, Any], mine_ids: set[str]
                 continue
             current = by_id.get(fresh.id)
             if current is None:
-                if raw is not node and not fresh.is_mine:
+                if raw is not node and fresh.assignee and not fresh.is_mine:
                     continue
                 by_id[fresh.id] = replace(fresh, has_children=raw is node)
                 order.append(fresh.id)
