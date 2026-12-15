@@ -143,16 +143,23 @@ def text_dependencies(issue: Issue) -> list[str]:
     return list(seen)
 
 
-def dispatch_hold(issue: Issue, status_of: Callable[[str], str | None] | None = None) -> str:
+def dispatch_hold(
+    issue: Issue,
+    status_of: Callable[[str], str | None] | None = None,
+    stacked_on: frozenset[str] = frozenset(),
+) -> str:
     """Why this issue should not be given to a builder yet, or an empty string when it can start.
 
-    status_of maps an issue id to its Linear status type, or None when unknown; unknown never holds."""
+    status_of maps an issue id to its Linear status type, or None when unknown; unknown never holds.
+    stacked_on names blockers whose branch this ticket builds on: they are in review, not in the way."""
     if issue.status_type == "completed":
         return f"{issue.id} is already completed in Linear"
     if issue.is_cancelled:
         return f"{issue.id} is cancelled in Linear"
     open_blockers = [
-        b.id for b in issue.blocked_by if b.status_type not in ("completed", *DISCARDED)
+        b.id
+        for b in issue.blocked_by
+        if b.status_type not in ("completed", *DISCARDED) and b.id not in stacked_on
     ]
     if open_blockers:
         return f"Blocked by {', '.join(open_blockers)} in Linear"
@@ -160,7 +167,12 @@ def dispatch_hold(issue: Issue, status_of: Callable[[str], str | None] | None = 
     for key in text_dependencies(issue):
         known = {b.id.upper() for b in issue.blocked_by}
         status = status_of(key) if status_of else None
-        if key not in known and status is not None and status not in ("completed", *DISCARDED):
+        if (
+            key not in known
+            and key not in stacked_on
+            and status is not None
+            and status not in ("completed", *DISCARDED)
+        ):
             waiting.append(key)
     if waiting:
         return f"The ticket says it waits for {', '.join(waiting)}, which is not completed"

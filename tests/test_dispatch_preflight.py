@@ -141,3 +141,9 @@ def test_the_app_wires_the_board_into_the_hold_check(tmp_path):
     app.board.find = lambda key: known if key == known.id else None
     assert app.sessions.status_of(known.id) == "unstarted"
     assert app.sessions.fresh_issue(known) is known
+
+
+def test_a_blocker_the_ticket_is_stacked_on_does_not_hold_it():
+    item = issue(blocked_by=(Blocker("SLM-1", "started"),))
+    assert dispatch_hold(item, None, frozenset({"SLM-1"})) == ""
+    assert "SLM-1" in dispatch_hold(item, None, frozenset({"SLM-9"}))

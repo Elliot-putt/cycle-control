@@ -492,10 +492,22 @@ class SessionManager:
         self.status_of: Callable[[str], str | None] | None = None
         self.fresh_issue: Callable[[Issue], Issue] | None = None
 
-    def hold_reason(self, issue: Issue) -> str:
+    def hold_reason(self, issue: Issue, base: str = "") -> str:
         """Why the ticket must not start yet, judged on the freshest Linear data the board has."""
         current = self.fresh_issue(issue) if self.fresh_issue else issue
-        return dispatch_hold(current or issue, self.status_of)
+        current = current or issue
+        return dispatch_hold(current, self.status_of, self._stacked_blockers(current, base))
+
+    def _stacked_blockers(self, issue: Issue, base: str) -> frozenset[str]:
+        """Blockers whose own builder works on the branch this ticket is stacked on."""
+        if not base:
+            return frozenset()
+        found = set()
+        for blocker in issue.blocked_by:
+            owner = self._sessions.get(blocker.id)
+            if owner is not None and owner.issue.branch == base:
+                found.add(blocker.id)
+        return frozenset(found)
 
     def mark_ticket_seen(self, issue_id: str, when: float | None = None) -> None:
         """Record that the builder was just given the ticket's current text."""
@@ -603,7 +615,7 @@ class SessionManager:
         if issue.assignee and not issue.is_mine and not (force or resume or existing):
             raise NotYoursError(f"{issue.id} is assigned to {issue.assignee}.")
         team = self._team(issue)
-        hold = "" if (force or resume or existing) else self.hold_reason(issue)
+        hold = "" if (force or resume or existing) else self.hold_reason(issue, base)
         if hold:
             self._hold(issue, mode, base or team.base_branch, flags, prompt, hold)
             return "held"
@@ -661,7 +673,7 @@ class SessionManager:
             if self.fresh_issue:
                 issue = self.fresh_issue(issue) or issue
                 entry["issue"] = asdict(issue)
-            entry["hold"] = dispatch_hold(issue, self.status_of)
+            entry["hold"] = self.hold_reason(issue, entry.get("base", ""))
             if not entry["hold"]:
                 journal.note(f"{issue.id} released", "Its blockers are done, so it can start.")
 
