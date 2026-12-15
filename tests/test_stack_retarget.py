@@ -44,3 +44,13 @@ def test_the_original_base_is_read_from_the_description_when_already_retargeted(
     watcher._retarget_stack(session, KEY, 7, {"base": "develop"}, body)
     assert len(woken) == 1
     assert "feature/slm-2154-storage" in woken[0]
+
+
+def test_a_default_base_recorded_earlier_is_corrected_by_the_description(tmp_path, monkeypatch):
+    watcher, session, _fake, _clock = make_rig(tmp_path, monkeypatch)
+    woken = []
+    monkeypatch.setattr(watcher._sessions, "wake", lambda issue_id, text: woken.append(text))
+    watcher._retarget_stack(session, KEY, 7, {"base": "develop"})
+    body = "Stacks on feature/slm-2154-storage (slice 2)."
+    watcher._retarget_stack(session, KEY, 7, {"base": "develop"}, body)
+    assert len(woken) == 1

@@ -579,11 +579,14 @@ class CommentWatcher:
         base = state.get("base", "")
         first_flag = f"first-base:{key}"
         first = self._store.notified(first_flag)
-        if not first:
-            stacked_on = STACKS_ON.search(body)
-            origin = stacked_on.group(1) if stacked_on else base
-            if origin:
-                self._store.set_notified(first_flag, origin)
+        stacked_on = STACKS_ON.search(body)
+        if stacked_on and (not first or first in stuck.DEFAULT_BASES):
+            first = stacked_on.group(1)
+            self._store.set_notified(first_flag, first)
+            self._store.save()
+        elif not first:
+            if base:
+                self._store.set_notified(first_flag, base)
                 self._store.save()
             return
         if first in stuck.DEFAULT_BASES or base not in stuck.DEFAULT_BASES or first == base:
