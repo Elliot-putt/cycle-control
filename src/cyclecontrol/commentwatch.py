@@ -98,6 +98,7 @@ REQUEUE_SCRIPT = Path.home() / ".claude" / "spp" / "requeue.sh"
 RESUME_GRACE_SECONDS = 45
 RESUME_GIVE_UP_SECONDS = 600
 REVIVE_RETRY_SECONDS = 60
+STACKS_ON = re.compile(r"Stacks on `?([\w./-]+?)`?[\s.(]")
 CONFLICT_COOLDOWN_SECONDS = 120
 SAME_PROMPT_SECONDS = 600
 BASE_SETTLE_SECONDS = 600
@@ -483,7 +484,7 @@ class CommentWatcher:
         if conflict:
             self._dispatch_conflict(session, key, number, state, conflict)
         else:
-            self._retarget_stack(session, key, number, state)
+            self._retarget_stack(session, key, number, state, str(raw.get("body") or ""))
         self._store.pr(key).update({"checked_at": self._clock(), "last_new": len(fresh)})
         return bool(fresh)
 
@@ -571,7 +572,7 @@ class CommentWatcher:
         return True
 
     def _retarget_stack(
-        self, session: Session, key: str, number: int, state: dict[str, Any]
+        self, session: Session, key: str, number: int, state: dict[str, Any], body: str = ""
     ) -> None:
         """A stacked PR whose base branch merged is retargeted by GitHub to the main base. Its branch still holds the
         old slice's commits, so the builder is told once, per PR, to rebase them away."""
@@ -579,8 +580,10 @@ class CommentWatcher:
         first_flag = f"first-base:{key}"
         first = self._store.notified(first_flag)
         if not first:
-            if base:
-                self._store.set_notified(first_flag, base)
+            stacked_on = STACKS_ON.search(body)
+            origin = stacked_on.group(1) if stacked_on else base
+            if origin:
+                self._store.set_notified(first_flag, origin)
                 self._store.save()
             return
         if first in stuck.DEFAULT_BASES or base not in stuck.DEFAULT_BASES or first == base:
