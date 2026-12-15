@@ -902,22 +902,31 @@
          <div class="nuke-why">${n.failed.map((f) => `<div><b>${esc(f.step)}</b> ${esc(f.detail)}</div>`).join("")}</div>
          <div class="actions"><button class="go" data-nukeretry="${esc(n.id)}">Retry nuke</button><button class="go off" data-nukedismiss="${esc(n.id)}">Dismiss</button></div>`
       : "";
-    return `<div class="agent nuking ${n.done ? "failed" : ""}">
+    return `<div class="agent nuking ${n.done && !n.ok ? "failed" : ""}">
       <div class="a-top"><span class="dot err"></span><span class="id">${esc(n.id)}</span><span class="t" title="${esc(n.title)}">${esc(n.title)}</span></div>
-      <div class="a-meta"><b>${n.done ? "Nuke failed" : "Nuking…"}</b>${now}</div>
+      <div class="a-meta"><b>${n.done ? (n.ok ? "Nuked" : "Nuke failed") : "Nuking…"}</b>${now}</div>
       <div class="nuke-steps">${steps}</div>
       ${failed}
     </div>`;
   }
 
+  const dismissing = new Set();
+
   function nukeWatch() {
     for (const n of Object.values(state.nukes || {})) {
-      if (!n.done || toasted.has(n.id)) continue;
-      toasted.add(n.id);
+      if (!n.done) continue;
       if (n.ok) {
-        toast(`${n.id} nuked`);
-        api(`/api/nukes/${encodeURIComponent(n.id)}/dismiss`, {}).catch(() => {});
-      } else {
+        if (!toasted.has(n.id)) toast(`${n.id} nuked`);
+        toasted.add(n.id);
+        if (!dismissing.has(n.id)) {
+          dismissing.add(n.id);
+          api(`/api/nukes/${encodeURIComponent(n.id)}/dismiss`, {}).catch(() => dismissing.delete(n.id));
+        }
+        continue;
+      }
+      if (toasted.has(n.id)) continue;
+      toasted.add(n.id);
+      {
         toast(`${n.id} nuke incomplete: ${n.failed.map((f) => `${f.step} (${f.detail})`).join("; ")}`, true);
       }
     }
