@@ -48,6 +48,7 @@ from cyclecontrol.comments import (
     read_actions,
     read_requeue,
     resolved_thread_ids,
+    stack_retarget_prompt,
     threads_after_merge,
 )
 from cyclecontrol.config import Settings, TeamConfig
@@ -481,6 +482,8 @@ class CommentWatcher:
         fresh = self._store.record(key, items, self._clock())
         if conflict:
             self._dispatch_conflict(session, key, number, state, conflict)
+        else:
+            self._retarget_stack(session, key, number, state)
         self._store.pr(key).update({"checked_at": self._clock(), "last_new": len(fresh)})
         return bool(fresh)
 
@@ -566,6 +569,32 @@ class CommentWatcher:
             "Handed to the builder to resolve.",
         )
         return True
+
+    def _retarget_stack(
+        self, session: Session, key: str, number: int, state: dict[str, Any]
+    ) -> None:
+        """A stacked PR whose base branch merged is retargeted by GitHub to the main base. Its branch still holds the
+        old slice's commits, so the builder is told once, per PR, to rebase them away."""
+        base = state.get("base", "")
+        first_flag = f"first-base:{key}"
+        first = self._store.notified(first_flag)
+        if not first:
+            if base:
+                self._store.set_notified(first_flag, base)
+                self._store.save()
+            return
+        if first in stuck.DEFAULT_BASES or base not in stuck.DEFAULT_BASES or first == base:
+            return
+        flag = f"stack-retarget-sent:{key}"
+        if self._store.notified(flag) or session.stopped:
+            return
+        self._sessions.wake(session.issue.id, stack_retarget_prompt(number, str(first), base))
+        self._store.set_notified(flag, self._clock())
+        self._store.save()
+        note(
+            f"{session.issue.id}: PR #{number} was retargeted to {base}",
+            "Handed to the builder to rebase off the merged slice.",
+        )
 
     def _wake_conflict(self, session: Session, key: str, prompt: str) -> bool:
         """Send a conflict prompt unless this exact text went to this PR's builder in the last ten minutes."""
@@ -1484,7 +1513,8 @@ class CommentWatcher:
         view = comments_view(store_pr, read_actions(session.git_dir), read_requeue(session.git_dir))
         delivered = [i.get("delivered_at", 0) for i in (store_pr or {}).get("items", {}).values()]
         rounds_paused = any(
-            int(self._store.notified(f"rounds:{k}") or 0) >= MAX_REVIEW_ROUNDS and self._bots_only(k)
+            int(self._store.notified(f"rounds:{k}") or 0) >= MAX_REVIEW_ROUNDS
+            and self._bots_only(k)
             for _, _, k in known
         )
         stage = view.get("stage")

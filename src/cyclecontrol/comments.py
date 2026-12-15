@@ -247,6 +247,18 @@ def conflict_prompt(number: int, base: str) -> str:
     )
 
 
+def stack_retarget_prompt(number: int, old_base: str, base: str) -> str:
+    """What the builder is told once when GitHub moved its stacked PR from the previous slice to the main base."""
+    return (
+        f"PR #{number} was stacked on {old_base}, which has merged, so GitHub retargeted it to {base}. Its branch still carries "
+        f"the old slice's commits, and replaying them on {base} can leave the PR blocked in the merge queue with a rebase conflict. "
+        f"Fix it once, now: `git fetch origin {base}`, find the old slice's tip (`git reflog` or `git log --oneline origin/{base}..HEAD`), "
+        f"then `git rebase --onto origin/{base} <old slice tip> HEAD` so only this PR's own commits remain. "
+        f"`git merge-tree --write-tree HEAD origin/{base}` must print no CONFLICT line. Run the touched tests, push with "
+        f"--force-with-lease, then run ~/.claude/spp/requeue.sh. Do not ask Elliot."
+    )
+
+
 def conflict_retry_prompt(number: int, base: str, head: str, attempt: int, limit: int) -> str:
     """The follow-up when GitHub still reports the conflict after the builder said it was done."""
     return (
