@@ -1483,6 +1483,18 @@ class CommentWatcher:
         ]
         view = comments_view(store_pr, read_actions(session.git_dir), read_requeue(session.git_dir))
         delivered = [i.get("delivered_at", 0) for i in (store_pr or {}).get("items", {}).values()]
+        rounds_paused = any(
+            int(self._store.notified(f"rounds:{k}") or 0) >= MAX_REVIEW_ROUNDS and self._bots_only(k)
+            for _, _, k in known
+        )
+        stage = view.get("stage")
+        if rounds_paused and stage and view.get("waiting"):
+            view["stage"] = {
+                **stage,
+                "tone": "wait",
+                "headline": f"{view['waiting']} bot comment{'s' if view['waiting'] != 1 else ''} held, not sent to the builder",
+                "next": "Three rounds of bot feedback have been sent already. Open Comments to send it on or dismiss it.",
+            }
         view.update(
             {
                 "stack": stack if len(stack) > 1 else [],
@@ -1499,11 +1511,7 @@ class CommentWatcher:
                 "deliveredAt": max(delivered, default=0),
                 "gaveUp": any(bool(self._store.notified(f"unacted-told:{k}")) for _, _, k in known),
                 "stuck": self._stuck_view(session, known),
-                "roundsPaused": any(
-                    int(self._store.notified(f"rounds:{k}") or 0) >= MAX_REVIEW_ROUNDS
-                    and self._bots_only(k)
-                    for _, _, k in known
-                ),
+                "roundsPaused": rounds_paused,
                 "conflictStuck": any(
                     bool(self._store.notified(f"conflict-gaveup:{k}")) for _, _, k in known
                 ),
