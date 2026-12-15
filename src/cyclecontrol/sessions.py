@@ -505,7 +505,9 @@ class SessionManager:
         found = set()
         for blocker in issue.blocked_by:
             owner = self._sessions.get(blocker.id)
-            if owner is not None and owner.issue.branch == base:
+            if owner is not None and (
+                owner.issue.branch == base or blocker.id.lower() in base.lower()
+            ):
                 found.add(blocker.id)
         return frozenset(found)
 

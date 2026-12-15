@@ -147,3 +147,11 @@ def test_a_blocker_the_ticket_is_stacked_on_does_not_hold_it():
     item = issue(blocked_by=(Blocker("SLM-1", "started"),))
     assert dispatch_hold(item, None, frozenset({"SLM-1"})) == ""
     assert "SLM-1" in dispatch_hold(item, None, frozenset({"SLM-9"}))
+
+
+def test_a_renamed_blocker_branch_is_still_recognised_by_its_ticket_id(tmp_path, monkeypatch):
+    manager = SessionManager(settings_for(tmp_path))
+    add_session(manager, tmp_path, issue("SLM-1"))
+    item = issue("SLM-2", blocked_by=(Blocker("SLM-1", "started"),))
+    assert manager._stacked_blockers(item, "feature/slm-1-publish") == frozenset({"SLM-1"})
+    assert manager._stacked_blockers(item, "develop") == frozenset()
