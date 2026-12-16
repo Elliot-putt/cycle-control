@@ -99,13 +99,13 @@ Behind `FACTORY=true` (default off). With it off, behaviour is unchanged. Per ti
 5. Trim `spp-builder.md` once the reviewer loop lives outside it.
 
 ## Decided
+- Home page: the "While you were away" journal (`renderJournal` in `app.js`) is removed, not kept. Its place is the chief of staff page. A button at the top of the rail (Chief of staff) opens it from anywhere, so there is always a way back; it is also the landing page when no ticket is selected.
 - Reviewer is read-only; the builder fixes.
 - Review loop ends after 2 clean rounds in a row; after 5 rounds without that, escalate to the chief of staff.
 - Tripwire reads other repos' open PRs through `gh` and Linear tickets not yet in a PR, read-only.
 
 ## Open questions
 - Should the security stage run before intent? Planned order puts it last so cheap checks fail first.
-- Home page: the landing page is the "While you were away" journal (`renderJournal` in `app.js`), shown only when no ticket is selected, with no way back to it. Planned: the new home page replaces it, with the chief of staff chat and waiting questions on top and the stage board below. Open: drop the journal entirely, or keep it as a collapsed "Activity" section at the bottom of home.
 
 ## Not changing
 - PR approval and merge stay with Elliot. Next up and its picker are untouched. Auto-start on free slots stays a later step.
