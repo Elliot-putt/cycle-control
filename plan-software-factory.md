@@ -80,7 +80,7 @@ The chief of staff is the **chief of staff**: one long-lived `claude --agent spp
 
 ## UI
 
-- Home page: new Chief of staff icon at the top of the rail that opens it. It holds the chief of staff chat (embedded terminal), the questions waiting for Elliot, and a live board of tickets by stage. The empty placeholder on landing goes. To confirm with Elliot: the "activity log dashboard" he never uses looks like the Overview canvas or the journal; this plan removes neither until he says which.
+- Home page: new Chief of staff icon at the top of the rail that opens it. It holds the chief of staff chat (embedded terminal), the questions waiting for Elliot, and a live board of tickets by stage. The "While you were away" journal that shows on landing is replaced by this page. The Overview canvas stays.
 - Ticket panel: a stage strip (Build, CI, Review r2, Intent, Blast, Security, You). The live stage is highlighted, finished stages show their verdict, and clicking one opens that session's terminal and its handoff note.
 - Handoffs are explicit: an entry in the ticket feed ("Builder to Reviewer: 4 files, no open doubts"), a short flash on the strip, and each stage session carries a coloured role badge in the terminal tab. A Mac notification fires only for the human stage and for escalations, not between stages.
 - Rail row shows the role and round of the live stage instead of the generic phase.
@@ -105,7 +105,7 @@ Behind `FACTORY=true` (default off). With it off, behaviour is unchanged. Per ti
 
 ## Open questions
 - Should the security stage run before intent? Planned order puts it last so cheap checks fail first.
-- Which screen is the landing page Elliot never uses: the Overview canvas, the journal, or the blank placeholder?
+- Home page: the landing page is the "While you were away" journal (`renderJournal` in `app.js`), shown only when no ticket is selected, with no way back to it. Planned: the new home page replaces it, with the chief of staff chat and waiting questions on top and the stage board below. Open: drop the journal entirely, or keep it as a collapsed "Activity" section at the bottom of home.
 
 ## Not changing
 - PR approval and merge stay with Elliot. Next up and its picker are untouched. Auto-start on free slots stays a later step.
