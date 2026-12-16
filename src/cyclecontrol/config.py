@@ -86,6 +86,9 @@ class Settings(BaseSettings):
     nextup_log_file: str = "~/.cycle-control/nextup.jsonl"
     factory: bool = False
     factory_review_agent: str = "spp-reviewer"
+    factory_intent_agent: str = "spp-intent-reviewer"
+    factory_blast_agent: str = "spp-tripwire"
+    factory_security_agent: str = "spp-security-reviewer"
     factory_clean_rounds: int = 2
     factory_max_rounds: int = 5
     factory_idle_seconds: int = 60

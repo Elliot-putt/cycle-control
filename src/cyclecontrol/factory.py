@@ -49,12 +49,63 @@ REVIEWER_PROMPT = (
     "Then stop."
 )
 
+PIPELINE = ("review", "intent", "blast", "security")
+HANDOFF_NAMES = {
+    "build": "Builder",
+    "review": "Reviewer",
+    "intent": "Intent reviewer",
+    "blast": "Tripwire",
+    "security": "Security reviewer",
+    "human": "you",
+}
+
+STAGE_MISSIONS = {
+    "intent": (
+        "You are the intent reviewer. Read the ticket (and its parent and linked tickets in Linear if you can), "
+        "then the repository's own docs and neighbouring code until you understand the product area. Decide "
+        "whether this PR does what the ticket asks: nothing the ticket asks for is missing, nothing it did not "
+        "ask for is in, and the behaviour a user would see matches the intent, not only the wording. Style and "
+        "code quality are not your job; the code reviewer has been through."
+    ),
+    "blast": (
+        "You are Tripwire, the blast radius and cross-repo check. Work out what this change could break outside "
+        "the files it touches: other services or repositories that call, consume or share what changed "
+        "(APIs, events, queues, database tables and columns, config, shared packages, generated types), and "
+        "anything that must merge or deploy first or together. Look at other repositories' open pull requests "
+        "with `gh` and at Linear tickets that are not yet in a PR, read-only, for work that touches the same "
+        "surface. Report only real risks, each with the thing it hits and the evidence. If a change is safe "
+        "alone but needs another PR merged first, say which one: that is a finding."
+    ),
+    "security": (
+        "You are the security reviewer. Review only what this PR adds or changes. Run the `security-reviewer` "
+        "skill on the branch and add the security lens of qa-swarm if it is available. Look for leaked secrets "
+        "or tokens, injection, broken authorisation or tenancy checks, unsafe deserialisation or file handling, "
+        "mass assignment, new endpoints without authentication, and logging of sensitive data. A vulnerability "
+        "you cannot rule out is `escalate`, not `pass`."
+    ),
+}
+
+STAGE_PROMPT = (
+    "{label} for {issue_id}: {title}\n{url}\n"
+    "PR: {pr}\nWorktree: {worktree} (branch {branch}, head {head}).\n"
+    "Ticket description:\n{description}\n\n"
+    "{mission}\n\n"
+    "You work read-only in a software factory. Never edit, commit, push or comment on the PR; the builder makes "
+    "every change. When you are done, run exactly one of these from the worktree, putting the findings (one per "
+    "line, `blocking:` or `minor:` first, with file and line where there is one) on stdin:\n"
+    '  ~/.claude/spp/stage.sh done {role} pass "<one line summary>"\n'
+    "  ~/.claude/spp/stage.sh done {role} changes \"<one line summary>\" <<'EOF'   # findings follow\n"
+    '  ~/.claude/spp/stage.sh done {role} escalate "<why>"    # only a person can judge this\n'
+    'If you need a decision you cannot make, run `~/.claude/spp/ask.sh "<question, what you checked, options>"` '
+    "and carry on; the answer arrives in this session. Then stop."
+)
+
 FIX_PROMPT = (
-    "The factory reviewer finished round {round} of your PR and asked for changes: {summary}\n"
+    "The factory {who} finished {what} of your PR and asked for changes: {summary}\n"
     "The findings are in {path}. Read them, fix what is right, run the checks you normally run for the files you "
     "touched, push, and wait for CI. If you disagree with one, reply with `~/.claude/spp/stage.sh note builder "
     '"<finding and your reason>"` and leave the code alone for it. Do not start your own review pass; the '
-    "reviewer will look again once CI is green. Mark the phase `human` again when CI is green."
+    "factory reviews again from the top once CI is green. Mark the phase `human` again when CI is green."
 )
 
 
@@ -68,6 +119,7 @@ class FactoryState:
     fix_sent_at: float = 0.0
     awaiting_fix: bool = False
     reviewer_restarts: int = 0
+    cycles: int = 0
     reason: str = ""
     history: list[dict[str, Any]] = field(default_factory=list)
 
@@ -154,9 +206,29 @@ def reviewer_prompt(session: Any, pr: str, head: str, rnd: int, previous: str) -
     )
 
 
-def fix_prompt(rnd: int, result: StageResult) -> str:
+def fix_prompt(role: str, rnd: int, result: StageResult) -> str:
     return FIX_PROMPT.format(
-        round=rnd, summary=result.summary or "see the findings", path=result.findings_path
+        who=HANDOFF_NAMES[role].lower(),
+        what=f"round {rnd}" if role == "review" else "its check",
+        summary=result.summary or "see the findings",
+        path=result.findings_path,
+    )
+
+
+def stage_prompt(role: str, session: Any, pr: str, head: str) -> str:
+    issue = session.issue
+    return STAGE_PROMPT.format(
+        label=HANDOFF_NAMES[role],
+        role=role,
+        issue_id=issue.id,
+        title=issue.title,
+        url=issue.url,
+        pr=pr,
+        worktree=session.worktree,
+        branch=issue.branch,
+        head=head[:10],
+        description=(getattr(issue, "description", "") or "(none)")[:4000],
+        mission=STAGE_MISSIONS[role],
     )
 
 
@@ -210,14 +282,22 @@ class Factory:
             "history": state.history[-8:],
         }
 
-    def _step(self, session: Any) -> str:
-        state = read_state(session.git_dir)
+    def _step(self, session: Any, state: FactoryState | None = None) -> str:
+        state = state or read_state(session.git_dir)
         stage = session.stage or state.stage
         if stage == "build":
             return self._from_build(session, state)
-        if stage == "review":
-            return self._in_review(session, state)
+        if stage in PIPELINE:
+            return self._in_stage(session, state, stage)
         return ""
+
+    def _agent(self, role: str) -> str:
+        return {
+            "review": self._settings.factory_review_agent,
+            "intent": self._settings.factory_intent_agent,
+            "blast": self._settings.factory_blast_agent,
+            "security": self._settings.factory_security_agent,
+        }[role]
 
     def _ready_head(self, session: Any, state: FactoryState, status: dict[str, Any]) -> bool:
         if not status or status.get("ci") != "SUCCESS" or status.get("conflicting"):
@@ -238,60 +318,95 @@ class Factory:
         status = status_of(self._pr_view(session))
         if not self._ready_head(session, state, status):
             return ""
+        state.round += 1
+        return self._begin(session, state, "review", status["head"], "build")
+
+    def _begin(
+        self, session: Any, state: FactoryState, role: str, head: str, came_from: str
+    ) -> str:
         pr = self._pr_url(session)
-        rnd = state.round + 1
-        previous = read_findings(self._last_findings(state))
-        prompt = reviewer_prompt(session, pr, status["head"], rnd, previous)
+        if role == "review":
+            previous = read_findings(self._last_findings(state))
+            prompt = reviewer_prompt(session, pr, head, state.round, previous)
+        else:
+            prompt = stage_prompt(role, session, pr, head)
         self._sessions.start_stage(
-            session.issue.id,
-            "review",
-            self._settings.factory_review_agent,
-            prompt,
-            disallowed=EDIT_TOOLS,
+            session.issue.id, role, self._agent(role), prompt, disallowed=EDIT_TOOLS
         )
-        state.stage = "review"
-        state.round = rnd
-        state.review_head = status["head"]
+        state.stage = role
+        session.stage = role
+        state.review_head = head
         state.review_started_at = self._clock()
         state.awaiting_fix = False
         state.reviewer_restarts = 0
         state.reason = ""
-        state.log("handoff", frm="build", to="review", round=rnd, head=status["head"][:10])
+        state.log("handoff", frm=came_from, to=role, round=state.round, head=head[:10])
         write_state(session.git_dir, state)
         note(
-            f"{session.issue.id}: Builder handed to Reviewer",
-            f"Round {rnd} on {status['head'][:10]}, CI green.",
+            f"{session.issue.id}: {HANDOFF_NAMES[came_from]} handed to {HANDOFF_NAMES[role]}",
+            f"Round {state.round} on {head[:10]}, CI green."
+            if role == "review"
+            else f"On {head[:10]}, CI green.",
         )
-        return f"review round {rnd} started"
+        if role == "review":
+            return f"review round {state.round} started"
+        return f"{role} started"
 
-    def _in_review(self, session: Any, state: FactoryState) -> str:
+    def _in_stage(self, session: Any, state: FactoryState, role: str) -> str:
         status = status_of(self._pr_view(session))
         if status.get("ci") in FAILED_CI:
-            return self._abandon_for_ci(session, state)
-        result = read_result(session.git_dir, "review", state.review_started_at)
+            return self._abandon_for_ci(session, state, role)
+        if role != "review" and status.get("head") and status["head"] != state.review_head:
+            return self._head_moved(session, state, role)
+        result = read_result(session.git_dir, role, state.review_started_at)
         if result is None:
-            return self._restart_dead_reviewer(session, state)
+            return self._restart_dead(session, state, role)
         self._sessions.end_stage(session.issue.id)
-        if result.verdict == "pass":
-            return self._clean_round(session, state, result)
         if result.verdict == "changes":
-            return self._findings_round(session, state, result)
-        return self._escalate(session, state, result.summary or "the reviewer asked for a person")
+            return self._findings_round(session, state, role, result)
+        if result.verdict == "escalate":
+            return self._escalate(
+                session, state, result.summary or f"the {HANDOFF_NAMES[role]} asked for a person"
+            )
+        if role == "review":
+            return self._clean_round(session, state, result)
+        state.log(role, verdict="pass", summary=result.summary)
+        return self._advance(session, state, role, status)
+
+    def _advance(self, session: Any, state: FactoryState, role: str, status: dict[str, Any]) -> str:
+        after = PIPELINE.index(role) + 1
+        if after < len(PIPELINE):
+            return self._begin(session, state, PIPELINE[after], status["head"], role)
+        return self._to_human(session, state, role, "every check passed")
+
+    def _to_human(self, session: Any, state: FactoryState, came_from: str, why: str) -> str:
+        state.stage = "human"
+        session.stage = "human"
+        state.log("handoff", frm=came_from, to="human")
+        write_state(session.git_dir, state)
+        self._sessions.persist_stage(session.issue.id, "human")
+        note(f"{session.issue.id}: ready for you", why)
+        return f"{why}, ready for human"
+
+    def _head_moved(self, session: Any, state: FactoryState, role: str) -> str:
+        self._sessions.end_stage(session.issue.id)
+        state.stage = "build"
+        session.stage = "build"
+        state.clean = 0
+        state.awaiting_fix = False
+        state.review_head = ""
+        state.reason = "the branch moved during checks"
+        state.log("head-moved", during=role)
+        write_state(session.git_dir, state)
+        self._sessions.persist_stage(session.issue.id, "build")
+        return f"branch moved during {role}, starting again from review"
 
     def _clean_round(self, session: Any, state: FactoryState, result: StageResult) -> str:
         state.clean += 1
         state.log("review", round=state.round, verdict="pass", summary=result.summary)
         if state.clean >= self._settings.factory_clean_rounds:
-            state.stage = "human"
-            session.stage = "human"
-            state.log("handoff", frm="review", to="human")
-            write_state(session.git_dir, state)
-            self._sessions.persist_stage(session.issue.id, "human")
-            note(
-                f"{session.issue.id}: review finished clean",
-                f"{state.clean} clean rounds in a row. Ready for you.",
-            )
-            return "review clean, ready for human"
+            status = status_of(self._pr_view(session))
+            return self._advance(session, state, "review", status)
         state.stage = "build"
         session.stage = "build"
         state.awaiting_fix = False
@@ -299,20 +414,29 @@ class Factory:
         self._sessions.persist_stage(session.issue.id, "build")
         return f"clean round {state.clean}, going again"
 
-    def _findings_round(self, session: Any, state: FactoryState, result: StageResult) -> str:
+    def _findings_round(
+        self, session: Any, state: FactoryState, role: str, result: StageResult
+    ) -> str:
         state.clean = 0
+        state.cycles += 1
         state.log(
-            "review",
+            role,
             round=state.round,
             verdict="changes",
             summary=result.summary,
             findings=result.findings_path,
         )
-        if state.round >= self._settings.factory_max_rounds:
+        if role == "review" and state.round >= self._settings.factory_max_rounds:
             return self._escalate(
                 session,
                 state,
                 f"{state.round} review rounds and still finding things: {result.summary}",
+            )
+        if state.cycles > self._settings.factory_max_rounds + 3:
+            return self._escalate(
+                session,
+                state,
+                f"{state.cycles} rounds of findings across the checks: {result.summary}",
             )
         state.stage = "build"
         session.stage = "build"
@@ -320,55 +444,59 @@ class Factory:
         state.fix_sent_at = self._clock()
         write_state(session.git_dir, state)
         self._sessions.persist_stage(session.issue.id, "build")
-        self._sessions.wake(session.issue.id, fix_prompt(state.round, result), ignore_cap=True)
-        state.log("handoff", frm="review", to="build", round=state.round)
+        self._sessions.wake(
+            session.issue.id, fix_prompt(role, state.round, result), ignore_cap=True
+        )
+        state.log("handoff", frm=role, to="build", round=state.round)
         write_state(session.git_dir, state)
         note(
-            f"{session.issue.id}: Reviewer handed findings to Builder",
+            f"{session.issue.id}: {HANDOFF_NAMES[role]} handed findings to Builder",
             result.summary or f"Round {state.round}.",
         )
-        return f"findings sent to builder, round {state.round}"
+        return f"findings sent to builder from {role}, round {state.round}"
 
-    def _abandon_for_ci(self, session: Any, state: FactoryState) -> str:
+    def _abandon_for_ci(self, session: Any, state: FactoryState, role: str) -> str:
         self._sessions.end_stage(session.issue.id)
         state.stage = "build"
         session.stage = "build"
-        state.round = max(0, state.round - 1)
+        if role == "review":
+            state.round = max(0, state.round - 1)
+        state.clean = 0
         state.awaiting_fix = False
         state.review_head = ""
-        state.reason = "CI went red during review"
-        state.log("ci-red", during="review")
+        state.reason = f"CI went red during {role}"
+        state.log("ci-red", during=role)
         write_state(session.git_dir, state)
         self._sessions.persist_stage(session.issue.id, "build")
         note(
-            f"{session.issue.id}: CI failed during review",
-            "The review round was dropped. The builder is told about the failing check.",
+            f"{session.issue.id}: CI failed during {role}",
+            "The check was dropped. The builder is told about the failing job.",
         )
-        return "CI red, review round dropped"
+        return f"CI red, {role} dropped"
 
-    def _restart_dead_reviewer(self, session: Any, state: FactoryState) -> str:
+    def _restart_dead(self, session: Any, state: FactoryState, role: str) -> str:
         if session.pty.is_alive():
             return ""
         if state.reviewer_restarts >= MAX_REVIEWER_RESTARTS:
             return self._escalate(
-                session, state, "the reviewer session ended twice without a verdict"
+                session,
+                state,
+                f"the {HANDOFF_NAMES[role]} session ended twice without a verdict",
             )
         state.reviewer_restarts += 1
         status = status_of(self._pr_view(session))
-        prompt = reviewer_prompt(
-            session, self._pr_url(session), status.get("head") or state.review_head, state.round, ""
-        )
+        head = status.get("head") or state.review_head
+        if role == "review":
+            prompt = reviewer_prompt(session, self._pr_url(session), head, state.round, "")
+        else:
+            prompt = stage_prompt(role, session, self._pr_url(session), head)
         self._sessions.start_stage(
-            session.issue.id,
-            "review",
-            self._settings.factory_review_agent,
-            prompt,
-            disallowed=EDIT_TOOLS,
+            session.issue.id, role, self._agent(role), prompt, disallowed=EDIT_TOOLS
         )
         state.review_started_at = self._clock()
-        state.log("reviewer-restart", round=state.round)
+        state.log("stage-restart", role=role, round=state.round)
         write_state(session.git_dir, state)
-        return "reviewer restarted"
+        return f"{role} restarted"
 
     def _escalate(self, session: Any, state: FactoryState, reason: str) -> str:
         self._sessions.end_stage(session.issue.id)
@@ -385,7 +513,7 @@ class Factory:
     @staticmethod
     def _last_findings(state: FactoryState) -> str:
         for entry in reversed(state.history):
-            if entry.get("event") == "review" and entry.get("findings"):
+            if entry.get("event") in PIPELINE and entry.get("findings"):
                 return str(entry["findings"])
         return ""
 

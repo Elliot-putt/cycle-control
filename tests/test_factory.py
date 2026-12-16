@@ -88,11 +88,11 @@ def build(tmp_path, view, clock=lambda: 1000.0, **kw):
     return session, sessions, factory
 
 
-def write_result(session, verdict, at, findings="", summary="s"):
+def write_result(session, verdict, at, findings="", summary="s", role="review"):
     (session.git_dir / "spp-stage.json").write_text(
         json.dumps(
             {
-                "role": "review",
+                "role": role,
                 "verdict": verdict,
                 "summary": summary,
                 "findings": findings,
@@ -135,7 +135,7 @@ def test_findings_go_back_to_builder_then_review_waits_for_a_new_head(tmp_path):
     findings = tmp_path / "f.md"
     findings.write_text("blocking: a.php:1 bad")
     write_result(session, "changes", 2000.0, str(findings), "one blocker")
-    assert factory.tick() == ["SLM-1: findings sent to builder, round 1"]
+    assert factory.tick() == ["SLM-1: findings sent to builder from review, round 1"]
     assert ("end_stage",) in sessions.calls
     wake = next(c for c in sessions.calls if c[0] == "wake")
     assert str(findings) in wake[1]
@@ -163,18 +163,94 @@ def test_disputed_findings_get_reviewed_again_without_a_push(tmp_path):
     assert factory.tick() == ["SLM-1: review round 2 started"]
 
 
-def test_two_clean_rounds_hand_to_human(tmp_path):
-    view = {"v": pr()}
-    session, _sessions, factory = build(tmp_path, view)
+def clean_review(session, factory, view):
     factory.tick()
     write_result(session, "pass", 2000.0)
-    assert factory.tick() == ["SLM-1: clean round 1, going again"]
-    assert factory.tick() == ["SLM-1: review round 2 started"]
+    factory.tick()
+    factory.tick()
     write_result(session, "pass", 3000.0)
-    assert factory.tick() == ["SLM-1: review clean, ready for human"]
+    return factory.tick()
+
+
+def test_two_clean_rounds_hand_to_intent(tmp_path):
+    view = {"v": pr()}
+    session, sessions, factory = build(tmp_path, view)
+    assert clean_review(session, factory, view) == ["SLM-1: intent started"]
+    assert session.stage == "intent"
+    call = [c for c in sessions.calls if c[0] == "start_stage"][-1]
+    assert call[1:4] == ("intent", "spp-intent-reviewer", EDIT_TOOLS)
+    assert "Ticket description" in call[4] and "done intent pass" in call[4]
+
+
+def test_the_whole_pipeline_ends_with_a_hand_over_to_the_human(tmp_path):
+    view = {"v": pr()}
+    session, sessions, factory = build(tmp_path, view)
+    clean_review(session, factory, view)
+    write_result(session, "pass", 4000.0, role="intent")
+    assert factory.tick() == ["SLM-1: blast started"]
+    assert session.stage == "blast"
+    assert [c for c in sessions.calls if c[0] == "start_stage"][-1][2] == "spp-tripwire"
+    write_result(session, "pass", 5000.0, role="blast")
+    assert factory.tick() == ["SLM-1: security started"]
+    assert [c for c in sessions.calls if c[0] == "start_stage"][-1][2] == "spp-security-reviewer"
+    write_result(session, "pass", 6000.0, role="security")
+    assert factory.tick() == ["SLM-1: every check passed, ready for human"]
     assert session.stage == "human"
     assert read_state(session.git_dir).stage == "human"
     assert factory.tick() == []
+
+
+def test_findings_from_a_later_stage_go_to_the_builder_and_restart_at_review(tmp_path):
+    view = {"v": pr()}
+    session, sessions, factory = build(tmp_path, view)
+    clean_review(session, factory, view)
+    findings = tmp_path / "i.md"
+    findings.write_text("blocking: ticket asks for X, missing")
+    write_result(session, "changes", 4000.0, str(findings), "X missing", role="intent")
+    assert factory.tick() == ["SLM-1: findings sent to builder from intent, round 2"]
+    wake = [c for c in sessions.calls if c[0] == "wake"][-1]
+    assert str(findings) in wake[1] and "intent reviewer" in wake[1]
+    state = read_state(session.git_dir)
+    assert state.awaiting_fix and state.clean == 0 and session.stage == "build"
+    view["v"] = pr(head="fixed00001")
+    assert factory.tick() == ["SLM-1: review round 3 started"]
+
+
+def test_a_push_during_a_later_stage_starts_again_from_review(tmp_path):
+    view = {"v": pr()}
+    session, _sessions, factory = build(tmp_path, view)
+    clean_review(session, factory, view)
+    view["v"] = pr(head="otherhead1")
+    assert factory.tick() == ["SLM-1: branch moved during intent, starting again from review"]
+    assert session.stage == "build" and read_state(session.git_dir).clean == 0
+    assert factory.tick() == ["SLM-1: review round 3 started"]
+
+
+def test_red_ci_during_security_drops_it_without_losing_review_rounds(tmp_path):
+    view = {"v": pr()}
+    session, _sessions, factory = build(tmp_path, view)
+    clean_review(session, factory, view)
+    write_result(session, "pass", 4000.0, role="intent")
+    factory.tick()
+    write_result(session, "pass", 5000.0, role="blast")
+    factory.tick()
+    view["v"] = pr(ci="FAILURE")
+    assert factory.tick() == ["SLM-1: CI red, security dropped"]
+    assert read_state(session.git_dir).round == 2
+
+
+def test_a_security_escalation_stops_the_factory(tmp_path):
+    view = {"v": pr()}
+    session, _sessions, factory = build(tmp_path, view)
+    clean_review(session, factory, view)
+    write_result(session, "pass", 4000.0, role="intent")
+    factory.tick()
+    write_result(session, "pass", 5000.0, role="blast")
+    factory.tick()
+    write_result(session, "escalate", 6000.0, summary="token may be logged", role="security")
+    out = factory.tick()
+    assert out[0].startswith("SLM-1: escalated") and "token may be logged" in out[0]
+    assert session.stage == "escalated"
 
 
 def test_a_finding_resets_the_clean_streak(tmp_path):
@@ -213,7 +289,7 @@ def test_red_ci_during_review_drops_the_round(tmp_path):
     session, _sessions, factory = build(tmp_path, view)
     factory.tick()
     view["v"] = pr(ci="FAILURE")
-    assert factory.tick() == ["SLM-1: CI red, review round dropped"]
+    assert factory.tick() == ["SLM-1: CI red, review dropped"]
     state = read_state(session.git_dir)
     assert state.round == 0 and state.stage == "build" and session.stage == "build"
     view["v"] = pr(head="newhead0001")
@@ -225,9 +301,9 @@ def test_a_reviewer_that_dies_is_restarted_twice_then_escalated(tmp_path):
     session, _sessions, factory = build(tmp_path, view)
     factory.tick()
     session.pty = FakePty(alive=False)
-    assert factory.tick() == ["SLM-1: reviewer restarted"]
+    assert factory.tick() == ["SLM-1: review restarted"]
     session.pty = FakePty(alive=False)
-    assert factory.tick() == ["SLM-1: reviewer restarted"]
+    assert factory.tick() == ["SLM-1: review restarted"]
     session.pty = FakePty(alive=False)
     assert factory.tick()[0].startswith("SLM-1: escalated")
 

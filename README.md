@@ -48,7 +48,7 @@ Each builder is a full Claude Code process, so `MAX_LIVE_BUILDERS` (default 6) a
 
 ## Software factory (off by default)
 
-`FACTORY=true` in `.env` makes new builders run as a pipeline of separate Claude sessions. See `plan-software-factory.md`. Phase 1 covers Build and the Review loop:
+`FACTORY=true` in `.env` makes new builders run as a pipeline of separate Claude sessions. See `plan-software-factory.md`. It runs Build, the Review loop, then Intent, Tripwire (blast radius and cross-repo) and Security, each its own read-only session:
 
 - The builder opens the PR and gets CI green. Cycle Control then ends the builder session and starts a read-only `spp-reviewer` session (edit tools off) in the same worktree.
 - The reviewer ends with `~/.claude/spp/stage.sh done review <pass|changes|escalate>`. Findings go to the builder, which is resumed in its own conversation, fixes, pushes and waits for CI.

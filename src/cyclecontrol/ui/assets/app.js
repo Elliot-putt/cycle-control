@@ -506,10 +506,11 @@
   const FACTORY_ROLES = [["build", "Build"], ["ci", "CI"], ["review", "Review"], ["intent", "Intent"], ["blast", "Blast"], ["security", "Security"], ["human", "You"]];
   const factoryHolding = (s) => !!(s.factory && s.factory.enabled && !["human", "escalated"].includes(s.factory.stage));
   function factoryHandoff(f) {
-    const last = [...(f.history || [])].reverse().find((e) => ["handoff", "ci-red", "escalated"].includes(e.event));
+    const last = [...(f.history || [])].reverse().find((e) => ["handoff", "ci-red", "escalated", "head-moved"].includes(e.event));
     if (!last) return "";
-    const name = { build: "Builder", review: "Reviewer", human: "you" };
-    if (last.event === "ci-red") return "CI failed during review, handed back to the Builder";
+    const name = { build: "Builder", review: "Reviewer", intent: "Intent reviewer", blast: "Tripwire", security: "Security reviewer", human: "you" };
+    if (last.event === "ci-red") return `CI failed during ${last.during || "review"}, handed back to the Builder`;
+    if (last.event === "head-moved") return `The branch moved during ${last.during}, starting again from review`;
     if (last.event === "escalated") return `Stopped: ${last.reason || f.reason}`;
     return `${name[last.frm] || last.frm} handed to ${name[last.to] || last.to}${last.round ? ` · round ${last.round}` : ""}`;
   }
@@ -517,13 +518,12 @@
     const box = $("m-factory");
     const f = s.factory;
     if (!f || !f.enabled) { box.hidden = true; box.innerHTML = ""; return; }
-    const order = { build: 0, review: 2, human: 6, escalated: 2 };
+    const order = { build: 0, review: 2, intent: 3, blast: 4, security: 5, human: 6, escalated: 2 };
     const at = order[f.stage] ?? 0;
     const live = { build: s.phase === "ci" ? 1 : 0 }[f.stage] ?? at;
     const label = (key, text) => key === "review" && f.round ? `${text} r${f.round}${f.stage === "review" || f.clean ? ` · ${f.clean}/${f.cleanNeeded} clean` : ""}` : text;
     const cells = FACTORY_ROLES.map(([key, text], i) => {
-      const soon = ["intent", "blast", "security"].includes(key);
-      const cls = soon ? "soon" : i < live ? "d" : i === live ? (f.stage === "escalated" ? "bad" : "c") : "";
+      const cls = i < live ? "d" : i === live ? (f.stage === "escalated" ? "bad" : "c") : "";
       return `<div class="fs ${cls}"><i></i><span>${esc(label(key, text))}</span></div>`;
     }).join("");
     const line = factoryHandoff(f);
