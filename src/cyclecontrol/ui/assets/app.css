@@ -181,6 +181,11 @@ a{color:inherit;text-decoration:none}
 .ask.pr b{color:var(--cyan)}
 .ask.pr.approved{border-color:rgba(61,255,176,.45);background:rgba(61,255,176,.05)}
 .ask.pr.approved b,.okline{color:var(--green)}
+.ask.pr.pending{border-color:rgba(183,155,255,.5);background:rgba(183,155,255,.06)}
+.ask.pr.pending b,.ask.pr.pending .okline{color:var(--violet)}
+.ask.pr.pending b{display:flex;align-items:center;gap:10px}
+.spin{width:11px;height:11px;border:2px solid currentColor;border-right-color:transparent;border-radius:50%;animation:spin .9s linear infinite;flex:0 0 auto;display:inline-block}
+@keyframes spin{to{transform:rotate(360deg)}}
 .ask .actions{display:flex;gap:10px;align-items:center}
 .ask .actions .ghost{cursor:pointer}
 .ask .actions .send{cursor:pointer;border:0}

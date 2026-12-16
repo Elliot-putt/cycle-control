@@ -678,7 +678,7 @@
       const button = plan.button ? `<div class="actions"><button class="ghost" data-changes="${esc(s.id)}">Request changes</button><button class="send" data-approve="${esc(s.id)}" ${busy ? "disabled" : ""}>${busy ? plan.busy : confirming === s.id ? "Confirm: " + (factoryHolding(s) ? "approve early" : plan.button) : factoryHolding(s) ? "Approve early" : plan.button}</button></div>` : "";
       const holdLine = factoryHolding(s) ? `<p class="okline">${esc(factoryProgress(s))} You can approve early, or wait for it to hand over to you.</p>` : "";
       const done = `<p class="okline">${plan.note}${slackLine}</p>${holdLine}${button}`;
-      parts.push(`<div class="ask pr ${plan.mode === "done" ? "approved" : ""}"><b>${factoryHolding(s) && plan.mode !== "done" ? "PR open · in the factory&#39;s pre-release checks" : plan.title}</b>${[...new Set([...String(prUrl).split(/\s+/).filter(Boolean), ...stackOf(s).filter((p) => p.open && !p.merged && !p.owner).map((p) => p.url)])].map((u) => `<p>${rich(u)}</p>`).join("")}${done}</div>`);
+      parts.push(`<div class="ask pr ${plan.mode === "done" ? "approved" : factoryHolding(s) ? "pending" : ""}"><b>${factoryHolding(s) && plan.mode !== "done" ? `<i class="spin"></i>PR open · in the factory&#39;s pre-release checks` : plan.title}</b>${[...new Set([...String(prUrl).split(/\s+/).filter(Boolean), ...stackOf(s).filter((p) => p.open && !p.merged && !p.owner).map((p) => p.url)])].map((u) => `<p>${rich(u)}</p>`).join("")}${done}</div>`);
     } else if (q || waiting) {
       const raw = q ? q.text : s.latest || "The agent is idle and waiting for your input.";
       const text = q && q.kind === "text" && q.options.length ? raw.split("\n").filter((l) => !/^\s*\d+[.)]\s/.test(l)).join("\n").trim() : raw;
