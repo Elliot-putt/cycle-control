@@ -804,7 +804,7 @@ class SessionManager:
         pty = PtySession(
             builder_argv(self._settings, team, prompt, resume, resume_id, resume_note),
             str(worktree),
-            env={"SPP_BASE": f"origin/{base}"},
+            env={"SPP_BASE": f"origin/{base}", **({"SPP_FACTORY": "1"} if factory else {})},
         )
         try:
             pty.start()

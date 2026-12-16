@@ -157,6 +157,18 @@ def test_missing_marker_without_a_record_flags_wakes_once_and_posts_nothing(tmp_
     assert env.assessor.view(env.session)["checkedAt"]
 
 
+def test_a_factory_ticket_is_never_told_to_run_its_own_review(tmp_path, monkeypatch):
+    lines = titles(monkeypatch)
+    env = Env(tmp_path, record=False)
+    env.session.factory = True
+    env.store.flags["selfassess-enabled-at"] = CREATED_TS - 60
+    env.observe()
+    env.now += 400
+    env.observe()
+    assert lines == [] and env.sessions.woken == [] and env.node_calls() == []
+    assert env.assessor.view(env.session)["status"] == "pending"
+
+
 def test_a_pr_younger_than_two_minutes_is_left_alone(tmp_path, monkeypatch):
     lines = titles(monkeypatch)
     env = Env(tmp_path, record=False)

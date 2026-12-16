@@ -227,6 +227,9 @@ class SelfAssessor:
     def _flag_missing(
         self, session: Session, key: str, number: int, url: str, state: dict[str, Any]
     ) -> None:
+        if getattr(session, "factory", False):
+            self._set(session, key, "pending")
+            return
         self._set(session, key, "missing")
         noted = f"selfassess-noted:{key}"
         if not self._store.notified(noted):
