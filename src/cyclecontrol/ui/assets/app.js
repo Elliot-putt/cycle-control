@@ -305,6 +305,9 @@
     return owners + `<div class="a-meta"><span class="${merged === st.length ? "stk-m" : merged ? "stk-p" : "stk-n"}">${merged} of ${st.length} PRs merged</span></div>`;
   }
 
+  const SPARK = '<svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 3l1.8 5.2L19 10l-5.2 1.8L12 17l-1.8-5.2L5 10l5.2-1.8z"></path><path d="M19 17l.7 2 2 .7-2 .7-.7 2-.7-2-2-.7 2-.7z"></path></svg>';
+  const suggestedMark = (s) => (s.origin === "suggested" ? `<span class="nx-mark" data-tip="Auto-suggested ticket">${SPARK}</span>` : "");
+
   function agentCard(s) {
     const o = outcomeOf(s);
     const label = (PHASES[phaseIndex(s.phase)] || [s.phase, s.phase === "starting" ? "starting" : s.phase])[1];
@@ -320,7 +323,7 @@
     else if (o === "done") right = "<span>done</span>";
     else if (s.activity) right = `<span class="live">${esc(s.activity)}</span>`;
     return `<div class="agent ${selected === s.id ? "sel" : ""} ${o === "waiting" ? "waiting" : ""} ${agentBucket(s) === "review" ? "reviewing" : ""}" data-open="${esc(s.id)}">
-      <div class="a-top"><span class="dot ${isMerged(s) ? "merged" : agentBucket(s) === "review" ? "review" : dotClass(o)}"></span><span class="id">${esc(s.id)}</span><span class="t" title="${esc(s.title)}">${esc(s.title)}</span></div>
+      <div class="a-top"><span class="dot ${isMerged(s) ? "merged" : agentBucket(s) === "review" ? "review" : dotClass(o)}"></span><span class="id">${esc(s.id)}</span>${suggestedMark(s)}<span class="t" title="${esc(s.title)}">${esc(s.title)}</span></div>
       <div class="strip">${strip(s)}</div>
       <div class="a-meta"><b>${esc(label)}</b>${right}</div>
       ${stackChip(s)}
@@ -459,6 +462,7 @@
     if (!s) return;
     const o = outcomeOf(s);
     $("m-id").textContent = s.id;
+    $("m-mark").hidden = s.origin !== "suggested";
     $("m-title").textContent = s.title;
     $("m-title").title = s.title;
     const pill = $("m-pill");
@@ -682,9 +686,9 @@
     const justWaiting = s && outcomeOf(s) === "waiting" && !wasWaiting[s.id];
     state.sessions.forEach((x) => { wasWaiting[x.id] = outcomeOf(x) === "waiting"; });
 
-    const rail = JSON.stringify([state.nukes, state.cycle, state.issues, state.sessions.map((x) => [x.id, x.title, x.phase, outcomeOf(x), x.activity, x.approved, x.comments]), state.error, filter, startAs, agentView, selected, [...starting], message, state.groups, state.queue, [...expanded], state.slotsUsed]);
+    const rail = JSON.stringify([state.nukes, state.cycle, state.issues, state.sessions.map((x) => [x.id, x.title, x.phase, outcomeOf(x), x.activity, x.approved, x.comments, x.origin]), state.error, filter, startAs, agentView, selected, [...starting], message, state.groups, state.queue, [...expanded], state.slotsUsed]);
     if (rail !== railJson) { railJson = rail; renderRail(); }
-    const head = JSON.stringify([s && [s.id, s.title, s.phase, outcomeOf(s), s.prUrl, s.approved, s.attention, s.comments, checking, confirming, [...approving], [...waking], tab], tab, selected]);
+    const head = JSON.stringify([s && [s.id, s.origin, s.title, s.phase, outcomeOf(s), s.prUrl, s.approved, s.attention, s.comments, checking, confirming, [...approving], [...waking], tab], tab, selected]);
     if (head !== headJson) { headJson = head; renderHead(); }
     renderBody();
     renderNextUp();

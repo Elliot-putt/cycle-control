@@ -365,3 +365,27 @@ def test_parent_context_comes_from_the_fetched_ticket_when_the_parent_is_not_on_
     child = issue("SLM-1", parent_id="SLM-9", parent_title="Trades", parent_started=True)
     candidate = pool_of([child]).context["candidates"][0]
     assert candidate["parentTitle"] == "Trades" and candidate["parentInProgress"] is True
+
+
+def test_a_start_from_the_drawer_is_logged_as_chosen_and_later_as_started_via_the_drawer(tmp_path):
+    log = tmp_path / "nextup.jsonl"
+    pool = pool_of([issue("SLM-1"), issue("SLM-2"), issue("SLM-3")])
+    taken: set[str] = set()
+    reply = json.dumps({"picks": [{"id": "SLM-1", "reason": "a"}, {"id": "SLM-2", "reason": "b"}]})
+    nextup = NextUp(
+        1800,
+        lambda: pool,
+        lambda prompt: reply,
+        lambda: set(taken),
+        lambda i: {"id": i.id},
+        record=lambda event: append_log(log, event),
+    )
+    run_and_wait(nextup, nextup.tick)
+    assert nextup.choose("SLM-2") == 2
+    taken.update({"SLM-2", "SLM-3"})
+    run_and_wait(nextup, nextup.tick)
+    events = [json.loads(line) for line in log.read_text().splitlines()]
+    chosen = [e for e in events if e["type"] == "chosen"]
+    assert [(e["id"], e["pickRank"], e["via"]) for e in chosen] == [("SLM-2", 2, "drawer")]
+    started = {e["id"]: e["via"] for e in events if e["type"] == "started"}
+    assert started == {"SLM-2": "drawer", "SLM-3": "elsewhere"}

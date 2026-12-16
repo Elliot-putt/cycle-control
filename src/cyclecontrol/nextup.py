@@ -361,6 +361,7 @@ class NextUp:
         self._clock = clock
         self._record = record
         self._known_active: set[str] | None = None
+        self._chosen: set[str] = set()
         self._lock = threading.Lock()
         self._running = False
         self._error = ""
@@ -405,6 +406,23 @@ class NextUp:
         self._launch()
         return True
 
+    def choose(self, issue_id: str) -> int | None:
+        """Record that a ticket was started from a pick in the drawer, and return the rank it had."""
+        with self._lock:
+            order = [i for i, _ in self._picks]
+            self._chosen.add(issue_id)
+        rank = order.index(issue_id) + 1 if issue_id in order else None
+        self._record(
+            {"type": "chosen", "id": issue_id, "pickRank": rank, "picks": order, "via": "drawer"}
+        )
+        return rank
+
+    def unchoose(self, issue_id: str) -> None:
+        """The start that was recorded as chosen did not happen."""
+        with self._lock:
+            self._chosen.discard(issue_id)
+        self._record({"type": "chose-failed", "id": issue_id})
+
     def _note_started(self, taken: set[str]) -> None:
         """Log each ticket that has just started and whether it was one of the picks, and at which rank."""
         with self._lock:
@@ -414,6 +432,8 @@ class NextUp:
             order = [i for i, _ in self._picks]
             picks = list(order)
             titles = {i: issue.title for i, issue in self._issues.items()}
+            via = {i: "drawer" if i in self._chosen else "elsewhere" for i in taken - known}
+            self._chosen -= taken
         for ident in sorted(taken - known):
             rank = order.index(ident) + 1 if ident in order else None
             self._record(
@@ -423,6 +443,7 @@ class NextUp:
                     "title": titles.get(ident, ""),
                     "pickRank": rank,
                     "picks": picks,
+                    "via": via[ident],
                 }
             )
 

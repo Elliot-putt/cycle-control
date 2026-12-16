@@ -263,6 +263,7 @@ class Session:
     transcript_home: Path | None = None
     asleep: bool = False
     stack: str = ""
+    origin: str = ""
     finished: bool = False
     finished_at: float = 0.0
     nudged_at: float = 0.0
@@ -399,6 +400,7 @@ class Session:
             "health": self.health(waiting_after),
             "idleSeconds": int(time.time() - self.pty.last_output),
             "outcome": self.outcome(waiting_after),
+            "origin": self.origin,
             "activity": self.live_activity(),
             "phase": progress.phase,
             "note": progress.note,
@@ -453,6 +455,7 @@ def flags_of(session: Session) -> dict:
         "finished": session.finished,
         "finishedAt": session.finished_at,
         "stack": session.stack,
+        "origin": session.origin,
         "memoryKillHandled": session.memory_kill_handled,
         "memoryNudges": session.memory_nudges,
         "memoryNudgePhase": session.memory_nudge_phase,
@@ -754,7 +757,9 @@ class SessionManager:
         team = self._team(issue)
         base = base or team.base_branch
         if self._settings.demo:
-            return self._start_demo(issue, mode, base)
+            session = self._start_demo(issue, mode, base)
+            self._apply_flags(session, flags)
+            return session
         worktree = ensure_worktree(team, issue, base)
         resume, resume_id, lost = resume_choice(worktree, resume, resume_id)
         resume_note = prompt if resume else ""
@@ -792,6 +797,8 @@ class SessionManager:
         self._warn_siblings(session)
         if not session.stack and existing:
             session.stack = existing.stack
+        if not session.origin and existing:
+            session.origin = existing.origin
         self._write_base(session)
         self._sessions[issue.id] = session
         self.errors.pop(issue.id, None)
@@ -822,6 +829,7 @@ class SessionManager:
         session.approved = bool(flags.get("approved"))
         session.finished = bool(flags.get("finished"))
         session.stack = str(flags.get("stack") or "")
+        session.origin = str(flags.get("origin") or "")
         session.finished_at = float(flags.get("finishedAt") or 0)
         session.memory_kill_handled = str(flags.get("memoryKillHandled") or "")
         session.memory_nudges = int(flags.get("memoryNudges") or 0)

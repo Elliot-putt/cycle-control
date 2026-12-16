@@ -1098,3 +1098,32 @@ def test_approving_with_label_only_adds_the_label_and_posts_nothing_to_slack(tmp
     request = SimpleNamespace(match_info={"issue_id": "SLM-1955"}, json=body, can_read_body=True)
     assert asyncio.run(app.post_approve(request)).status == 200
     assert labelled == [5] and posted == [] and session.slack_link == ""
+
+
+def test_a_suggested_origin_survives_the_registry_round_trip():
+    from types import SimpleNamespace
+
+    from cyclecontrol.sessions import SessionManager, flags_of
+
+    def stub(origin):
+        return SimpleNamespace(
+            origin=origin,
+            label_done=False,
+            slack_link="",
+            labelled=[],
+            slack_links={},
+            approved=False,
+            finished=False,
+            finished_at=0.0,
+            stack="",
+            memory_kill_handled="",
+            memory_nudges=0,
+            memory_nudge_phase="",
+            memory_escalated=False,
+        )
+
+    flags = flags_of(stub("suggested"))
+    assert flags["origin"] == "suggested"
+    restored = stub("")
+    SessionManager._apply_flags(restored, flags)
+    assert restored.origin == "suggested"

@@ -473,7 +473,7 @@ class App:
             return web.json_response({"error": "Unknown issue."}, status=404)
         return await self._start_issue(issue, body)
 
-    async def _start_issue(self, issue, body: dict) -> web.Response:
+    async def _start_issue(self, issue, body: dict, flags: dict | None = None) -> web.Response:
         mode = "auto" if body.get("mode") == "auto" else "plan"
         resume = bool(body.get("resume"))
         self.sessions.allow_restart(issue.id)
@@ -486,6 +486,7 @@ class App:
                 mode,
                 str(body.get("base", "")),
                 resume,
+                flags=flags,
                 force=bool(body.get("force")),
             )
         except NotYoursError as failure:
@@ -526,7 +527,16 @@ class App:
                 return web.json_response({"error": str(failure)}, status=409)
             issue = replace(issue, assignee=name, is_mine=True)
         self.board.adopt(issue)
-        return await self._start_issue(issue, body)
+        rank = self.nextup.choose(issue.id)
+        response = await self._start_issue(issue, body, flags={"origin": "suggested"})
+        if response.status == 200:
+            note(
+                f"{issue.id} started from a suggestion",
+                f"Next up pick {rank}" if rank else "Next up",
+            )
+        else:
+            self.nextup.unchoose(issue.id)
+        return response
 
     def _assign_to_me(self, issue_id: str) -> str:
         if self.settings.demo:

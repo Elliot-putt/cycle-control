@@ -431,3 +431,7 @@ a.nx-title:hover{color:var(--nx)}
 .nx-pass-h{font-size:10px;letter-spacing:.12em;text-transform:uppercase;color:var(--faint)}
 .nx-pass{display:flex;gap:10px}
 .nx-pass b{font-weight:400;color:#93a2b1;flex:none}
+.nx-mark{position:relative;flex:none;display:inline-flex;align-items:center;color:#b3a6ff;cursor:default}
+.nx-mark::after{content:attr(data-tip);position:absolute;left:-6px;top:calc(100% + 6px);white-space:nowrap;padding:5px 9px;background:#1a1630;border:1px solid #3b3470;color:var(--fg);font:12px var(--body);letter-spacing:0;text-transform:none;box-shadow:0 10px 24px rgba(0,0,0,.55);opacity:0;pointer-events:none;z-index:30}
+.nx-mark:hover::after{opacity:1}
+.nx-mark[hidden]{display:none}
