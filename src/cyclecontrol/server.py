@@ -813,10 +813,6 @@ class App:
         if session is None:
             return web.json_response({"error": "No session."}, status=404)
         settings = self.settings
-        if session.factory and session.stage not in ("human", "escalated"):
-            return web.json_response(
-                {"error": "The factory has not finished reviewing this PR yet."}, status=409
-            )
         body = await request.json() if getattr(request, "can_read_body", False) else {}
         post_slack = not bool(body.get("labelOnly"))
         try:

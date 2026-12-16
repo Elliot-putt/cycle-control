@@ -53,7 +53,7 @@ Each builder is a full Claude Code process, so `MAX_LIVE_BUILDERS` (default 6) a
 - The builder opens the PR and gets CI green. Cycle Control then ends the builder session and starts a read-only `spp-reviewer` session (edit tools off) in the same worktree.
 - The reviewer ends with `~/.claude/spp/stage.sh done review <pass|changes|escalate>`. Findings go to the builder, which is resumed in its own conversation, fixes, pushes and waits for CI.
 - Two clean rounds in a row finish the review (`FACTORY_CLEAN_ROUNDS`); five rounds without that stop the ticket and flag it (`FACTORY_MAX_ROUNDS`). CI going red during a review drops the round and goes back to the builder.
-- Approve is locked until the factory hands over. The ticket panel shows a stage strip with each handoff.
+- Approve stays available. While the factory is still checking, the PR card says it is in pre-release checks and which stage is running, and the button reads Approve early. The ticket panel shows a stage strip with each handoff.
 
 ### Chief of staff
 
