@@ -88,8 +88,24 @@
     note.title = n.summary || "";
     $("nx-list").innerHTML = n.picks.length ? n.picks.map(nextUpCard).join("") : (!busy && n.generatedAt && !n.error ? `<div class="none">Nothing is ready to start.</div>` : "");
     const passed = $("nx-passed");
-    passed.hidden = !n.passedOver.length;
-    passed.innerHTML = n.passedOver.length ? "Passed over: " + n.passedOver.map((x) => `${esc(x.id)} ${esc(x.reason)}`).join(" · ") : "";
+    const groups = passedGroups(n.passedOver);
+    passed.hidden = !groups.length;
+    passed.innerHTML = groups.length ? `<span class="nx-pass-h">Passed over</span>` + groups.map((g) => `<div class="nx-pass"><b>${esc(g.ids.join(", "))}</b><span>${esc(g.reason)}</span></div>`).join("") : "";
+  }
+
+  const shortId = (id) => String(id).replace(/^[A-Z]+-/, "");
+  function shortReason(text) {
+    const t = String(text).replace(/\b[A-Z]+-(\d+)/g, "$1").replace(/\s+in Linear\b/i, "").trim();
+    return t.charAt(0).toLowerCase() + t.slice(1);
+  }
+  function passedGroups(items) {
+    const by = new Map();
+    for (const x of items || []) {
+      const reason = shortReason(x.reason);
+      if (!by.has(reason)) by.set(reason, { reason, ids: [] });
+      by.get(reason).ids.push(shortId(x.id));
+    }
+    return [...by.values()].slice(0, 3);
   }
 
   async function startNextUp(id) {

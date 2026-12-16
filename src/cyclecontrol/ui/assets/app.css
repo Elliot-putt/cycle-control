@@ -419,4 +419,7 @@ a{color:inherit;text-decoration:none}
 .nx-card.first .nx-go{background:var(--nx);border-color:var(--nx);color:#17123a}
 .nx-card.first .nx-go:hover:not(:disabled){background:#c8beff;color:#17123a}
 .nx-go:disabled{opacity:.55;cursor:default}
-.nx-passed{border-top:1px dashed var(--nx-edge);padding-top:10px;font-size:12px;color:var(--muted);line-height:1.6}
+.nx-passed{border-top:1px dashed var(--nx-edge);padding-top:10px;display:flex;flex-direction:column;gap:4px;font-size:12px;color:var(--muted);line-height:1.5}
+.nx-pass-h{font-size:10px;letter-spacing:.12em;text-transform:uppercase;color:var(--faint)}
+.nx-pass{display:flex;gap:10px}
+.nx-pass b{font-weight:400;color:#93a2b1;flex:none}
