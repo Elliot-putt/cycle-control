@@ -98,10 +98,14 @@ Behind `FACTORY=true` (default off). With it off, behaviour is unchanged. Per ti
 4. Phase 4, learnings files and events log; later the retro skill.
 5. Trim `spp-builder.md` once the reviewer loop lives outside it.
 
+## Decided
+- Reviewer is read-only; the builder fixes.
+- Review loop ends after 2 clean rounds in a row; after 5 rounds without that, escalate to the chief of staff.
+- Tripwire reads other repos' open PRs through `gh` and Linear tickets not yet in a PR, read-only.
+
 ## Open questions
-- Does Tripwire need to read other repos' open PRs through `gh` only, or also Linear for tickets not yet in PR? Planned: both, read-only.
-- Review round cap of 5 before escalating, and 2 clean rounds to finish: right numbers?
 - Should the security stage run before intent? Planned order puts it last so cheap checks fail first.
+- Which screen is the landing page Elliot never uses: the Overview canvas, the journal, or the blank placeholder?
 
 ## Not changing
 - PR approval and merge stay with Elliot. Next up and its picker are untouched. Auto-start on free slots stays a later step.
