@@ -64,11 +64,27 @@
     const busy = nxStarting.has(p.id);
     const label = busy ? "Starting…" : p.action === "assign" ? "Assign &amp; start" : "Start";
     const off = busy || !p.startable;
-    const title = safeUrl(p.url) ? `<a class="t" href="${esc(safeUrl(p.url))}" target="_blank" rel="noopener" title="${esc(p.title)}">${esc(p.title)}</a>` : `<span class="t" title="${esc(p.title)}">${esc(p.title)}</span>`;
-    return `<div class="nx-card${first ? " first" : ""}"><div class="nx-top"><span class="nx-rank mono">${p.rank}</span><span class="id mono">${esc(p.id)}</span>${title}</div>`
+    const inner = `<span class="nx-marq">${esc(p.title)}</span>`;
+    const title = safeUrl(p.url) ? `<a class="nx-title" href="${esc(safeUrl(p.url))}" target="_blank" rel="noopener">${inner}</a>` : `<span class="nx-title">${inner}</span>`;
+    return `<div class="nx-card${first ? " first" : ""}"><div class="nx-top"><span class="nx-rank mono">${p.rank}</span><span class="id mono">${esc(p.id)}</span></div>`
+      + `<div class="nx-titlewrap" data-full="${esc(p.title)}">${title}</div>`
       + `<span class="nx-why mono">${esc(p.reason)}</span>`
       + `<div class="nx-foot"><span class="nx-src mono">${esc(p.sourceLabel)}</span><button class="nx-go" data-nxstart="${esc(p.id)}"${off ? " disabled" : ""}>${label}</button></div></div>`;
   }
+
+  function fitNextUpTitles() {
+    document.querySelectorAll("#nx-list .nx-titlewrap").forEach((wrap) => {
+      const box = wrap.firstElementChild;
+      const overflow = Math.ceil(box.firstElementChild.offsetWidth - box.clientWidth);
+      wrap.classList.toggle("long", overflow > 0);
+      if (overflow > 0) {
+        wrap.style.setProperty("--shift", `-${overflow}px`);
+        wrap.style.setProperty("--dur", `${Math.max(6, overflow / 25 + 4)}s`);
+      }
+    });
+  }
+
+  if (document.fonts && document.fonts.ready) document.fonts.ready.then(() => { nxJson = ""; renderNextUp(); });
 
   function renderNextUp() {
     const n = (state && state.nextUp) || { status: "idle", picks: [], passedOver: [], count: 0, error: "", summary: "", generatedAt: 0 };
@@ -87,6 +103,7 @@
     note.textContent = busy ? (n.generatedAt ? "Claude is picking again…" : "Claude is reading your tickets…") : n.error ? n.error : n.generatedAt ? `Updated ${ago(n.generatedAt)}` : "Ask Claude what to pick up next.";
     note.title = n.summary || "";
     $("nx-list").innerHTML = n.picks.length ? n.picks.map(nextUpCard).join("") : (!busy && n.generatedAt && !n.error ? `<div class="none">Nothing is ready to start.</div>` : "");
+    fitNextUpTitles();
     const passed = $("nx-passed");
     const groups = passedGroups(n.passedOver);
     passed.hidden = !groups.length;
