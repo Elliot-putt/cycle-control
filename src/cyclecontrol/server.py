@@ -325,6 +325,13 @@ class App:
 
     def _auto_start(self, issue, reason: str) -> bool:
         """Start a builder on a pick through the same path as the Start button, in auto mode."""
+        if not issue.is_mine:
+            try:
+                name = self._assign_to_me(issue.id)
+            except (LinearError, httpx.HTTPError) as failure:
+                logger.warning("Auto-pickup could not assign %s: %s", issue.id, failure)
+                return False
+            issue = replace(issue, assignee=name, is_mine=True)
         self.board.adopt(issue)
         self.comments.forget_prs(issue.id, issue)
         try:

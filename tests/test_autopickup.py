@@ -115,11 +115,16 @@ def test_it_skips_tickets_that_are_running_queued_or_parked():
     assert h.auto.step() == "SLM-3"
 
 
-def test_it_skips_tickets_that_are_not_mine_or_not_ready():
+def test_it_skips_tickets_held_by_someone_else_or_not_ready():
     blocked = issue("SLM-1", status="Blocked")
-    theirs = issue("SLM-2", is_mine=False, assignee="")
+    theirs = issue("SLM-2", is_mine=False, assignee="Someone Else")
     h = Harness([blocked, theirs, issue("SLM-3")])
     assert h.auto.step() == "SLM-3"
+
+
+def test_it_takes_an_unassigned_ticket_so_it_can_be_assigned_first():
+    h = Harness([issue("SLM-1", is_mine=False, assignee="")])
+    assert h.auto.step() == "SLM-1"
 
 
 def test_memory_pressure_holds_it_off():

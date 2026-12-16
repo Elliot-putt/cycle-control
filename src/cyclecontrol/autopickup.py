@@ -63,7 +63,8 @@ class AutoPickup:
         for issue, reason, rank in picks:
             if issue.id in taken or issue.id in self._tried:
                 continue
-            if not issue.is_mine or not self._startable(issue) or not_ready(issue):
+            held_by_other = not issue.is_mine and bool(issue.assignee)
+            if held_by_other or not self._startable(issue) or not_ready(issue):
                 continue
             self._tried.add(issue.id)
             why = f"Next up pick {rank}: {reason}"
