@@ -41,16 +41,13 @@
 
   let nextUpOpen = store.get("nextUpOpen", false) === true;
   let nxJson = "";
-  let nxAsked = false;
   const nxStarting = new Set();
 
   function setNextUpOpen(open) {
     nextUpOpen = open;
-    nxAsked = true;
     store.set("nextUpOpen", open);
     nxJson = "";
     renderNextUp();
-    if (open) askNextUp(false);
   }
 
   async function askNextUp(force) {
@@ -87,7 +84,7 @@
     $("nx-refresh").textContent = busy ? "Reading…" : "Refresh";
     const note = $("nx-note");
     note.className = `nx-note mono${n.error ? " err" : busy ? " busy" : ""}`;
-    note.textContent = busy ? "Claude is reading your tickets…" : n.error ? n.error : n.generatedAt ? `${n.summary ? n.summary + " · " : ""}updated ${ago(n.generatedAt)}` : "Ask Claude what to pick up next.";
+    note.textContent = busy ? (n.generatedAt ? "Claude is picking again…" : "Claude is reading your tickets…") : n.error ? n.error : n.generatedAt ? `${n.summary ? n.summary + " · " : ""}updated ${ago(n.generatedAt)}` : "Ask Claude what to pick up next.";
     $("nx-list").innerHTML = n.picks.length ? n.picks.map(nextUpCard).join("") : (!busy && n.generatedAt && !n.error ? `<div class="none">Nothing is ready to start.</div>` : "");
     const passed = $("nx-passed");
     passed.hidden = !n.passedOver.length;
@@ -657,7 +654,6 @@
     if (head !== headJson) { headJson = head; renderHead(); }
     renderBody();
     renderNextUp();
-    if (nextUpOpen && !nxAsked) { nxAsked = true; askNextUp(false); }
     if (justWaiting && tab !== "terminal") $("say").focus();
   }
 

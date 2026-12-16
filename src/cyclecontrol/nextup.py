@@ -311,8 +311,27 @@ class NextUp:
             if not force and (fresh or now - self._failed_at < RETRY_AFTER_ERROR_SECONDS):
                 return False
             self._running = True
-        threading.Thread(target=self.run_once, name="nextup", daemon=True).start()
+        self._launch()
         return True
+
+    def tick(self) -> bool:
+        """Re-rank when a ranking is due: there is none yet, one of its picks has since been started, or it has
+        gone stale. Checking costs nothing; only a due ranking runs the agent. Never more than one at a time."""
+        taken = self._active_ids()
+        now = self._clock()
+        with self._lock:
+            if self._running or now - self._failed_at < RETRY_AFTER_ERROR_SECONDS:
+                return False
+            stale = not self._generated_at or now - self._generated_at >= self._ttl
+            pick_taken = any(i in taken for i, _ in self._picks)
+            if not (stale or pick_taken):
+                return False
+            self._running = True
+        self._launch()
+        return True
+
+    def _launch(self) -> None:
+        threading.Thread(target=self.run_once, name="nextup", daemon=True).start()
 
     def run_once(self) -> None:
         with self._lock:

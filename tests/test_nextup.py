@@ -243,3 +243,52 @@ def test_refresh_is_single_flight_and_respects_freshness():
     assert nextup.refresh() is False
     now[0] += 1801
     assert nextup.refresh() is True
+
+
+def run_and_wait(nextup, action):
+    started = action()
+    for _ in range(200):
+        if not nextup._running:
+            break
+        threading.Event().wait(0.01)
+    return started
+
+
+def test_tick_ranks_on_its_own_then_waits_until_a_pick_is_started():
+    pool = pool_of([issue("SLM-1"), issue("SLM-2"), issue("SLM-3")])
+    taken: set[str] = set()
+    calls: list[int] = []
+
+    def ask(prompt):
+        calls.append(1)
+        left = [c["id"] for c in json.loads(prompt)["candidates"]]
+        return json.dumps({"picks": [{"id": i, "reason": "r"} for i in left[:2]]})
+
+    nextup = make_nextup(pool, ask, taken)
+    assert run_and_wait(nextup, nextup.tick) is True
+    assert len(calls) == 1 and nextup.view()["count"] == 2
+    assert nextup.tick() is False
+    taken.add("SLM-3")
+    assert nextup.tick() is False
+    taken.add("SLM-1")
+    view_before = nextup.view()
+    assert [p["id"] for p in view_before["picks"]] == ["SLM-2"]
+    assert run_and_wait(nextup, nextup.tick) is True
+    assert len(calls) == 2
+
+
+def test_tick_does_not_retry_straight_after_a_failure_and_goes_stale_on_the_clock():
+    pool = pool_of([issue("SLM-1")])
+    now = [1000.0]
+    replies = iter(["no json", json.dumps({"picks": [{"id": "SLM-1", "reason": "r"}]})])
+    nextup = make_nextup(pool, lambda prompt: next(replies), clock=lambda: now[0])
+    assert run_and_wait(nextup, nextup.tick) is True
+    assert nextup.view()["status"] == "error"
+    assert nextup.tick() is False
+    now[0] += 61
+    assert run_and_wait(nextup, nextup.tick) is True
+    assert nextup.view()["status"] == "ready"
+    assert nextup.tick() is False
+    now[0] += 1801
+    assert nextup._running is False
+    assert nextup.tick() is True

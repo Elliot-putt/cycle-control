@@ -79,6 +79,7 @@ MAX_CI_NUDGES = 2
 ASSETS = Path(os.environ.get("CYCLE_ASSETS_DIR") or Path(__file__).parent / "ui" / "assets")
 REFRESH_SECONDS = 120
 FAMILY_REFRESH_SECONDS = 60
+NEXTUP_TICK_SECONDS = 15
 
 
 def assets_version() -> str:
@@ -496,6 +497,7 @@ class App:
             return web.json_response({"error": f"Could not start claude: {failure}"}, status=500)
         if outcome == "started" and not resume:
             await asyncio.to_thread(self.board.mark_in_progress, issue.id)
+        self.nextup.tick()
         return web.json_response(self.state())
 
     async def post_nextup_refresh(self, request: web.Request) -> web.Response:
@@ -1048,6 +1050,10 @@ class App:
             await restored
             await run_forever(name, step, seconds)
 
+        async def nextup_step() -> None:
+            if self.board.updated_at:
+                await asyncio.to_thread(self.nextup.tick)
+
         async def start_webhooks() -> None:
             await asyncio.to_thread(self.webhooks.start)
 
@@ -1062,6 +1068,7 @@ class App:
             tasks.append(
                 asyncio.create_task(after_restore("comments", comments_step, QUEUE_POLL_SECONDS))
             )
+        tasks.append(asyncio.create_task(after_restore("nextup", nextup_step, NEXTUP_TICK_SECONDS)))
         if self.webhooks is not None:
             tasks.append(asyncio.create_task(start_webhooks()))
         if not self.settings.demo and sys.platform == "darwin":
