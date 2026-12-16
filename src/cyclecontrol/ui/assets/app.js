@@ -566,7 +566,9 @@
     $("m-pr").href = safeUrl(s.prUrl);
     const at = phaseIndex(s.phase);
     const merged = isMerged(s);
-    $("m-steps").innerHTML = PHASES.map(([, label], i) => `<div class="st ${merged || i < at ? "d" : i === at ? "c" : ""} ${!merged && i === at && o !== "waiting" ? "work" : ""}"><i></i><span>${label}</span></div>`).join("") + `<div class="st ${merged ? "m" : ""}"><i></i><span>Merged</span></div>`;
+    const inFactory = !!(s.factory && s.factory.enabled);
+    $("m-steps").hidden = inFactory;
+    $("m-steps").innerHTML = inFactory ? "" : PHASES.map(([, label], i) => `<div class="st ${merged || i < at ? "d" : i === at ? "c" : ""} ${!merged && i === at && o !== "waiting" ? "work" : ""}"><i></i><span>${label}</span></div>`).join("") + `<div class="st ${merged ? "m" : ""}"><i></i><span>Merged</span></div>`;
     renderFactory(s);
     const c = s.comments || { items: [], needsYou: 0 };
     const showComments = c.items.length || c.lane || c.hasPr;

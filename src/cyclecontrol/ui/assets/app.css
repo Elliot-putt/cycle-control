@@ -81,6 +81,7 @@ button{font:inherit;color:inherit;background:none;border:0;cursor:pointer}
 .pill.wait{color:var(--amber);border-color:rgba(255,179,71,.45)}
 .ghost{font:11px var(--mono);letter-spacing:.06em;text-transform:uppercase;color:var(--muted);border:1px solid var(--line);padding:4px 10px}
 .ghost:hover{color:var(--fg);border-color:var(--line-hi)}
+.steps[hidden]{display:none}
 .steps{display:grid;grid-template-columns:repeat(10,1fr);gap:4px}
 .st{display:flex;flex-direction:column;gap:5px}
 .st i{height:2px;background:var(--raise)}
