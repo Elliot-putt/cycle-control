@@ -13,11 +13,14 @@ import threading
 import time
 import traceback
 from collections.abc import Awaitable, Callable
+from dataclasses import replace
+from datetime import date
 from pathlib import Path
 
+import httpx
 from aiohttp import WSMsgType, web
 
-from cyclecontrol.board import Board
+from cyclecontrol.board import DEMO_CANDIDATES, Board
 from cyclecontrol.comments import CommentStore, merge_label_for
 from cyclecontrol.commentwatch import QUEUE_POLL_SECONDS, CommentWatcher
 from cyclecontrol.config import Settings, save_env_value
@@ -33,11 +36,20 @@ from cyclecontrol.github import (
 )
 from cyclecontrol.journal import ISSUE, Journal, install, note
 from cyclecontrol.keepawake import KeepAwake
-from cyclecontrol.linear import LinearClient, ticket_changed_since
+from cyclecontrol.linear import LinearClient, LinearError, ticket_changed_since
 from cyclecontrol.locks import BuilderLockedError
 from cyclecontrol.memwatch import CHECK_SECONDS as MEMORY_CHECK_SECONDS
 from cyclecontrol.memwatch import MemoryWatchdog
 from cyclecontrol.models import DISCARDED
+from cyclecontrol.nextup import (
+    NextUp,
+    Pool,
+    build_pool,
+    demo_ask,
+    run_agent,
+    source_label,
+    with_skill,
+)
 from cyclecontrol.nuke import Nuker
 from cyclecontrol.rebasewatch import RebaseWatcher
 from cyclecontrol.sessions import (
@@ -210,10 +222,22 @@ class App:
         if not settings.demo:
             self.comments.find_all_by_issue = find_prs_by_issue
             self.comments.ticket_changed = self._ticket_changed
+        self.nextup = NextUp(
+            settings.nextup_ttl_seconds,
+            self._nextup_pool,
+            self._ask_product_manager,
+            self._active_ids,
+            self._pick_view,
+        )
         self.nuker = Nuker(settings, self.sessions, self.board, store)
         self.memory = MemoryWatchdog(self.sessions, notify)
         self.journal = ThrottledJournal(settings.journal_path)
         install(self.journal)
+
+    def _ask_product_manager(self, prompt: str) -> str:
+        if self.settings.demo:
+            return demo_ask(prompt)
+        return run_agent(self.settings.claude_bin, self.settings.nextup_model, with_skill(prompt))
 
     def _poke_pr(self, target: tuple[str, int]) -> None:
         """A webhook said this PR changed: read it now and run the same delivery step a normal poll leads to."""
@@ -325,6 +349,7 @@ class App:
             "queueErrors": self.sessions.errors,
             "nukes": self.nuker.view(),
             "journal": self.journal.recent(),
+            "nextUp": self.nextup.view(),
             "assets": assets_version(),
             **({"webhooks": self.webhooks.view()} if self.webhooks is not None else {}),
         }
@@ -442,6 +467,9 @@ class App:
         issue = self.board.find(str(body.get("issueId", "")))
         if issue is None:
             return web.json_response({"error": "Unknown issue."}, status=404)
+        return await self._start_issue(issue, body)
+
+    async def _start_issue(self, issue, body: dict) -> web.Response:
         mode = "auto" if body.get("mode") == "auto" else "plan"
         resume = bool(body.get("resume"))
         self.sessions.allow_restart(issue.id)
@@ -469,6 +497,98 @@ class App:
         if outcome == "started" and not resume:
             await asyncio.to_thread(self.board.mark_in_progress, issue.id)
         return web.json_response(self.state())
+
+    async def post_nextup_refresh(self, request: web.Request) -> web.Response:
+        body = await request.json() if request.can_read_body else {}
+        self.nextup.refresh(force=bool(body.get("force")))
+        return web.json_response(self.nextup.view())
+
+    async def post_nextup_start(self, request: web.Request) -> web.Response:
+        """Start a builder on a Next up pick, assigning the ticket to you first when nobody holds it."""
+        body = await request.json()
+        issue_id = str(body.get("issueId", ""))
+        issue = self.board.find(issue_id) or self.nextup.issue(issue_id)
+        if issue is None:
+            return web.json_response({"error": "Unknown issue."}, status=404)
+        if not issue.is_mine:
+            if issue.assignee:
+                return web.json_response(
+                    {"error": f"{issue.id} is assigned to {issue.assignee}."}, status=409
+                )
+            try:
+                name = await asyncio.to_thread(self._assign_to_me, issue.id)
+            except (LinearError, httpx.HTTPError) as failure:
+                return web.json_response({"error": str(failure)}, status=409)
+            issue = replace(issue, assignee=name, is_mine=True)
+        self.board.adopt(issue)
+        return await self._start_issue(issue, body)
+
+    def _assign_to_me(self, issue_id: str) -> str:
+        if self.settings.demo:
+            return "Elliot Putt"
+        client = LinearClient(self.settings.linear_api_key, self.settings.linear_team_key)
+        return client.assign_to_me(issue_id)
+
+    def _nextup_pool(self) -> Pool:
+        settings = self.settings
+        fetched: list = []
+        cycle = None
+        if settings.demo:
+            fetched = list(DEMO_CANDIDATES)
+        else:
+            client = LinearClient(settings.linear_api_key, settings.linear_team_key)
+            for team in [t.strip() for t in settings.nextup_teams.split(",") if t.strip()]:
+                issues, found = client.fetch_candidates(team, settings.nextup_label)
+                fetched += issues
+                cycle = cycle or found
+        waiting_after = settings.waiting_after_seconds
+        running = []
+        for session in self.sessions.all():
+            view = session.summary(waiting_after)
+            if view["finished"]:
+                continue
+            running.append(
+                {
+                    "id": view["id"],
+                    "title": view["title"],
+                    "phase": view["phase"],
+                    "outcome": view["outcome"],
+                }
+            )
+        used = len(self.sessions.counted())
+        capacity = {
+            "maxBuilders": settings.max_builders,
+            "slotsFree": max(0, settings.max_builders - used),
+            "working": sum(1 for r in running if r["outcome"] == "working"),
+            "waitingOnYou": sum(1 for r in running if r["outcome"] == "waiting"),
+            "asleepInReview": sum(1 for r in running if r["outcome"] == "sleeping"),
+        }
+        return build_pool(
+            fetched=fetched,
+            board=self.board.view(),
+            cycle=cycle or self.board.cycle,
+            active_ids=self._active_ids(),
+            startable_team=lambda issue: settings.team_for(issue.team) is not None,
+            status_of=self._status_type_of,
+            running=running,
+            capacity=capacity,
+            debt_label=settings.nextup_label,
+            today=date.today(),
+        )
+
+    def _active_ids(self) -> set[str]:
+        return {s.issue.id for s in self.sessions.all()} | set(self.sessions.queued_ids())
+
+    def _pick_view(self, issue) -> dict:
+        team = self.settings.team_for(issue.team)
+        return {
+            "id": issue.id,
+            "title": issue.title,
+            "url": issue.url,
+            "sourceLabel": source_label(issue, self.settings.nextup_label),
+            "action": "start" if issue.is_mine else "assign",
+            "startable": team is not None,
+        }
 
     async def post_start_ready(self, request: web.Request) -> web.Response:
         parent = next(
@@ -981,6 +1101,8 @@ class App:
                 web.post("/api/refresh", self.post_refresh),
                 web.post("/api/settings", self.post_settings),
                 web.post("/api/start", self.post_start),
+                web.post("/api/nextup/refresh", self.post_nextup_refresh),
+                web.post("/api/nextup/start", self.post_nextup_start),
                 web.post("/api/sessions/{issue_id}/stop", self.post_stop),
                 web.post("/api/sessions/{issue_id}/wake", self.post_wake),
                 web.get("/api/sessions/{issue_id}/nuke-preview", self.get_nuke_preview),

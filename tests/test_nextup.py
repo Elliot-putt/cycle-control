@@ -1,0 +1,245 @@
+import json
+import threading
+from datetime import date
+
+import pytest
+
+from cyclecontrol.models import Blocker, Cycle, Issue
+from cyclecontrol.nextup import (
+    NextUp,
+    NextUpError,
+    Pool,
+    build_pool,
+    not_ready,
+    parse_reply,
+    skill_text,
+    source_label,
+    with_skill,
+)
+
+
+def issue(ident: str, **fields) -> Issue:
+    base = {
+        "id": ident,
+        "title": f"Title {ident}",
+        "url": f"https://linear.app/x/issue/{ident}",
+        "branch": f"feature/{ident.lower()}",
+        "status": "Todo",
+        "status_type": "unstarted",
+        "assignee": "",
+        "in_cycle": True,
+        "is_mine": False,
+        "team_key": "SLM",
+    }
+    base.update(fields)
+    return Issue(**base)
+
+
+def pool_of(
+    fetched, board=(), active=frozenset(), startable=lambda i: True, status_of=lambda i: None
+):
+    return build_pool(
+        fetched=list(fetched),
+        board=list(board),
+        cycle=Cycle(13, 2, 0, 0),
+        active_ids=set(active),
+        startable_team=startable,
+        status_of=status_of,
+        running=[{"id": "SLM-1", "title": "t", "phase": "ci", "outcome": "sleeping"}],
+        capacity={"slotsFree": 5},
+        debt_label="Tech Debt",
+        today=date(2026, 12, 16),
+    )
+
+
+def ids(pool: Pool) -> list[str]:
+    return [i.id for i in pool.candidates]
+
+
+def test_pool_keeps_only_what_can_start():
+    fetched = [
+        issue("SLM-1"),
+        issue("SLM-2", status_type="started", status="In Progress"),
+        issue("SLM-3", assignee="Sam", is_mine=False),
+        issue("SLM-4", has_children=True),
+        issue("SLM-5"),
+        issue("SLM-6", team_key="WEB"),
+    ]
+    pool = pool_of(fetched, active={"SLM-5"}, startable=lambda i: i.team_key != "WEB")
+    assert ids(pool) == ["SLM-1"]
+
+
+def test_pool_holds_blocked_and_not_ready_tickets_with_a_reason():
+    fetched = [
+        issue("SLM-1", blocked_by=(Blocker("SLM-9", "started"),)),
+        issue("SLM-2", status="Blocked"),
+        issue("SLM-3", labels=("Needs Design",)),
+        issue("SLM-4", in_cycle=False),
+        issue("SLM-5", in_cycle=False, blocked_by=(Blocker("SLM-9", "started"),)),
+    ]
+    pool = pool_of(fetched)
+    assert ids(pool) == ["SLM-4"]
+    held = dict(pool.held)
+    assert "SLM-9" in held["SLM-1"]
+    assert held["SLM-2"] == "marked Blocked in Linear"
+    assert held["SLM-3"] == "waiting on design"
+    assert "SLM-5" not in held
+
+
+def test_pool_orders_cycle_then_mine_then_tech_debt_and_counts_unblocks():
+    fetched = [
+        issue("SLM-1", in_cycle=False, labels=("Tech Debt",)),
+        issue("SLM-2", in_cycle=False, is_mine=True, assignee="Me"),
+        issue("SLM-3"),
+        issue("SLM-4"),
+        issue("SLM-5", blocked_by=(Blocker("SLM-4", "unstarted"),)),
+    ]
+    pool = pool_of(fetched)
+    assert ids(pool) == ["SLM-4", "SLM-3", "SLM-2", "SLM-1"]
+    first = pool.context["candidates"][0]
+    assert first["unblocks"] == ["SLM-5"]
+    assert pool.context["candidates"][2]["source"] == "mine"
+    assert pool.context["candidates"][3]["source"] == "tech-debt"
+
+
+def test_pool_adds_tickets_already_assigned_to_you_from_the_board():
+    mine = issue("SLM-7", in_cycle=False, is_mine=True, assignee="Me", status_type="backlog")
+    started = issue("SLM-8", is_mine=True, assignee="Me", status_type="started")
+    assert ids(pool_of([], board=[mine, started])) == ["SLM-7"]
+
+
+def test_pool_context_carries_cycle_and_capacity_and_trims_descriptions():
+    pool = pool_of([issue("SLM-1", description="word " * 500)])
+    assert pool.context["cycle"] == {"number": 13, "daysLeft": 2}
+    assert pool.context["capacity"] == {"slotsFree": 5}
+    assert pool.context["today"] == "2026-12-16"
+    assert len(pool.context["candidates"][0]["description"]) <= 400
+
+
+def test_not_ready_reads_status_and_labels():
+    assert not_ready(issue("SLM-1", status="Blocked"))
+    assert not_ready(issue("SLM-1", labels=("Refinement Needed",))) == "needs refinement"
+    assert not_ready(issue("SLM-1")) == ""
+
+
+def test_source_label_names_the_cycle():
+    assert source_label(issue("SLM-1", cycle_number=48), "Tech Debt") == "Cycle 48"
+    assert source_label(issue("SLM-1", in_cycle=False, is_mine=True), "Tech Debt") == "Your queue"
+    assert (
+        source_label(issue("SLM-1", in_cycle=False, labels=("tech debt",)), "Tech Debt")
+        == "Tech debt"
+    )
+
+
+def test_parse_reply_keeps_real_candidates_once_and_caps_picks():
+    pool = pool_of([issue(f"SLM-{n}") for n in range(1, 7)])
+    reply = "Here you go:\n" + json.dumps(
+        {
+            "summary": "s",
+            "picks": [
+                {"id": "SLM-2", "reason": "a"},
+                {"id": "SLM-2", "reason": "again"},
+                {"id": "SLM-99", "reason": "invented"},
+                {"id": "slm-3", "reason": "b"},
+                {"id": "SLM-4", "reason": "c"},
+                {"id": "SLM-5", "reason": "d"},
+            ],
+            "passedOver": [{"id": "SLM-2", "reason": "x"}, {"id": "SLM-6", "reason": "too big"}],
+        }
+    )
+    summary, picks, passed = parse_reply(reply, pool)
+    assert summary == "s"
+    assert [p for p, _ in picks] == ["SLM-2", "SLM-3", "SLM-4"]
+    assert passed == [("SLM-6", "too big")]
+
+
+@pytest.mark.parametrize("reply", ["no json here", "{bad json}", "[1, 2]"])
+def test_parse_reply_rejects_what_is_not_a_ranking(reply):
+    with pytest.raises(NextUpError):
+        parse_reply(reply, pool_of([issue("SLM-1")]))
+
+
+def test_skill_text_drops_frontmatter_and_with_skill_appends_input(tmp_path):
+    path = tmp_path / "SKILL.md"
+    path.write_text("---\nname: next-up\ndescription: d\n---\n\n# next-up\n\nRank them.\n")
+    assert skill_text(path) == "# next-up\n\nRank them."
+    prompt = with_skill('{"a": 1}', path)
+    assert prompt.startswith("# next-up") and prompt.endswith('{"a": 1}')
+    with pytest.raises(NextUpError):
+        skill_text(tmp_path / "missing.md")
+
+
+def make_nextup(pool, ask, taken=frozenset(), clock=None):
+    return NextUp(
+        1800,
+        lambda: pool,
+        ask,
+        lambda: set(taken),
+        lambda i: {"id": i.id, "title": i.title},
+        **({"clock": clock} if clock else {}),
+    )
+
+
+def test_run_once_ranks_and_view_hides_picks_that_have_since_started():
+    pool = pool_of([issue("SLM-1"), issue("SLM-2")], board=[])
+    taken: set[str] = set()
+    reply = json.dumps(
+        {"summary": "s", "picks": [{"id": "SLM-1", "reason": "r"}, {"id": "SLM-2", "reason": "q"}]}
+    )
+    nextup = make_nextup(pool, lambda prompt: reply, taken)
+    nextup.run_once()
+    view = nextup.view()
+    assert view["status"] == "ready" and view["count"] == 2
+    assert [p["rank"] for p in view["picks"]] == [1, 2]
+    taken.add("SLM-1")
+    again = nextup.view()
+    assert [p["id"] for p in again["picks"]] == ["SLM-2"]
+    assert again["picks"][0]["rank"] == 1
+    assert nextup.issue("SLM-2").id == "SLM-2"
+
+
+def test_run_once_with_no_candidates_never_asks_the_agent():
+    def boom(prompt):
+        raise AssertionError("the agent must not be asked")
+
+    nextup = make_nextup(pool_of([]), boom)
+    nextup.run_once()
+    assert nextup.view()["status"] == "ready"
+    assert nextup.view()["picks"] == []
+
+
+def test_a_failed_run_shows_the_error_and_keeps_the_old_picks():
+    pool = pool_of([issue("SLM-1")])
+    replies = iter([json.dumps({"picks": [{"id": "SLM-1", "reason": "r"}]}), "not json at all"])
+    nextup = make_nextup(pool, lambda prompt: next(replies))
+    nextup.run_once()
+    nextup.run_once()
+    view = nextup.view()
+    assert view["status"] == "error" and "no JSON" in view["error"]
+    assert [p["id"] for p in view["picks"]] == ["SLM-1"]
+
+
+def test_refresh_is_single_flight_and_respects_freshness():
+    pool = pool_of([issue("SLM-1")])
+    gate = threading.Event()
+    calls: list[int] = []
+
+    def ask(prompt):
+        calls.append(1)
+        gate.wait(5)
+        return json.dumps({"picks": [{"id": "SLM-1", "reason": "r"}]})
+
+    now = [1000.0]
+    nextup = make_nextup(pool, ask, clock=lambda: now[0])
+    assert nextup.refresh() is True
+    assert nextup.refresh(force=True) is False
+    assert nextup.view()["status"] == "running"
+    gate.set()
+    for _ in range(100):
+        if nextup.view()["status"] == "ready":
+            break
+        threading.Event().wait(0.02)
+    assert len(calls) == 1
+    assert nextup.refresh() is False
+    now[0] += 1801
+    assert nextup.refresh() is True

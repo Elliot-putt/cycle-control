@@ -39,6 +39,87 @@
     return data;
   };
 
+  let nextUpOpen = store.get("nextUpOpen", false) === true;
+  let nxJson = "";
+  let nxAsked = false;
+  const nxStarting = new Set();
+
+  function setNextUpOpen(open) {
+    nextUpOpen = open;
+    nxAsked = true;
+    store.set("nextUpOpen", open);
+    nxJson = "";
+    renderNextUp();
+    if (open) askNextUp(false);
+  }
+
+  async function askNextUp(force) {
+    try {
+      const view = await api("/api/nextup/refresh", { force });
+      if (state) state.nextUp = view;
+      nxJson = "";
+      renderNextUp();
+    } catch {}
+  }
+
+  function nextUpCard(p) {
+    const first = p.rank === 1;
+    const busy = nxStarting.has(p.id);
+    const label = busy ? "Starting…" : p.action === "assign" ? "Assign &amp; start" : "Start";
+    const off = busy || !p.startable;
+    const title = safeUrl(p.url) ? `<a class="t" href="${esc(safeUrl(p.url))}" target="_blank" rel="noopener" title="${esc(p.title)}">${esc(p.title)}</a>` : `<span class="t" title="${esc(p.title)}">${esc(p.title)}</span>`;
+    return `<div class="nx-card${first ? " first" : ""}"><div class="nx-top"><span class="nx-rank mono">${p.rank}</span><span class="id mono">${esc(p.id)}</span>${title}</div>`
+      + `<span class="nx-why mono">${esc(p.reason)}</span>`
+      + `<div class="nx-foot"><span class="nx-src mono">${esc(p.sourceLabel)}</span><button class="nx-go" data-nxstart="${esc(p.id)}"${off ? " disabled" : ""}>${label}</button></div></div>`;
+  }
+
+  function renderNextUp() {
+    const n = (state && state.nextUp) || { status: "idle", picks: [], passedOver: [], count: 0, error: "", summary: "", generatedAt: 0 };
+    const key = JSON.stringify([n, nextUpOpen, [...nxStarting], Math.floor(Date.now() / 60000)]);
+    if (key === nxJson) return;
+    nxJson = key;
+    $("nextup").classList.toggle("open", nextUpOpen);
+    $("nx-tab").setAttribute("aria-expanded", String(nextUpOpen));
+    $("nx-tab").setAttribute("aria-label", nextUpOpen ? "Close next up drawer" : "Open next up drawer");
+    $("nx-tab-label").textContent = n.count ? `Next up · ${n.count}` : "Next up";
+    const busy = n.status === "running";
+    $("nx-refresh").disabled = busy;
+    $("nx-refresh").textContent = busy ? "Reading…" : "Refresh";
+    const note = $("nx-note");
+    note.className = `nx-note mono${n.error ? " err" : busy ? " busy" : ""}`;
+    note.textContent = busy ? "Claude is reading your tickets…" : n.error ? n.error : n.generatedAt ? `${n.summary ? n.summary + " · " : ""}updated ${ago(n.generatedAt)}` : "Ask Claude what to pick up next.";
+    $("nx-list").innerHTML = n.picks.length ? n.picks.map(nextUpCard).join("") : (!busy && n.generatedAt && !n.error ? `<div class="none">Nothing is ready to start.</div>` : "");
+    const passed = $("nx-passed");
+    passed.hidden = !n.passedOver.length;
+    passed.innerHTML = n.passedOver.length ? "Passed over: " + n.passedOver.map((x) => `${esc(x.id)} ${esc(x.reason)}`).join(" · ") : "";
+  }
+
+  async function startNextUp(id) {
+    nxStarting.add(id);
+    nxJson = "";
+    renderNextUp();
+    try {
+      state = await api("/api/nextup/start", { issueId: id, mode: startAs });
+      if (state.sessions.some((x) => x.id === id)) select(id);
+      else if ((state.queue || []).some((q) => q.id === id)) toast(`${id} is queued: ${state.slotsUsed}/${state.maxBuilders} builders are running.`);
+    } catch (e) {
+      toast(`Start ${id}: ${e.message}`, true);
+    } finally {
+      nxStarting.delete(id);
+      railJson = "";
+      nxJson = "";
+      render();
+    }
+  }
+
+  document.addEventListener("keydown", (e) => {
+    if (e.key !== "]" || e.metaKey || e.ctrlKey || e.altKey) return;
+    const el = e.target;
+    if (el && (el.isContentEditable || /^(INPUT|TEXTAREA|SELECT)$/.test(el.tagName) || el.closest?.(".xterm"))) return;
+    e.preventDefault();
+    setNextUpOpen(!nextUpOpen);
+  });
+
   const URL_RE = /https:\/\/[^\s<>"')\]]+/g;
   const rich = (text) => {
     const raw = String(text ?? "");
@@ -575,6 +656,8 @@
     const head = JSON.stringify([s && [s.id, s.title, s.phase, outcomeOf(s), s.prUrl, s.approved, s.attention, s.comments, checking, confirming, [...approving], [...waking], tab], tab, selected]);
     if (head !== headJson) { headJson = head; renderHead(); }
     renderBody();
+    renderNextUp();
+    if (nextUpOpen && !nxAsked) { nxAsked = true; askNextUp(false); }
     if (justWaiting && tab !== "terminal") $("say").focus();
   }
 
@@ -637,7 +720,7 @@
   }
 
   document.addEventListener("click", async (e) => {
-    const t = e.target.closest("[data-open],[data-start],[data-resume],[data-startready],[data-toggle],[data-cancelq],[data-filter],[data-agentview],[data-startas],[data-tab],[data-key],[data-opt],[data-approve],[data-changes],[data-resolved],[data-comments],[data-checknow],[data-postreply],[data-dismiss],[data-wake],[data-answer],[data-gowith],[data-terminal],[data-nuke],[data-nukego],[data-nukeclose],[data-nukeretry],[data-nukedismiss],#m-stop,#m-nuke,#send,summary");
+    const t = e.target.closest("[data-open],[data-start],[data-resume],[data-startready],[data-toggle],[data-cancelq],[data-filter],[data-agentview],[data-startas],[data-tab],[data-key],[data-opt],[data-approve],[data-changes],[data-resolved],[data-comments],[data-checknow],[data-postreply],[data-dismiss],[data-wake],[data-answer],[data-gowith],[data-terminal],[data-nuke],[data-nukego],[data-nukeclose],[data-nukeretry],[data-nukedismiss],[data-nxstart],#nx-tab,#nx-refresh,#m-stop,#m-nuke,#send,summary");
     if (!t) return;
     const d = t.dataset;
     if (t.tagName === "SUMMARY") {
@@ -645,6 +728,9 @@
       requestAnimationFrame(() => { det.open ? openTools.add(det.dataset.key) : openTools.delete(det.dataset.key); });
       return;
     }
+    if (d.nxstart) return startNextUp(d.nxstart);
+    if (t.id === "nx-tab") return setNextUpOpen(!nextUpOpen);
+    if (t.id === "nx-refresh") return askNextUp(true);
     if (d.nukeretry) { toasted.delete(d.nukeretry); return nukeAsk(d.nukeretry); }
     if (d.nukedismiss) { state = await api(`/api/nukes/${encodeURIComponent(d.nukedismiss)}/dismiss`, {}); railJson = ""; return render(); }
     if (d.nuke) return nukeAsk(d.nuke);

@@ -82,6 +82,30 @@ DEMO_ISSUES = [
 ]
 
 
+DEMO_CANDIDATES = [
+    replace(
+        _demo("PP-1040", "Sentence case for headings", "Backlog", "backlog", in_cycle=False),
+        assignee="",
+        is_mine=False,
+        labels=("Tech Debt",),
+    ),
+    replace(
+        _demo("PP-1041", "Invoice PDF shows the wrong VAT line", "Todo", "unstarted", priority=1),
+        assignee="",
+        is_mine=False,
+        cycle_number=42,
+    ),
+    replace(
+        _demo(
+            "PP-1042", "Consolidate overlapping job tables", "Backlog", "backlog", in_cycle=False
+        ),
+        assignee="",
+        is_mine=False,
+        labels=("Tech Debt",),
+    ),
+]
+
+
 class Board:
     def __init__(self, settings: Settings) -> None:
         self._settings = settings
@@ -131,6 +155,11 @@ class Board:
             ).mark_in_progress(issue_id)
         except Exception:
             logger.exception("Could not move %s to In Progress", issue_id)
+
+    def adopt(self, issue: Issue) -> None:
+        """Put a ticket that came from outside the dashboard on the board, so it can be started like any other."""
+        if not any(i.id == issue.id for i in self.issues):
+            self.issues = [*self.issues, issue]
 
     def forget(self, issue_id: str) -> None:
         """Drop the row until the next refresh brings it back, if Linear still lists it."""

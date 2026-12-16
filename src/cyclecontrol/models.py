@@ -36,6 +36,10 @@ class Issue:
     created_at: str = ""
     description: str = ""
     updated_at: str = ""
+    labels: tuple[str, ...] = ()
+    estimate: float = 0
+    due_date: str = ""
+    cycle_number: int = 0
 
     @property
     def team(self) -> str:
@@ -46,6 +50,7 @@ class Issue:
         known = {f for f in cls.__dataclass_fields__}
         fields = {k: v for k, v in data.items() if k in known}
         fields["blocked_by"] = tuple(Blocker(**b) for b in data.get("blocked_by", []))
+        fields["labels"] = tuple(data.get("labels", ()))
         return cls(**fields)
 
     @property

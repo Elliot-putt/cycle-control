@@ -46,6 +46,20 @@ At most `MAX_BUILDERS` (default 3) builders with containers run at once. A build
 
 Each builder is a full Claude Code process, so `MAX_LIVE_BUILDERS` (default 6) also caps live processes whatever their phase. A builder that is only waiting is put to sleep (process ended, row, plan, PR link, badges and comments kept): at `human` after `PARK_AFTER_SECONDS` (default 900), anywhere else after `WAITING_CLOSE_SECONDS` (default 3600); never while a test or gates run is under it, output is recent, or a rebase conflict needs you. Opening its row or sending it a message wakes it with `--resume` (the message becomes the resume prompt), as does new review feedback; it queues if the cap is full. A builder whose PR is merged or closed is finished: ended for good, never restarted on launch, not counted. On launch only builders that were working are resumed; waiting, sleeping and `human` ones come back asleep. `RESUME_ALL_ON_LAUNCH=true` restores the old resume-everything behaviour.
 
+## Next up
+
+The purple tab on the right edge (or `]`) opens Claude's picks for what to start next. Cycle Control gathers the candidates from Linear: unstarted tickets in the team's active cycle, unstarted tickets labelled `Tech Debt` outside it, and anything already assigned to you, limited to tickets that are unassigned or yours. Code drops what cannot start (blocked, already running, an umbrella with sub-issues, someone else's, a team with no repo) and lists the blocked ones under "Passed over". The `spp-product-manager` agent then ranks what is left using the `next-up` skill in the kit (`skills/next-up/SKILL.md`, read fresh on every run, so editing it changes the next ranking). The running order: active cycle first, then quick wins or tech debt for the slots you would otherwise leave idle while you wait on reviews.
+
+Start on a pick starts a builder; Assign & start first assigns the ticket to you, refusing if someone has taken it since. Picks are cached for `NEXTUP_TTL_SECONDS` (1800); opening the drawer refreshes a stale list and Refresh forces one. It never starts anything by itself.
+
+```
+NEXTUP_TEAMS=SLM          # Linear team keys to pick from, comma separated
+NEXTUP_LABEL=Tech Debt    # label that marks tech-debt tickets
+NEXTUP_MODEL=sonnet       # model the agent runs on
+```
+
+Install the agent and skill with the kit's `install.sh` (or link them into `~/.claude` like the other kit files).
+
 ## Review comments
 
 Every `COMMENT_POLL_SECONDS` (300) the app runs one `gh api graphql` call per open builder PR for unresolved review threads, top-level comments and review bodies, including CodeRabbit's. Nothing is spent unless something is new: the last-seen items are kept per PR in `~/.cycle-control/comments.json`.

@@ -60,6 +60,58 @@ query Dashboard($team: String!) {
     + ISSUE_FIELDS
 )
 
+CANDIDATE_FIELDS = """
+fragment CandidateFields on Issue {
+  identifier title url branchName priority createdAt description updatedAt estimate dueDate
+  team { key }
+  parent { identifier }
+  children(first: 1) { nodes { identifier } }
+  state { name type }
+  assignee { id name }
+  labels(first: 10) { nodes { name } }
+  cycle { number }
+  inverseRelations(first: 10) { nodes { type issue { identifier state { type } } } }
+}
+"""
+
+CANDIDATES_QUERY = (
+    """
+query Candidates($team: String!, $label: String!) {
+  viewer { id }
+  active: cycles(first: 1, filter: {team: {key: {eq: $team}}, isActive: {eq: true}}) {
+    nodes { number endsAt }
+  }
+  cycle: issues(first: 100, filter: {
+    team: {key: {eq: $team}},
+    cycle: {isActive: {eq: true}},
+    state: {type: {in: ["unstarted", "backlog"]}},
+    or: [{assignee: {null: true}}, {assignee: {isMe: {eq: true}}}]
+  }) { nodes { ...CandidateFields } }
+  debt: issues(first: 60, filter: {
+    team: {key: {eq: $team}},
+    labels: {name: {eqIgnoreCase: $label}},
+    cycle: {null: true},
+    state: {type: {in: ["unstarted", "backlog"]}},
+    or: [{assignee: {null: true}}, {assignee: {isMe: {eq: true}}}]
+  }) { nodes { ...CandidateFields } }
+}
+"""
+    + CANDIDATE_FIELDS
+)
+
+ASSIGNEE_QUERY = """
+query Assignee($id: String!) {
+  viewer { id name }
+  issue(id: $id) { assignee { id name } }
+}
+"""
+
+ASSIGN_MUTATION = """
+mutation Assign($id: String!, $user: String!) {
+  issueUpdate(id: $id, input: {assigneeId: $user}) { success }
+}
+"""
+
 STARTED_STATES_QUERY = """
 query Started($team: String!) {
   workflowStates(filter: {team: {key: {eq: $team}}, type: {eq: "started"}}) {
@@ -237,6 +289,14 @@ def _issue(node: dict[str, Any], in_cycle: bool, mine_ids: set[str]) -> Issue:
         created_at=node.get("createdAt", ""),
         description=node.get("description") or "",
         updated_at=node.get("updatedAt") or "",
+        labels=tuple(
+            label["name"]
+            for label in (node.get("labels") or {}).get("nodes", [])
+            if label.get("name")
+        ),
+        estimate=float(node.get("estimate") or 0),
+        due_date=node.get("dueDate") or "",
+        cycle_number=int((node.get("cycle") or {}).get("number") or 0),
     )
 
 
@@ -309,6 +369,43 @@ class LinearClient:
                 family = self._post(family_query(parent_ids[start : start + FAMILY_BATCH]), {})
                 issues = merge_family(issues, family, mine_ids)
         return cycle, issues
+
+    def fetch_candidates(self, team: str, label: str) -> tuple[list[Issue], Cycle | None]:
+        """One team's active-cycle and tech-debt tickets that are unstarted and either unassigned or yours,
+        with its active cycle."""
+        data = self._post(CANDIDATES_QUERY, {"team": team, "label": label})
+        me = data["viewer"]["id"]
+        found: dict[str, Issue] = {}
+        for key, in_cycle in (("cycle", True), ("debt", False)):
+            for raw in data[key]["nodes"]:
+                issue = _issue(raw, in_cycle, set())
+                issue = replace(
+                    issue, is_mine=bool(raw.get("assignee") and raw["assignee"]["id"] == me)
+                )
+                if not issue.is_cancelled:
+                    found.setdefault(issue.id, issue)
+        cycle = None
+        if data["active"]["nodes"]:
+            raw = data["active"]["nodes"][0]
+            ends = datetime.fromisoformat(raw["endsAt"])
+            left = max(0, math.ceil((ends - datetime.now(UTC)).total_seconds() / 86400))
+            cycle = Cycle(number=raw["number"], days_left=left, done=0, total=0)
+        return list(found.values()), cycle
+
+    def assign_to_me(self, issue_id: str) -> str:
+        """Assign the issue to the API key's owner and return their name. Refuses when someone else holds it."""
+        data = self._post(ASSIGNEE_QUERY, {"id": issue_id})
+        viewer = data["viewer"]
+        holder = ((data.get("issue") or {}).get("assignee")) or {}
+        if holder and holder.get("id") != viewer["id"]:
+            raise LinearError(
+                f"{issue_id} is already assigned to {holder.get('name', 'someone else')}."
+            )
+        if not holder:
+            result = self._post(ASSIGN_MUTATION, {"id": issue_id, "user": viewer["id"]})
+            if not (result.get("issueUpdate") or {}).get("success"):
+                raise LinearError(f"Linear did not assign {issue_id}.")
+        return viewer["name"]
 
     def ticket_activity(self, issue_id: str) -> str:
         """ISO time of the ticket's last edit or newest comment."""

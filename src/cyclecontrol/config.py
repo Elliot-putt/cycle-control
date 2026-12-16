@@ -79,6 +79,10 @@ class Settings(BaseSettings):
     webhook_repos: str = ""
     webhook_secret: str = ""
     webhook_poll_seconds: int = 900
+    nextup_teams: str = "SLM"
+    nextup_label: str = "Tech Debt"
+    nextup_model: str = "sonnet"
+    nextup_ttl_seconds: int = 1800
     demo: bool = False
 
     model_config = {"env_file": str(ENV_PATH), "extra": "ignore"}
