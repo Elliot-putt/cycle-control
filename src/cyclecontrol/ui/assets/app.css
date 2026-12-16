@@ -311,6 +311,7 @@ a{color:inherit;text-decoration:none}
 .st.m i{background:var(--merged);box-shadow:0 0 6px var(--merged)}.st.m span{color:var(--merged)}
 .strip i.m{background:var(--merged);box-shadow:0 0 6px var(--merged)}
 .pill.merged{color:var(--merged);border-color:rgba(163,113,247,.55)}
+.banner.factory{background:rgba(183,155,255,.07);color:var(--violet)}
 .banner.merged{background:rgba(163,113,247,.08);color:var(--merged)}
 .ask.pr.merged{border-color:rgba(163,113,247,.55);background:rgba(163,113,247,.06)}
 .ask.pr.merged b,.ask.pr.merged .okline{color:var(--merged)}

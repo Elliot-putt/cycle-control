@@ -587,8 +587,10 @@
       ].join(" · ");
       const pulse = stage.tone === "work" || stage.tone === "need" ? '<span class="pulse"></span>' : "";
       const button = tab !== "comments" && s.comments.items.length ? `<button class="ghost" data-comments="${esc(s.id)}">Open comments</button>` : "";
-      banner.className = `banner stage ${stage.tone}`;
-      banner.innerHTML = `<div class="stage-main">${pulse}<b>${esc(stage.headline)}</b><span class="muted">${esc(stage.next)}</span>${button}</div><div class="stage-facts">${esc(facts)}</div>`;
+      const holding = factoryHolding(s);
+      banner.className = `banner stage ${holding ? "factory" : stage.tone}`;
+      const lead = holding ? `<i class="spin"></i><b>Pre-release checks running</b><span class="muted">${esc(factoryProgress(s))}</span>` : `${pulse}<b>${esc(stage.headline)}</b><span class="muted">${esc(stage.next)}</span>`;
+      banner.innerHTML = `<div class="stage-main">${lead}${button}</div><div class="stage-facts">${esc(facts)}</div>`;
       banner.hidden = false;
     } else {
       banner.hidden = true;
