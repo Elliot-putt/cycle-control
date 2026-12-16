@@ -25,6 +25,7 @@ from cyclecontrol.activity import (
 from cyclecontrol.busy import WATCHER
 from cyclecontrol.comments import REPO_MERGE_LABELS
 from cyclecontrol.config import Settings, TeamConfig
+from cyclecontrol.factory import BUILDER_NOTE
 from cyclecontrol.linear import dispatch_hold
 from cyclecontrol.models import Health, Issue, Mode, Progress
 from cyclecontrol.progress import progress_stamp, read_progress
@@ -198,6 +199,21 @@ def builder_prompt(issue: Issue, worktree: Path, mode: Mode, base: str) -> str:
     )
 
 
+def stage_argv(
+    settings: Settings, agent: str, prompt: str, disallowed: tuple[str, ...] = ()
+) -> list[str]:
+    """The command for a factory stage session: a fresh conversation under `agent`, with `disallowed` tools off."""
+    argv = [settings.claude_bin, "--agent", agent]
+    if settings.skip_permissions:
+        argv.append("--dangerously-skip-permissions")
+    if settings.claude_model:
+        argv += ["--model", settings.claude_model]
+    if disallowed:
+        argv += ["--disallowedTools", ",".join(disallowed)]
+    argv.append(prompt)
+    return argv
+
+
 def builder_argv(
     settings: Settings,
     team: TeamConfig,
@@ -264,6 +280,9 @@ class Session:
     asleep: bool = False
     stack: str = ""
     origin: str = ""
+    factory: bool = False
+    stage: str = ""
+    builder_session_id: str = ""
     finished: bool = False
     finished_at: float = 0.0
     nudged_at: float = 0.0
@@ -456,6 +475,9 @@ def flags_of(session: Session) -> dict:
         "finishedAt": session.finished_at,
         "stack": session.stack,
         "origin": session.origin,
+        "factory": session.factory,
+        "stage": session.stage,
+        "builderSessionId": session.builder_session_id,
         "memoryKillHandled": session.memory_kill_handled,
         "memoryNudges": session.memory_nudges,
         "memoryNudgePhase": session.memory_nudge_phase,
@@ -762,11 +784,18 @@ class SessionManager:
             return session
         worktree = ensure_worktree(team, issue, base)
         resume, resume_id, lost = resume_choice(worktree, resume, resume_id)
+        factory = bool((flags or {}).get("factory")) or bool(existing and existing.factory)
+        if not existing and not (flags and "factory" in flags):
+            factory = self._settings.factory
+        if resume and not resume_id and existing and existing.builder_session_id:
+            resume_id = existing.builder_session_id
         resume_note = prompt if resume else ""
         if resume and self._settings.sleep_stacks and not self._settings.demo:
             known_stack = (existing.stack if existing else "") or (flags or {}).get("stack", "")
             resume_note = with_stack_note(resume_note, known_stack)
-        prompt = prompt or builder_prompt(issue, worktree, mode, base)
+        prompt = prompt or builder_prompt(issue, worktree, mode, base) + (
+            BUILDER_NOTE if factory else ""
+        )
         if lost:
             logger.warning("No conversation to resume for %s; starting fresh", issue.id)
             prompt = LOST_CONVERSATION + prompt
@@ -793,6 +822,12 @@ class SessionManager:
             base_sha=remote_sha(team.repo_path, base),
         )
         self._apply_flags(session, flags)
+        session.factory = factory
+        if existing:
+            session.stage = session.stage or existing.stage
+        session.stage = session.stage or ("build" if factory else "")
+        if factory and resume:
+            session.builder_session_id = ""
         session.ticket_seen_at = time.time()
         self._warn_siblings(session)
         if not session.stack and existing:
@@ -830,6 +865,9 @@ class SessionManager:
         session.finished = bool(flags.get("finished"))
         session.stack = str(flags.get("stack") or "")
         session.origin = str(flags.get("origin") or "")
+        session.factory = bool(flags.get("factory"))
+        session.stage = str(flags.get("stage") or "")
+        session.builder_session_id = str(flags.get("builderSessionId") or "")
         session.finished_at = float(flags.get("finishedAt") or 0)
         session.memory_kill_handled = str(flags.get("memoryKillHandled") or "")
         session.memory_nudges = int(flags.get("memoryNudges") or 0)
@@ -880,7 +918,7 @@ class SessionManager:
             base=session.base,
             resume=True,
             flags=flags_of(session),
-            resume_id=found.stem if found else "",
+            resume_id=session.builder_session_id or (found.stem if found else ""),
             prompt=prompt,
             ignore_cap=ignore_cap,
         )
@@ -935,6 +973,64 @@ class SessionManager:
         if old:
             self._persist()
         return old
+
+    def start_stage(
+        self,
+        issue_id: str,
+        role: str,
+        agent: str,
+        prompt: str,
+        disallowed: tuple[str, ...] = (),
+    ) -> None:
+        """Replace the ticket's live session with a fresh `agent` session in the same worktree.
+
+        The builder's conversation id is kept first, so the builder can be resumed later and not the stage
+        session that is newest by then.
+        """
+        session = self._sessions[issue_id]
+        if session.stage in ("", "build") and not session.builder_session_id:
+            found = newest_transcript(session.worktree, session.transcript_home)
+            session.builder_session_id = found.stem if found else ""
+        if session.pty.is_alive():
+            self._sleep(session)
+        else:
+            locks.end_own(session.git_dir)
+        locks.acquire(session.git_dir, session.worktree, issue_id)
+        pty = PtySession(
+            stage_argv(self._settings, agent, prompt, disallowed),
+            str(session.worktree),
+            env={"SPP_BASE": f"origin/{session.base}"},
+        )
+        try:
+            pty.start()
+        except BaseException:
+            locks.release(session.git_dir)
+            raise
+        locks.set_pid(session.git_dir, pty.pid)
+        session.pty = pty
+        session.asleep = False
+        session._reader = None
+        session.stage = role
+        self._persist()
+
+    def end_stage(self, issue_id: str) -> None:
+        """End the live stage session, keeping the row, so the next stage or the builder can start."""
+        session = self._sessions.get(issue_id)
+        if session is not None and session.pty.is_alive():
+            self._sleep(session)
+            self._persist()
+
+    def persist_stage(self, issue_id: str, stage: str) -> None:
+        session = self._sessions.get(issue_id)
+        if session is not None:
+            session.stage = stage
+            self._persist()
+
+    def flag_attention(self, issue_id: str, message: str) -> None:
+        session = self._sessions.get(issue_id)
+        if session is not None:
+            session.attention = message
+            self._persist()
 
     def _sleep(self, session: Session) -> None:
         pid = session.pty.pid

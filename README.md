@@ -46,6 +46,17 @@ At most `MAX_BUILDERS` (default 3) builders with containers run at once. A build
 
 Each builder is a full Claude Code process, so `MAX_LIVE_BUILDERS` (default 6) also caps live processes whatever their phase. A builder that is only waiting is put to sleep (process ended, row, plan, PR link, badges and comments kept): at `human` after `PARK_AFTER_SECONDS` (default 900), anywhere else after `WAITING_CLOSE_SECONDS` (default 3600); never while a test or gates run is under it, output is recent, or a rebase conflict needs you. Opening its row or sending it a message wakes it with `--resume` (the message becomes the resume prompt), as does new review feedback; it queues if the cap is full. A builder whose PR is merged or closed is finished: ended for good, never restarted on launch, not counted. On launch only builders that were working are resumed; waiting, sleeping and `human` ones come back asleep. `RESUME_ALL_ON_LAUNCH=true` restores the old resume-everything behaviour.
 
+## Software factory (off by default)
+
+`FACTORY=true` in `.env` makes new builders run as a pipeline of separate Claude sessions. See `plan-software-factory.md`. Phase 1 covers Build and the Review loop:
+
+- The builder opens the PR and gets CI green. Cycle Control then ends the builder session and starts a read-only `spp-reviewer` session (edit tools off) in the same worktree.
+- The reviewer ends with `~/.claude/spp/stage.sh done review <pass|changes|escalate>`. Findings go to the builder, which is resumed in its own conversation, fixes, pushes and waits for CI.
+- Two clean rounds in a row finish the review (`FACTORY_CLEAN_ROUNDS`); five rounds without that stop the ticket and flag it (`FACTORY_MAX_ROUNDS`). CI going red during a review drops the round and goes back to the builder.
+- Approve is locked until the factory hands over. The ticket panel shows a stage strip with each handoff.
+
+Tickets already running are not changed; only builders started after the flag is on join the factory.
+
 ## Next up
 
 The purple tab on the right edge (or `]`) opens Claude's picks for what to start next. Cycle Control gathers the candidates from Linear: unstarted tickets in the team's active cycle, unstarted tickets labelled `Tech Debt` outside it, and anything already assigned to you, limited to tickets that are unassigned or yours. Code drops what cannot start (blocked, already running, an umbrella with sub-issues, someone else's, a team with no repo) and lists the blocked ones under "Passed over". The `spp-product-manager` agent then ranks what is left using the `next-up` skill in the kit (`skills/next-up/SKILL.md`, read fresh on every run, so editing it changes the next ranking). The running order: active cycle first, then quick wins or tech debt for the slots you would otherwise leave idle while you wait on reviews.

@@ -84,6 +84,12 @@ class Settings(BaseSettings):
     nextup_model: str = "sonnet"
     nextup_ttl_seconds: int = 1800
     nextup_log_file: str = "~/.cycle-control/nextup.jsonl"
+    factory: bool = False
+    factory_review_agent: str = "spp-reviewer"
+    factory_clean_rounds: int = 2
+    factory_max_rounds: int = 5
+    factory_idle_seconds: int = 60
+    factory_dispute_wait_seconds: int = 300
     demo: bool = False
 
     model_config = {"env_file": str(ENV_PATH), "extra": "ignore"}

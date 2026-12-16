@@ -24,6 +24,7 @@ from cyclecontrol.board import DEMO_CANDIDATES, Board
 from cyclecontrol.comments import CommentStore, merge_label_for
 from cyclecontrol.commentwatch import QUEUE_POLL_SECONDS, CommentWatcher
 from cyclecontrol.config import Settings, save_env_value
+from cyclecontrol.factory import Factory
 from cyclecontrol.family import FamilyService
 from cyclecontrol.github import (
     GithubError,
@@ -234,6 +235,7 @@ class App:
             record=lambda event: append_log(settings.nextup_log_path, event),
         )
         self.nuker = Nuker(settings, self.sessions, self.board, store)
+        self.factory = Factory(settings, self.sessions, self.comments.view)
         self.memory = MemoryWatchdog(self.sessions, notify)
         self.journal = ThrottledJournal(settings.journal_path)
         install(self.journal)
@@ -363,6 +365,7 @@ class App:
         view["comments"] = self.comments.view(session)
         view["selfReview"] = self.comments.selfassess.view(session)
         view["bodyCheck"] = self.comments.bodycheck.view(session)
+        view["factory"] = self.factory.view(session)
         if not session.progress().pr_url:
             view["prUrl"] = self.comments.known_pr_url(session) or view["prUrl"]
         if view["comments"]["needsYou"] and view["outcome"] in ("working", "waiting"):
@@ -758,6 +761,10 @@ class App:
         if session is None:
             return web.json_response({"error": "No session."}, status=404)
         settings = self.settings
+        if session.factory and session.stage not in ("human", "escalated"):
+            return web.json_response(
+                {"error": "The factory has not finished reviewing this PR yet."}, status=409
+            )
         body = await request.json() if getattr(request, "can_read_body", False) else {}
         post_slack = not bool(body.get("labelOnly"))
         try:
@@ -796,6 +803,8 @@ class App:
         nudged = []
         for session in self.sessions.all():
             if not session.pty.is_alive() or session.stopped or session.finished:
+                continue
+            if session.factory and session.stage not in ("", "build"):
                 continue
             if session.progress().phase != "ci":
                 session.ci_nudges, session.ci_escalated = 0, False
@@ -1000,6 +1009,9 @@ class App:
         async def watch_step() -> None:
             for session in await asyncio.to_thread(self.sessions.nudge_cut_off):
                 logger.info("Nudged %s after a cut-off response", session.issue.id)
+            if self.settings.factory:
+                for line in await asyncio.to_thread(self.factory.tick):
+                    logger.info("Factory %s", line)
             for session in await asyncio.to_thread(self.nudge_green_ci):
                 logger.info("Nudged %s: CI is green but it never handed over", session.issue.id)
             woken, stuck = await asyncio.to_thread(self.sessions.nudge_memory_kill)

@@ -1120,6 +1120,9 @@ def test_a_suggested_origin_survives_the_registry_round_trip():
             memory_nudges=0,
             memory_nudge_phase="",
             memory_escalated=False,
+            factory=False,
+            stage="",
+            builder_session_id="",
         )
 
     flags = flags_of(stub("suggested"))
@@ -1127,3 +1130,51 @@ def test_a_suggested_origin_survives_the_registry_round_trip():
     restored = stub("")
     SessionManager._apply_flags(restored, flags)
     assert restored.origin == "suggested"
+
+
+def test_a_stage_session_replaces_the_builder_and_the_builder_resumes_its_own_conversation(
+    tmp_path, monkeypatch
+):
+    from cyclecontrol import locks, sessions
+
+    started: list[list[str]] = []
+
+    class StagePty(Pty):
+        def __init__(self, argv, cwd, env=None):
+            super().__init__(alive=True)
+            started.append(argv)
+
+        def start(self):
+            pass
+
+    transcripts = [tmp_path / "builder-convo.jsonl"]
+    monkeypatch.setattr(sessions, "PtySession", StagePty)
+    monkeypatch.setattr(sessions, "newest_transcript", lambda worktree, home=None: transcripts[-1])
+    monkeypatch.setattr(locks, "acquire", lambda *a, **k: None)
+    monkeypatch.setattr(locks, "set_pid", lambda *a, **k: None)
+    monkeypatch.setattr(locks, "release", lambda *a, **k: None)
+    monkeypatch.setattr(locks, "end_own", lambda *a, **k: 0)
+    monkeypatch.setattr(sessions.SessionManager, "_park_stack", lambda self, s: None)
+    manager = SessionManager(settings_for(tmp_path, factory=True))
+    found = issue("PP-5")
+    session = add_session(manager, tmp_path, found, phase="human")
+    session.factory, session.stage = True, "build"
+
+    manager.start_stage("PP-5", "review", "spp-reviewer", "review it", disallowed=("Edit", "Write"))
+
+    assert session.stage == "review" and session.builder_session_id == "builder-convo"
+    assert started[0][:3] == ["claude", "--agent", "spp-reviewer"]
+    assert "--disallowedTools" in started[0] and started[0][-1] == "review it"
+
+    transcripts.append(tmp_path / "reviewer-convo.jsonl")
+    manager.end_stage("PP-5")
+    assert not session.pty.is_alive()
+    resumed: list[dict] = []
+    monkeypatch.setattr(
+        sessions.SessionManager,
+        "request_start",
+        lambda self, *a, **k: resumed.append(k) or "started",
+    )
+    manager.wake("PP-5", "fix these", ignore_cap=True)
+    assert resumed[0]["resume_id"] == "builder-convo" and resumed[0]["prompt"] == "fix these"
+    assert resumed[0]["flags"]["factory"] is True

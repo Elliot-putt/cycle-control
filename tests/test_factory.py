@@ -1,0 +1,301 @@
+import json
+from types import SimpleNamespace
+
+from cyclecontrol.config import Settings
+from cyclecontrol.factory import (
+    EDIT_TOOLS,
+    Factory,
+    FactoryState,
+    read_result,
+    read_state,
+    write_state,
+)
+from cyclecontrol.sessions import flags_of, stage_argv
+
+
+class FakePty:
+    def __init__(self, alive=False, last_output=0.0):
+        self.alive = alive
+        self.last_output = last_output
+
+    def is_alive(self):
+        return self.alive
+
+
+class FakeSessions:
+    def __init__(self, sessions):
+        self._sessions = sessions
+        self.calls = []
+
+    def all(self):
+        return list(self._sessions)
+
+    def start_stage(self, issue_id, role, agent, prompt, disallowed=()):
+        self.calls.append(("start_stage", role, agent, disallowed, prompt))
+        self._sessions[0].pty = FakePty(alive=True, last_output=0)
+        self._sessions[0].stage = role
+
+    def end_stage(self, issue_id):
+        self.calls.append(("end_stage",))
+        self._sessions[0].pty = FakePty()
+
+    def persist_stage(self, issue_id, stage):
+        self.calls.append(("persist", stage))
+
+    def wake(self, issue_id, prompt="", ignore_cap=False):
+        self.calls.append(("wake", prompt))
+        return "started"
+
+    def flag_attention(self, issue_id, message):
+        self.calls.append(("attention", message))
+
+
+def make(tmp_path, phase="human", alive=False):
+    git_dir = tmp_path / "git"
+    git_dir.mkdir()
+    session = SimpleNamespace(
+        issue=SimpleNamespace(id="SLM-1", title="Thing", url="https://l/SLM-1", branch="b"),
+        worktree=tmp_path,
+        git_dir=git_dir,
+        base="develop",
+        factory=True,
+        stage="build",
+        finished=False,
+        stopped=False,
+        pty=FakePty(alive=alive, last_output=0),
+        progress=lambda: SimpleNamespace(phase=phase, pr_url="https://github.com/o/r/pull/9"),
+    )
+    return session
+
+
+def pr(ci="SUCCESS", head="abc1234567", **extra):
+    status = {"open": True, "ci": ci, "head": head, "conflicting": False, "draft": False, **extra}
+    return {
+        "hasPr": True,
+        "status": status,
+        "prs": [{"url": "https://github.com/o/r/pull/9"}],
+    }
+
+
+def settings(**kw):
+    return Settings(factory=True, linear_api_key="x", **kw)
+
+
+def build(tmp_path, view, clock=lambda: 1000.0, **kw):
+    session = make(tmp_path)
+    sessions = FakeSessions([session])
+    factory = Factory(settings(**kw), sessions, lambda s: view["v"], clock)
+    return session, sessions, factory
+
+
+def write_result(session, verdict, at, findings="", summary="s"):
+    (session.git_dir / "spp-stage.json").write_text(
+        json.dumps(
+            {
+                "role": "review",
+                "verdict": verdict,
+                "summary": summary,
+                "findings": findings,
+                "head": "h",
+                "at": at,
+            }
+        )
+    )
+
+
+def test_review_starts_when_ci_green_and_builder_idle(tmp_path):
+    view = {"v": pr()}
+    session, sessions, factory = build(tmp_path, view)
+    acted = factory.tick()
+    assert acted == ["SLM-1: review round 1 started"]
+    call = sessions.calls[0]
+    assert call[:4] == ("start_stage", "review", "spp-reviewer", EDIT_TOOLS)
+    assert "round 1" in call[4] and "pull/9" in call[4]
+    state = read_state(session.git_dir)
+    assert (state.stage, state.round, state.review_head) == ("review", 1, "abc1234567")
+
+
+def test_review_waits_for_green_ci_and_an_idle_builder(tmp_path):
+    view = {"v": pr(ci="PENDING")}
+    session, sessions, factory = build(tmp_path, view)
+    assert factory.tick() == []
+    view["v"] = pr()
+    session.pty = FakePty(alive=True, last_output=990.0)
+    assert factory.tick() == []
+    session.progress = lambda: SimpleNamespace(phase="execute", pr_url="")
+    session.pty = FakePty()
+    assert factory.tick() == []
+    assert sessions.calls == []
+
+
+def test_findings_go_back_to_builder_then_review_waits_for_a_new_head(tmp_path):
+    view = {"v": pr()}
+    session, sessions, factory = build(tmp_path, view)
+    factory.tick()
+    findings = tmp_path / "f.md"
+    findings.write_text("blocking: a.php:1 bad")
+    write_result(session, "changes", 2000.0, str(findings), "one blocker")
+    assert factory.tick() == ["SLM-1: findings sent to builder, round 1"]
+    assert ("end_stage",) in sessions.calls
+    wake = next(c for c in sessions.calls if c[0] == "wake")
+    assert str(findings) in wake[1]
+    state = read_state(session.git_dir)
+    assert state.awaiting_fix and state.clean == 0 and session.stage == "build"
+    sessions.calls.clear()
+    assert factory.tick() == []
+    view["v"] = pr(head="def7654321")
+    assert factory.tick() == ["SLM-1: review round 2 started"]
+    assert "blocking: a.php:1 bad" in sessions.calls[0][4]
+
+
+def test_disputed_findings_get_reviewed_again_without_a_push(tmp_path):
+    now = {"t": 1000.0}
+    view = {"v": pr()}
+    session, sessions, factory = build(tmp_path, view, clock=lambda: now["t"])
+    factory.tick()
+    write_result(session, "changes", 1500.0, "", "x")
+    now["t"] = 2000.0
+    factory.tick()
+    sessions.calls.clear()
+    now["t"] = 2100.0
+    assert factory.tick() == []
+    now["t"] = 2400.0
+    assert factory.tick() == ["SLM-1: review round 2 started"]
+
+
+def test_two_clean_rounds_hand_to_human(tmp_path):
+    view = {"v": pr()}
+    session, _sessions, factory = build(tmp_path, view)
+    factory.tick()
+    write_result(session, "pass", 2000.0)
+    assert factory.tick() == ["SLM-1: clean round 1, going again"]
+    assert factory.tick() == ["SLM-1: review round 2 started"]
+    write_result(session, "pass", 3000.0)
+    assert factory.tick() == ["SLM-1: review clean, ready for human"]
+    assert session.stage == "human"
+    assert read_state(session.git_dir).stage == "human"
+    assert factory.tick() == []
+
+
+def test_a_finding_resets_the_clean_streak(tmp_path):
+    view = {"v": pr()}
+    session, _sessions, factory = build(tmp_path, view)
+    factory.tick()
+    write_result(session, "pass", 2000.0)
+    factory.tick()
+    factory.tick()
+    write_result(session, "changes", 3000.0, "", "late find")
+    factory.tick()
+    assert read_state(session.git_dir).clean == 0
+
+
+def test_escalates_after_the_round_cap(tmp_path):
+    view = {"v": pr()}
+    session, sessions, factory = build(tmp_path, view, factory_max_rounds=1)
+    factory.tick()
+    write_result(session, "changes", 2000.0, "", "still wrong")
+    out = factory.tick()
+    assert out[0].startswith("SLM-1: escalated")
+    assert session.stage == "escalated"
+    assert any(c[0] == "attention" for c in sessions.calls)
+
+
+def test_reviewer_escalate_verdict_stops_the_factory(tmp_path):
+    view = {"v": pr()}
+    session, _sessions, factory = build(tmp_path, view)
+    factory.tick()
+    write_result(session, "escalate", 2000.0, "", "needs a person")
+    assert factory.tick()[0].startswith("SLM-1: escalated")
+
+
+def test_red_ci_during_review_drops_the_round(tmp_path):
+    view = {"v": pr()}
+    session, _sessions, factory = build(tmp_path, view)
+    factory.tick()
+    view["v"] = pr(ci="FAILURE")
+    assert factory.tick() == ["SLM-1: CI red, review round dropped"]
+    state = read_state(session.git_dir)
+    assert state.round == 0 and state.stage == "build" and session.stage == "build"
+    view["v"] = pr(head="newhead0001")
+    assert factory.tick() == ["SLM-1: review round 1 started"]
+
+
+def test_a_reviewer_that_dies_is_restarted_twice_then_escalated(tmp_path):
+    view = {"v": pr()}
+    session, _sessions, factory = build(tmp_path, view)
+    factory.tick()
+    session.pty = FakePty(alive=False)
+    assert factory.tick() == ["SLM-1: reviewer restarted"]
+    session.pty = FakePty(alive=False)
+    assert factory.tick() == ["SLM-1: reviewer restarted"]
+    session.pty = FakePty(alive=False)
+    assert factory.tick()[0].startswith("SLM-1: escalated")
+
+
+def test_a_live_reviewer_with_no_verdict_is_left_alone(tmp_path):
+    view = {"v": pr()}
+    _session, _sessions, factory = build(tmp_path, view)
+    factory.tick()
+    assert factory.tick() == []
+
+
+def test_non_factory_sessions_are_ignored(tmp_path):
+    view = {"v": pr()}
+    session, _sessions, factory = build(tmp_path, view)
+    session.factory = False
+    assert factory.tick() == []
+    assert factory.view(session) == {"enabled": False}
+
+
+def test_stale_or_foreign_results_are_ignored(tmp_path):
+    git_dir = tmp_path
+    (git_dir / "spp-stage.json").write_text(
+        json.dumps({"role": "review", "verdict": "pass", "at": 100.0})
+    )
+    assert read_result(git_dir, "review", 200.0) is None
+    assert read_result(git_dir, "intent", 0.0) is None
+    (git_dir / "spp-stage.json").write_text("not json")
+    assert read_result(git_dir, "review", 0.0) is None
+
+
+def test_state_round_trips(tmp_path):
+    state = FactoryState(stage="review", round=3, clean=1)
+    state.log("x")
+    write_state(tmp_path, state)
+    again = read_state(tmp_path)
+    assert (again.stage, again.round, again.clean, again.history[0]["event"]) == (
+        "review",
+        3,
+        1,
+        "x",
+    )
+
+
+def test_stage_argv_turns_edit_tools_off():
+    argv = stage_argv(Settings(linear_api_key="x"), "spp-reviewer", "go", EDIT_TOOLS)
+    assert argv[:3] == ["claude", "--agent", "spp-reviewer"]
+    assert argv[argv.index("--disallowedTools") + 1] == "Edit,Write,MultiEdit,NotebookEdit"
+    assert argv[-1] == "go"
+
+
+def test_factory_flags_persist():
+    session = SimpleNamespace(
+        label_done=False,
+        slack_link="",
+        labelled=[],
+        slack_links={},
+        approved=False,
+        finished=False,
+        finished_at=0,
+        stack="",
+        origin="",
+        memory_kill_handled="",
+        memory_nudges=0,
+        memory_nudge_phase="",
+        memory_escalated=False,
+        factory=True,
+        stage="review",
+        builder_session_id="abc",
+    )
+    flags = flags_of(session)
+    assert (flags["factory"], flags["stage"], flags["builderSessionId"]) == (True, "review", "abc")

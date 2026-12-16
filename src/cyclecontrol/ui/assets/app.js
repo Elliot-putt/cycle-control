@@ -475,6 +475,7 @@
     const at = phaseIndex(s.phase);
     const merged = isMerged(s);
     $("m-steps").innerHTML = PHASES.map(([, label], i) => `<div class="st ${merged || i < at ? "d" : i === at ? "c" : ""} ${!merged && i === at && o !== "waiting" ? "work" : ""}"><i></i><span>${label}</span></div>`).join("") + `<div class="st ${merged ? "m" : ""}"><i></i><span>Merged</span></div>`;
+    renderFactory(s);
     const c = s.comments || { items: [], needsYou: 0 };
     const showComments = c.items.length || c.lane || c.hasPr;
     const cnt = c.needsYou ? `<span class="cnt">· ${c.needsYou} needs you</span>` : "";
@@ -500,6 +501,34 @@
     }
     $("say").placeholder = `Answer or instruct ${s.id}…`;
     $("composer").hidden = tab === "terminal" || o === "finished";
+  }
+
+  const FACTORY_ROLES = [["build", "Build"], ["ci", "CI"], ["review", "Review"], ["intent", "Intent"], ["blast", "Blast"], ["security", "Security"], ["human", "You"]];
+  const factoryHolding = (s) => !!(s.factory && s.factory.enabled && !["human", "escalated"].includes(s.factory.stage));
+  function factoryHandoff(f) {
+    const last = [...(f.history || [])].reverse().find((e) => ["handoff", "ci-red", "escalated"].includes(e.event));
+    if (!last) return "";
+    const name = { build: "Builder", review: "Reviewer", human: "you" };
+    if (last.event === "ci-red") return "CI failed during review, handed back to the Builder";
+    if (last.event === "escalated") return `Stopped: ${last.reason || f.reason}`;
+    return `${name[last.frm] || last.frm} handed to ${name[last.to] || last.to}${last.round ? ` · round ${last.round}` : ""}`;
+  }
+  function renderFactory(s) {
+    const box = $("m-factory");
+    const f = s.factory;
+    if (!f || !f.enabled) { box.hidden = true; box.innerHTML = ""; return; }
+    const order = { build: 0, review: 2, human: 6, escalated: 2 };
+    const at = order[f.stage] ?? 0;
+    const live = { build: s.phase === "ci" ? 1 : 0 }[f.stage] ?? at;
+    const label = (key, text) => key === "review" && f.round ? `${text} r${f.round}${f.stage === "review" || f.clean ? ` · ${f.clean}/${f.cleanNeeded} clean` : ""}` : text;
+    const cells = FACTORY_ROLES.map(([key, text], i) => {
+      const soon = ["intent", "blast", "security"].includes(key);
+      const cls = soon ? "soon" : i < live ? "d" : i === live ? (f.stage === "escalated" ? "bad" : "c") : "";
+      return `<div class="fs ${cls}"><i></i><span>${esc(label(key, text))}</span></div>`;
+    }).join("");
+    const line = factoryHandoff(f);
+    box.hidden = false;
+    box.innerHTML = `<div class="fstrip">${cells}</div>${line ? `<div class="fline mono">${esc(line)}</div>` : ""}`;
   }
 
   function activityHtml(s) {
@@ -538,8 +567,9 @@
       const busy = approving.has(s.id);
       const plan = planOf(s);
       const slackLine = s.slackLink ? ` <a href="${esc(safeUrl(s.slackLink))}" target="_blank" rel="noopener">Slack message</a>.` : "";
-      const button = plan.button ? `<div class="actions"><button class="ghost" data-changes="${esc(s.id)}">Request changes</button><button class="send" data-approve="${esc(s.id)}" ${busy ? "disabled" : ""}>${busy ? plan.busy : confirming === s.id ? "Confirm: " + plan.button : plan.button}</button></div>` : "";
-      const done = `<p class="okline">${plan.note}${slackLine}</p>${button}`;
+      const button = plan.button && !factoryHolding(s) ? `<div class="actions"><button class="ghost" data-changes="${esc(s.id)}">Request changes</button><button class="send" data-approve="${esc(s.id)}" ${busy ? "disabled" : ""}>${busy ? plan.busy : confirming === s.id ? "Confirm: " + plan.button : plan.button}</button></div>` : "";
+      const holdLine = factoryHolding(s) ? `<p class="okline">The factory is still reviewing this PR. Approve unlocks when it hands over to you.</p>` : "";
+      const done = `<p class="okline">${plan.note}${slackLine}</p>${holdLine}${button}`;
       parts.push(`<div class="ask pr ${plan.mode === "done" ? "approved" : ""}"><b>${plan.title}</b>${[...new Set([...String(prUrl).split(/\s+/).filter(Boolean), ...stackOf(s).filter((p) => p.open && !p.merged && !p.owner).map((p) => p.url)])].map((u) => `<p>${rich(u)}</p>`).join("")}${done}</div>`);
     } else if (q || waiting) {
       const raw = q ? q.text : s.latest || "The agent is idle and waiting for your input.";
@@ -688,7 +718,7 @@
 
     const rail = JSON.stringify([state.nukes, state.cycle, state.issues, state.sessions.map((x) => [x.id, x.title, x.phase, outcomeOf(x), x.activity, x.approved, x.comments, x.origin]), state.error, filter, startAs, agentView, selected, [...starting], message, state.groups, state.queue, [...expanded], state.slotsUsed]);
     if (rail !== railJson) { railJson = rail; renderRail(); }
-    const head = JSON.stringify([s && [s.id, s.origin, s.title, s.phase, outcomeOf(s), s.prUrl, s.approved, s.attention, s.comments, checking, confirming, [...approving], [...waking], tab], tab, selected]);
+    const head = JSON.stringify([s && [s.id, s.origin, s.title, s.phase, outcomeOf(s), s.prUrl, s.approved, s.attention, s.comments, s.factory, checking, confirming, [...approving], [...waking], tab], tab, selected]);
     if (head !== headJson) { headJson = head; renderHead(); }
     renderBody();
     renderNextUp();

@@ -87,6 +87,16 @@ button{font:inherit;color:inherit;background:none;border:0;cursor:pointer}
 .st span{font:10px var(--mono);letter-spacing:.06em;text-transform:uppercase;color:var(--faint)}
 .st.d i{background:rgba(61,255,176,.45)}.st.d span{color:var(--muted)}
 .st.c i{background:var(--amber);box-shadow:0 0 6px var(--amber)}.st.c span{color:var(--amber)}
+.factory{margin-top:10px}
+.fstrip{display:grid;grid-template-columns:repeat(7,1fr);gap:4px}
+.fs{display:flex;flex-direction:column;gap:5px}
+.fs i{height:2px;background:var(--raise)}
+.fs span{font:10px var(--mono);letter-spacing:.06em;text-transform:uppercase;color:var(--faint)}
+.fs.d i{background:rgba(91,157,255,.55)}.fs.d span{color:var(--muted)}
+.fs.c i{background:var(--blue);box-shadow:0 0 6px var(--blue)}.fs.c span{color:var(--blue)}
+.fs.bad i{background:var(--red,#ff5c5c)}.fs.bad span{color:var(--red,#ff5c5c)}
+.fs.soon span{color:var(--faint);opacity:.45}
+.fline{margin-top:6px;font-size:11px;color:var(--muted)}
 .tabs{display:flex;gap:18px;border-bottom:1px solid var(--line);padding:0 24px}
 .tabs button{font:11px var(--mono);letter-spacing:.1em;text-transform:uppercase;color:var(--faint);padding:10px 0;border-bottom:1px solid transparent;margin-bottom:-1px}
 .tabs button.on{color:var(--fg);border-color:var(--cyan)}
