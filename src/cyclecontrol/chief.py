@@ -1,0 +1,314 @@
+"""The chief of staff: one long-lived Claude session that every factory stage can ask, and that only brings
+Elliot what it cannot settle from its own decisions and rules.
+
+Stage sessions and the factory write items to the inbox (`ask.sh`, or Cycle Control on an escalation). Cycle
+Control puts each item in the chief of staff's terminal as a one-line pointer to a file. The chief of staff
+answers with `answer.sh`, which lands in the outbox and is sent back to the asking session, or takes the
+question to Elliot with `elliot.sh`, which lands in the questions file and on the home page.
+"""
+
+from __future__ import annotations
+
+import json
+import logging
+import re
+import threading
+import time
+import uuid
+from collections.abc import Callable
+from pathlib import Path
+from typing import Any
+
+from cyclecontrol.journal import note
+from cyclecontrol.pty import PtySession
+
+logger = logging.getLogger(__name__)
+
+AGENT = "spp-chief-of-staff"
+KNOWLEDGE_DIR = Path("~/.claude/spp/chief-of-staff").expanduser()
+KNOWLEDGE_FILES = ("rules.md", "decisions.md", "notes.md")
+LINE = re.compile(r"\s*\n\s*")
+SENT_KEPT = 200
+
+START_PROMPT = (
+    "You are the chief of staff for Elliot's software factory. Read your knowledge files now: "
+    + ", ".join(f"{KNOWLEDGE_DIR}/{name}" for name in KNOWLEDGE_FILES)
+    + ". Re-read decisions.md and rules.md before answering anything. Items arrive here as single lines that "
+    "point at a file; read the file, then answer. Wait for items; do nothing until one arrives."
+)
+
+
+def one_line(text: str, limit: int = 1500) -> str:
+    return LINE.sub(" ", text).strip()[:limit]
+
+
+def read_lines(path: Path, offset: int) -> tuple[list[dict[str, Any]], int]:
+    """Complete JSON lines written after byte `offset`, and the new offset."""
+    try:
+        with path.open("rb") as handle:
+            handle.seek(offset)
+            data = handle.read()
+    except OSError:
+        return [], offset
+    end = data.rfind(b"\n")
+    if end < 0:
+        return [], offset
+    items: list[dict[str, Any]] = []
+    for raw in data[: end + 1].splitlines():
+        try:
+            item = json.loads(raw)
+        except ValueError:
+            continue
+        if isinstance(item, dict):
+            items.append(item)
+    return items, offset + end + 1
+
+
+def append_line(path: Path, item: dict[str, Any]) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with path.open("a") as handle:
+        handle.write(json.dumps(item) + "\n")
+
+
+class ChiefOfStaff:
+    def __init__(
+        self,
+        settings: Any,
+        sessions: Any,
+        pty_factory: Callable[..., Any] = PtySession,
+        notifier: Callable[[str, str], None] | None = None,
+        clock: Callable[[], float] = time.time,
+    ) -> None:
+        self._settings = settings
+        self._sessions = sessions
+        self._pty_factory = pty_factory
+        self._notify = notifier or (lambda title, message: None)
+        self._clock = clock
+        self._lock = threading.Lock()
+        self.pty: Any = None
+        self.dir = Path(settings.factory_dir).expanduser()
+        self.home = self.dir / "chief-of-staff"
+        self._offsets = self._load_offsets()
+
+    @property
+    def inbox(self) -> Path:
+        return self.dir / "inbox.jsonl"
+
+    @property
+    def outbox(self) -> Path:
+        return self.dir / "outbox.jsonl"
+
+    @property
+    def questions(self) -> Path:
+        return self.dir / "questions.jsonl"
+
+    @property
+    def items(self) -> Path:
+        return self.dir / "items"
+
+    def _load_offsets(self) -> dict[str, int]:
+        try:
+            raw = json.loads((self.dir / "offsets.json").read_text())
+        except (OSError, ValueError):
+            return {
+                "inbox": self._size(self.inbox),
+                "outbox": self._size(self.outbox),
+                "questions": 0,
+            }
+        return {k: int(v) for k, v in raw.items()}
+
+    @staticmethod
+    def _size(path: Path) -> int:
+        try:
+            return path.stat().st_size
+        except OSError:
+            return 0
+
+    def _save_offsets(self) -> None:
+        self.dir.mkdir(parents=True, exist_ok=True)
+        (self.dir / "offsets.json").write_text(json.dumps(self._offsets))
+
+    def alive(self) -> bool:
+        return self.pty is not None and self.pty.is_alive()
+
+    def ensure_running(self) -> bool:
+        """Start the session if it is not running. Returns True when this call started it."""
+        with self._lock:
+            if self.alive():
+                return False
+            self.home.mkdir(parents=True, exist_ok=True)
+            self.items.mkdir(parents=True, exist_ok=True)
+            self.pty = self._pty_factory(self._argv(), str(self.home), env={})
+            self.pty.start()
+            logger.info("Started the chief of staff")
+            return True
+
+    def _argv(self) -> list[str]:
+        s = self._settings
+        argv = [s.claude_bin, "--agent", AGENT]
+        if s.skip_permissions:
+            argv.append("--dangerously-skip-permissions")
+        if s.claude_model:
+            argv += ["--model", s.claude_model]
+        if any(self.home.glob("*")) and self._has_conversation():
+            argv.append("--continue")
+        else:
+            argv.append(START_PROMPT)
+        return argv
+
+    def _has_conversation(self) -> bool:
+        from cyclecontrol.activity import newest_transcript
+
+        return newest_transcript(self.home) is not None
+
+    def stop(self) -> None:
+        if self.alive():
+            self.pty.terminate()
+
+    def tell(self, text: str) -> bool:
+        """Put one line in the chief of staff's terminal. False when it is not running."""
+        if not self.alive():
+            return False
+        self.pty.write(one_line(text).encode())
+        threading.Timer(0.2, self.pty.write, args=(b"\r",)).start()
+        return True
+
+    def submit(self, issue: str, role: str, kind: str, text: str, worktree: str = "") -> str:
+        """An item for the chief of staff from Cycle Control itself, such as a factory escalation."""
+        item_id = f"q-{int(self._clock())}-{uuid.uuid4().hex[:4]}"
+        append_line(
+            self.inbox,
+            {
+                "id": item_id,
+                "at": self._clock(),
+                "kind": kind,
+                "issue": issue,
+                "role": role,
+                "worktree": worktree,
+                "text": text,
+            },
+        )
+        return item_id
+
+    def tick(self) -> list[str]:
+        acted: list[str] = []
+        if not self.alive():
+            return acted
+        inbox, self._offsets["inbox"] = read_lines(self.inbox, self._offsets.get("inbox", 0))
+        for item in inbox:
+            acted.append(self._deliver_to_chief(item))
+        outbox, self._offsets["outbox"] = read_lines(self.outbox, self._offsets.get("outbox", 0))
+        for answer in outbox:
+            acted.append(self._deliver_answer(answer))
+        questions, self._offsets["questions"] = read_lines(
+            self.questions, self._offsets.get("questions", 0)
+        )
+        for question in questions:
+            if question.get("type") == "question":
+                self._notify(
+                    f"{question.get('issue') or 'Factory'}: the chief of staff needs you",
+                    one_line(str(question.get("text", "")), 160),
+                )
+                acted.append(f"question {question.get('id')} for Elliot")
+        if acted:
+            self._save_offsets()
+        return acted
+
+    def _session_for(self, item: dict[str, Any]) -> Any:
+        issue = str(item.get("issue") or "")
+        if issue:
+            found = self._sessions.get(issue)
+            if found is not None:
+                return found
+        tree = str(item.get("worktree") or "")
+        for session in self._sessions.all():
+            if tree and str(session.worktree) == tree:
+                return session
+        return None
+
+    def _deliver_to_chief(self, item: dict[str, Any]) -> str:
+        session = self._session_for(item)
+        issue = session.issue.id if session is not None else str(item.get("issue") or "unknown")
+        item = {**item, "issue": issue}
+        self.items.mkdir(parents=True, exist_ok=True)
+        path = self.items / f"{item['id']}.md"
+        path.write_text(
+            f"# {item['id']}: {item.get('kind', 'ask')} from {issue} ({item.get('role') or 'a stage'})\n\n"
+            f"{item.get('text', '')}\n\n"
+            f"Worktree: {item.get('worktree') or (session.worktree if session else 'unknown')}\n"
+            f'Answer with: ~/.claude/spp/answer.sh {item["id"]} "<answer>"\n'
+            f'Or take it to Elliot: ~/.claude/spp/elliot.sh {item["id"]} "<question>" "<your recommendation>"\n'
+        )
+        self.tell(
+            f"[factory] {issue} {item.get('kind', 'ask')} {item['id']}: read {path} and answer it. "
+            f"Check decisions.md and rules.md first."
+        )
+        item["issue"] = issue
+        self._remember(item)
+        return f"{item['id']} from {issue} given to the chief of staff"
+
+    def _remember(self, item: dict[str, Any]) -> None:
+        sent = self._sent()
+        sent[item["id"]] = {"issue": item["issue"], "role": item.get("role", "")}
+        for key in list(sent)[:-SENT_KEPT]:
+            del sent[key]
+        (self.dir / "sent.json").write_text(json.dumps(sent))
+
+    def _sent(self) -> dict[str, Any]:
+        try:
+            raw = json.loads((self.dir / "sent.json").read_text())
+        except (OSError, ValueError):
+            return {}
+        return raw if isinstance(raw, dict) else {}
+
+    def _deliver_answer(self, answer: dict[str, Any]) -> str:
+        origin = self._sent().get(str(answer.get("id")), {})
+        issue = str(answer.get("issue") or origin.get("issue") or "")
+        text = one_line(str(answer.get("text", "")))
+        if not issue or not text:
+            return f"answer {answer.get('id')} had nowhere to go"
+        session = self._sessions.get(issue)
+        if session is None:
+            return f"answer {answer.get('id')}: no session for {issue}"
+        message = f"The chief of staff answers your question ({answer.get('id')}): {text}"
+        if session.pty.is_alive():
+            session.send(text=message)
+        else:
+            self._sessions.wake(issue, message, ignore_cap=True)
+        note(f"{issue}: the chief of staff answered", text[:200])
+        return f"answer {answer.get('id')} sent to {issue}"
+
+    def open_questions(self) -> list[dict[str, Any]]:
+        asked: dict[str, dict[str, Any]] = {}
+        answered: set[str] = set()
+        offset = 0
+        while True:
+            items, new = read_lines(self.questions, offset)
+            if new == offset:
+                break
+            offset = new
+            for item in items:
+                if item.get("type") == "question":
+                    asked[str(item.get("id"))] = item
+                elif item.get("type") == "answered":
+                    answered.add(str(item.get("id")))
+        return [q for key, q in asked.items() if key not in answered]
+
+    def answer_question(self, question_id: str, answer: str) -> bool:
+        if not any(str(q.get("id")) == question_id for q in self.open_questions()):
+            return False
+        append_line(
+            self.questions,
+            {"type": "answered", "id": question_id, "at": self._clock(), "answer": answer},
+        )
+        self.tell(
+            f"[factory] Elliot answered {question_id}: {one_line(answer)}. Relay it to the asker with "
+            f"answer.sh, and record it in decisions.md (and rules.md if it generalises)."
+        )
+        return True
+
+    def view(self) -> dict[str, Any]:
+        return {
+            "alive": self.alive(),
+            "questions": self.open_questions(),
+        }

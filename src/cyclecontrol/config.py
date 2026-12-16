@@ -85,6 +85,7 @@ class Settings(BaseSettings):
     nextup_ttl_seconds: int = 1800
     nextup_log_file: str = "~/.cycle-control/nextup.jsonl"
     factory: bool = False
+    factory_dir: str = "~/.cycle-control/factory"
     factory_review_agent: str = "spp-reviewer"
     factory_intent_agent: str = "spp-intent-reviewer"
     factory_blast_agent: str = "spp-tripwire"

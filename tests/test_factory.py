@@ -375,3 +375,27 @@ def test_factory_flags_persist():
     )
     flags = flags_of(session)
     assert (flags["factory"], flags["stage"], flags["builderSessionId"]) == (True, "review", "abc")
+
+
+def test_an_escalation_is_passed_to_the_chief_of_staff_and_retry_restarts_at_review(tmp_path):
+    view = {"v": pr()}
+    session = make(tmp_path)
+    sessions = FakeSessions([session])
+    heard = []
+    factory = Factory(
+        settings(),
+        sessions,
+        lambda s: view["v"],
+        lambda: 1000.0,
+        on_escalate=lambda s, reason: heard.append((s.issue.id, reason)),
+    )
+    factory.tick()
+    write_result(session, "escalate", 2000.0, summary="token may be logged")
+    factory.tick()
+    assert heard == [("SLM-1", "token may be logged")]
+    assert session.stage == "escalated"
+    assert factory.retry(session, "flaky") == "retrying from review"
+    state = read_state(session.git_dir)
+    assert (state.stage, state.round, state.clean, state.cycles) == ("build", 0, 0, 0)
+    assert session.stage == "build"
+    assert factory.tick() == ["SLM-1: review round 1 started"]

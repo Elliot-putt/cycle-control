@@ -16,11 +16,13 @@ from collections.abc import Awaitable, Callable
 from dataclasses import replace
 from datetime import date
 from pathlib import Path
+from types import SimpleNamespace
 
 import httpx
 from aiohttp import WSMsgType, web
 
 from cyclecontrol.board import DEMO_CANDIDATES, Board
+from cyclecontrol.chief import ChiefOfStaff
 from cyclecontrol.comments import CommentStore, merge_label_for
 from cyclecontrol.commentwatch import QUEUE_POLL_SECONDS, CommentWatcher
 from cyclecontrol.config import Settings, save_env_value
@@ -235,10 +237,59 @@ class App:
             record=lambda event: append_log(settings.nextup_log_path, event),
         )
         self.nuker = Nuker(settings, self.sessions, self.board, store)
-        self.factory = Factory(settings, self.sessions, self.comments.view)
+        self.chief = ChiefOfStaff(settings, self.sessions, notifier=notify)
+        self.factory = Factory(
+            settings, self.sessions, self.comments.view, on_escalate=self._escalate_to_chief
+        )
         self.memory = MemoryWatchdog(self.sessions, notify)
         self.journal = ThrottledJournal(settings.journal_path)
         install(self.journal)
+
+    def _escalate_to_chief(self, session, reason: str) -> None:
+        if self.chief.alive():
+            self.chief.submit(
+                session.issue.id, "factory", "escalate", reason, worktree=str(session.worktree)
+            )
+
+    def factory_view(self) -> dict:
+        if not self.settings.factory:
+            return {"enabled": False}
+        sent = self.chief._sent()
+        questions = [
+            {**q, "issue": q.get("issue") or (sent.get(str(q.get("id"))) or {}).get("issue", "")}
+            for q in self.chief.open_questions()
+        ]
+        tickets = []
+        for session in self.sessions.all():
+            if not session.factory or session.finished:
+                continue
+            view = self.factory.view(session)
+            tickets.append(
+                {
+                    "id": session.issue.id,
+                    "title": session.issue.title,
+                    "stage": view["stage"],
+                    "round": view["round"],
+                    "clean": view["clean"],
+                    "cleanNeeded": view["cleanNeeded"],
+                    "reason": view["reason"],
+                    "lastHandoff": next(
+                        (
+                            e
+                            for e in reversed(view["history"])
+                            if e["event"]
+                            in ("handoff", "ci-red", "escalated", "head-moved", "retry")
+                        ),
+                        None,
+                    ),
+                }
+            )
+        return {
+            "enabled": True,
+            "alive": self.chief.alive(),
+            "questions": questions,
+            "tickets": tickets,
+        }
 
     def _ask_product_manager(self, prompt: str) -> str:
         if self.settings.demo:
@@ -356,6 +407,7 @@ class App:
             "nukes": self.nuker.view(),
             "journal": self.journal.recent(),
             "nextUp": self.nextup.view(),
+            "factory": self.factory_view(),
             "assets": assets_version(),
             **({"webhooks": self.webhooks.view()} if self.webhooks is not None else {}),
         }
@@ -957,6 +1009,15 @@ class App:
         session = self.sessions.get(request.match_info["issue_id"])
         if session is None:
             return web.Response(status=404, text="No session.")
+        return await self._pump_terminal(request, lambda: session.pty)
+
+    async def chief_terminal_ws(self, request: web.Request) -> web.StreamResponse:
+        if self.chief.pty is None:
+            return web.Response(status=404, text="The chief of staff is not running.")
+        return await self._pump_terminal(request, lambda: self.chief.pty)
+
+    async def _pump_terminal(self, request: web.Request, pty_of) -> web.StreamResponse:
+        session = SimpleNamespace(pty=pty_of())
         ws = web.WebSocketResponse(heartbeat=20)
         await ws.prepare(request)
         loop = asyncio.get_running_loop()
@@ -987,6 +1048,52 @@ class App:
             session.pty.detach(reader)
         return ws
 
+    async def get_factory(self, _: web.Request) -> web.Response:
+        return web.json_response(self.factory_view())
+
+    async def post_chief_start(self, _: web.Request) -> web.Response:
+        started = await asyncio.to_thread(self.chief.ensure_running)
+        return web.json_response({"started": started, "alive": self.chief.alive()})
+
+    async def post_chief_send(self, request: web.Request) -> web.Response:
+        body = await request.json()
+        text = str(body.get("text", "")).strip()
+        if not text or not self.chief.tell(text):
+            return web.json_response({"error": "The chief of staff is not running."}, status=409)
+        return web.json_response({"ok": True})
+
+    async def post_question_answer(self, request: web.Request) -> web.Response:
+        body = await request.json()
+        answer = str(body.get("answer", "")).strip()
+        if not answer:
+            return web.json_response({"error": "An answer is needed."}, status=400)
+        if not self.chief.answer_question(request.match_info["question_id"], answer):
+            return web.json_response({"error": "That question is not open."}, status=404)
+        return web.json_response(self.factory_view())
+
+    async def post_factory_retry(self, request: web.Request) -> web.Response:
+        session = self.sessions.get(request.match_info["issue_id"])
+        if session is None or not session.factory:
+            return web.json_response({"error": "No factory ticket."}, status=404)
+        outcome = await asyncio.to_thread(
+            self.factory.retry, session, "asked by the chief of staff"
+        )
+        return web.json_response({"ok": True, "outcome": outcome})
+
+    async def post_factory_message(self, request: web.Request) -> web.Response:
+        session = self.sessions.get(request.match_info["issue_id"])
+        if session is None or not session.factory:
+            return web.json_response({"error": "No factory ticket."}, status=404)
+        body = await request.json()
+        text = str(body.get("text", "")).strip()
+        if not text:
+            return web.json_response({"error": "Text is needed."}, status=400)
+        if session.pty.is_alive():
+            session.send(text=text)
+            return web.json_response({"ok": True})
+        outcome = await asyncio.to_thread(self.sessions.wake, session.issue.id, text, True)
+        return web.json_response({"ok": True, "woken": outcome})
+
     async def index(self, _: web.Request) -> web.FileResponse:
         return web.FileResponse(ASSETS / "index.html", headers={"Cache-Control": "no-cache"})
 
@@ -1012,6 +1119,8 @@ class App:
             if self.settings.factory:
                 for line in await asyncio.to_thread(self.factory.tick):
                     logger.info("Factory %s", line)
+                for line in await asyncio.to_thread(self.chief.tick):
+                    logger.info("Chief of staff: %s", line)
             for session in await asyncio.to_thread(self.nudge_green_ci):
                 logger.info("Nudged %s: CI is green but it never handed over", session.issue.id)
             woken, stuck = await asyncio.to_thread(self.sessions.nudge_memory_kill)
@@ -1071,6 +1180,11 @@ class App:
                 return
             if resumed:
                 logger.info("Resumed builders: %s", ", ".join(resumed))
+            if self.settings.factory and not self.settings.demo:
+                try:
+                    await asyncio.to_thread(self.chief.ensure_running)
+                except Exception:
+                    logger.exception("Could not start the chief of staff")
 
         async def after_restore(name: str, step, seconds: float) -> None:
             await restored
@@ -1121,6 +1235,7 @@ class App:
         self.awake.stop()
         await asyncio.to_thread(self.stop_webhooks)
         self.sessions.stop_all()
+        self.chief.stop()
 
     def build(self) -> web.Application:
         app = web.Application(middlewares=[no_cache_assets])
@@ -1159,6 +1274,13 @@ class App:
                 web.post("/api/sessions/{issue_id}/send", self.post_send),
                 web.post("/api/sessions/{issue_id}/approve", self.post_approve),
                 web.get("/ws/terminal/{issue_id}", self.terminal_ws),
+                web.get("/ws/chief", self.chief_terminal_ws),
+                web.get("/api/factory", self.get_factory),
+                web.post("/api/factory/chief/start", self.post_chief_start),
+                web.post("/api/factory/chief/send", self.post_chief_send),
+                web.post("/api/factory/questions/{question_id}/answer", self.post_question_answer),
+                web.post("/api/factory/{issue_id}/retry", self.post_factory_retry),
+                web.post("/api/factory/{issue_id}/message", self.post_factory_message),
                 web.static("/static", ASSETS, follow_symlinks=False),
             ]
         )

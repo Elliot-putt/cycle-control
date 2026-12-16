@@ -246,11 +246,13 @@ class Factory:
         sessions: Any,
         pr_view: Callable[[Any], dict[str, Any]],
         clock: Callable[[], float] = time.time,
+        on_escalate: Callable[[Any, str], None] | None = None,
     ) -> None:
         self._settings = settings
         self._sessions = sessions
         self._pr_view = pr_view
         self._clock = clock
+        self._on_escalate = on_escalate
 
     def tick(self) -> list[str]:
         acted: list[str] = []
@@ -281,6 +283,25 @@ class Factory:
             "reason": state.reason,
             "history": state.history[-8:],
         }
+
+    def retry(self, session: Any, reason: str = "") -> str:
+        """Put an escalated or stuck ticket back at the start of the pipeline, as if the builder had just finished."""
+        state = read_state(session.git_dir)
+        self._sessions.end_stage(session.issue.id)
+        state.stage = "build"
+        session.stage = "build"
+        state.clean = 0
+        state.cycles = 0
+        state.round = 0
+        state.awaiting_fix = False
+        state.review_head = ""
+        state.reviewer_restarts = 0
+        state.reason = ""
+        state.log("retry", reason=reason)
+        write_state(session.git_dir, state)
+        self._sessions.persist_stage(session.issue.id, "build")
+        self._sessions.flag_attention(session.issue.id, "")
+        return "retrying from review"
 
     def _step(self, session: Any, state: FactoryState | None = None) -> str:
         state = state or read_state(session.git_dir)
@@ -508,6 +529,8 @@ class Factory:
         self._sessions.persist_stage(session.issue.id, "escalated")
         self._sessions.flag_attention(session.issue.id, f"Factory needs you: {reason}")
         note(f"{session.issue.id} needs you: factory stopped", reason)
+        if self._on_escalate is not None:
+            self._on_escalate(session, reason)
         return f"escalated: {reason}"
 
     @staticmethod

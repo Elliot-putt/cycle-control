@@ -1,0 +1,178 @@
+import json
+from types import SimpleNamespace
+
+from cyclecontrol import chief as chief_module
+from cyclecontrol.chief import ChiefOfStaff, append_line, one_line, read_lines
+from cyclecontrol.config import Settings
+
+
+class FakePty:
+    def __init__(self, argv=None, cwd="", env=None):
+        self.argv = argv
+        self.alive = False
+        self.written = []
+
+    def start(self):
+        self.alive = True
+
+    def is_alive(self):
+        return self.alive
+
+    def write(self, data):
+        self.written.append(data.decode())
+
+    def terminate(self):
+        self.alive = False
+
+
+class Session:
+    def __init__(self, issue, worktree, alive=True):
+        self.issue = SimpleNamespace(id=issue)
+        self.worktree = worktree
+        self.pty = SimpleNamespace(is_alive=lambda: alive)
+        self.sent = []
+
+    def send(self, text="", key=""):
+        self.sent.append(text)
+
+
+class Sessions:
+    def __init__(self, *sessions):
+        self._s = {s.issue.id: s for s in sessions}
+        self.woken = []
+
+    def get(self, issue_id):
+        return self._s.get(issue_id)
+
+    def all(self):
+        return list(self._s.values())
+
+    def wake(self, issue_id, prompt="", ignore_cap=False):
+        self.woken.append((issue_id, prompt))
+        return "started"
+
+
+def make(tmp_path, *sessions, notified=None):
+    settings = Settings(
+        linear_api_key="x", factory=True, factory_dir=str(tmp_path / "factory"), claude_model=""
+    )
+    notified = notified if notified is not None else []
+    bot = ChiefOfStaff(
+        settings,
+        Sessions(*sessions),
+        pty_factory=FakePty,
+        notifier=lambda t, m: notified.append((t, m)),
+        clock=lambda: 1000.0,
+    )
+    return bot, notified
+
+
+def lines(bot):
+    return [json.loads(w) if w.startswith("{") else w for w in bot.pty.written if w != "\r"]
+
+
+def test_starting_the_chief_of_staff_uses_its_agent_and_knowledge_files(tmp_path):
+    bot, _ = make(tmp_path)
+    assert bot.ensure_running() is True
+    assert bot.ensure_running() is False
+    assert bot.pty.argv[:3] == ["claude", "--agent", "spp-chief-of-staff"]
+    assert "decisions.md" in bot.pty.argv[-1]
+
+
+def test_an_ask_reaches_the_chief_of_staff_as_a_pointer_to_a_file(tmp_path):
+    session = Session("SLM-1", "/w/spp-1")
+    bot, _ = make(tmp_path, session)
+    bot.ensure_running()
+    append_line(
+        bot.inbox,
+        {
+            "id": "q-1",
+            "kind": "ask",
+            "worktree": "/w/spp-1",
+            "role": "builder",
+            "text": "Use X?\nor Y?",
+        },
+    )
+    assert bot.tick() == ["q-1 from SLM-1 given to the chief of staff"]
+    said = lines(bot)[0]
+    assert "SLM-1" in said and "q-1" in said and "\n" not in said
+    body = (bot.items / "q-1.md").read_text()
+    assert "Use X?\nor Y?" in body and "answer.sh q-1" in body and "elliot.sh q-1" in body
+    assert bot.tick() == []
+
+
+def test_an_answer_goes_back_to_the_session_that_asked(tmp_path):
+    session = Session("SLM-1", "/w/spp-1")
+    bot, _ = make(tmp_path, session)
+    bot.ensure_running()
+    append_line(bot.inbox, {"id": "q-1", "kind": "ask", "worktree": "/w/spp-1", "text": "Use X?"})
+    bot.tick()
+    append_line(bot.outbox, {"id": "q-1", "text": "Use X.\nIt is in rules.md."})
+    assert bot.tick() == ["answer q-1 sent to SLM-1"]
+    assert session.sent == [
+        "The chief of staff answers your question (q-1): Use X. It is in rules.md."
+    ]
+
+
+def test_an_answer_wakes_a_sleeping_session(tmp_path):
+    session = Session("SLM-1", "/w/spp-1", alive=False)
+    bot, _ = make(tmp_path, session)
+    bot.ensure_running()
+    append_line(bot.inbox, {"id": "q-1", "kind": "ask", "worktree": "/w/spp-1", "text": "?"})
+    bot.tick()
+    append_line(bot.outbox, {"id": "q-1", "text": "yes"})
+    bot.tick()
+    assert bot.tick() == []
+    assert bot._sessions.woken[0][0] == "SLM-1"
+
+
+def test_a_question_for_elliot_notifies_and_stays_open_until_answered(tmp_path):
+    session = Session("SLM-1", "/w/spp-1")
+    bot, notified = make(tmp_path, session)
+    bot.ensure_running()
+    append_line(
+        bot.questions,
+        {
+            "type": "question",
+            "id": "q-1",
+            "text": "Token may be logged. Accept?",
+            "recommendation": "No",
+        },
+    )
+    assert bot.tick() == ["question q-1 for Elliot"]
+    assert "needs you" in notified[0][0] and "Token" in notified[0][1]
+    assert [q["id"] for q in bot.open_questions()] == ["q-1"]
+    assert bot.answer_question("q-1", "No, fix it") is True
+    assert bot.open_questions() == []
+    assert "Elliot answered q-1: No, fix it" in lines(bot)[-1]
+    assert bot.answer_question("q-1", "again") is False
+    assert bot.tick() == []
+
+
+def test_a_factory_escalation_is_submitted_as_an_item(tmp_path):
+    session = Session("SLM-1", "/w/spp-1")
+    bot, _ = make(tmp_path, session)
+    bot.ensure_running()
+    bot.submit("SLM-1", "factory", "escalate", "5 rounds and still finding things", "/w/spp-1")
+    assert bot.tick()[0].endswith("given to the chief of staff")
+    assert "escalate" in lines(bot)[0]
+
+
+def test_nothing_is_delivered_while_the_chief_of_staff_is_down(tmp_path):
+    bot, _ = make(tmp_path, Session("SLM-1", "/w"))
+    append_line(bot.inbox, {"id": "q-1", "worktree": "/w", "text": "?"})
+    assert bot.tick() == []
+
+
+def test_a_partial_last_line_is_not_read_until_it_is_finished(tmp_path):
+    path = tmp_path / "x.jsonl"
+    path.write_text('{"a": 1}\n{"b": ')
+    items, offset = read_lines(path, 0)
+    assert items == [{"a": 1}] and offset == len('{"a": 1}\n')
+    path.write_text('{"a": 1}\n{"b": 2}\n')
+    assert read_lines(path, offset)[0] == [{"b": 2}]
+
+
+def test_one_line_flattens_newlines():
+    assert one_line("a\n  b\n\nc") == "a b c"
+    assert chief_module.AGENT == "spp-chief-of-staff"
