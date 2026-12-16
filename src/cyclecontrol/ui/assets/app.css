@@ -95,6 +95,8 @@ button{font:inherit;color:inherit;background:none;border:0;cursor:pointer}
 .fs.d i{background:rgba(91,157,255,.55)}.fs.d span{color:var(--muted)}
 .fs.c i{background:var(--blue);box-shadow:0 0 6px var(--blue)}.fs.c span{color:var(--blue)}
 .fs.bad i{background:var(--red,#ff5c5c)}.fs.bad span{color:var(--red,#ff5c5c)}
+.fs.back i{background:var(--amber);box-shadow:0 0 6px var(--amber)}.fs.back span{color:var(--amber)}
+.fback{margin-top:8px;font-size:12px;color:var(--amber)}
 .fs.soon span{color:var(--faint);opacity:.45}
 .fline{margin-top:6px;font-size:11px;color:var(--muted)}
 .tabs{display:flex;gap:18px;border-bottom:1px solid var(--line);padding:0 24px}

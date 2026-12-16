@@ -1082,8 +1082,12 @@ class App:
         session = self.sessions.get(request.match_info["issue_id"])
         if session is None or not session.factory:
             return web.json_response({"error": "No factory ticket."}, status=404)
+        body = await request.json() if request.can_read_body else {}
         outcome = await asyncio.to_thread(
-            self.factory.retry, session, "asked by the chief of staff"
+            self.factory.retry,
+            session,
+            "asked by the chief of staff",
+            str(body.get("ruling", "")).strip(),
         )
         return web.json_response({"ok": True, "outcome": outcome})
 

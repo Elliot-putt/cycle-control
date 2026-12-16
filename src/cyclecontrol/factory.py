@@ -120,6 +120,9 @@ class FactoryState:
     awaiting_fix: bool = False
     reviewer_restarts: int = 0
     cycles: int = 0
+    same_head: int = 0
+    extra_rounds: int = 0
+    rulings: list[str] = field(default_factory=list)
     reason: str = ""
     history: list[dict[str, Any]] = field(default_factory=list)
 
@@ -184,7 +187,22 @@ def read_findings(path: str, limit: int = 6000) -> str:
         return ""
 
 
-def reviewer_prompt(session: Any, pr: str, head: str, rnd: int, previous: str) -> str:
+def builder_replies(git_dir: Path, limit: int = 2500) -> str:
+    try:
+        return (git_dir / HANDOFF_DIR / "notes-builder.md").read_text()[-limit:].strip()
+    except OSError:
+        return ""
+
+
+def reviewer_prompt(
+    session: Any,
+    pr: str,
+    head: str,
+    rnd: int,
+    previous: str,
+    rulings: list[str] | None = None,
+    replies: str = "",
+) -> str:
     issue = session.issue
     carried = (
         f"Last round's findings, which the builder has since answered, are below. Check each is fixed or its "
@@ -192,6 +210,13 @@ def reviewer_prompt(session: Any, pr: str, head: str, rnd: int, previous: str) -
         if previous
         else ""
     )
+    if replies:
+        carried += f"The builder's replies so far:\n{replies}\n\n"
+    if rulings:
+        carried += (
+            "Rulings from the chief of staff on points already argued. They are binding: do not raise these "
+            "again.\n" + "\n".join(f"- {r}" for r in rulings) + "\n\n"
+        )
     return REVIEWER_PROMPT.format(
         issue_id=issue.id,
         title=issue.title,
@@ -278,26 +303,30 @@ class Factory:
             "round": state.round,
             "clean": state.clean,
             "cleanNeeded": self._settings.factory_clean_rounds,
-            "maxRounds": self._settings.factory_max_rounds,
+            "maxRounds": self._settings.factory_max_rounds + state.extra_rounds,
+            "rulings": state.rulings,
             "awaitingFix": state.awaiting_fix,
             "reason": state.reason,
             "history": state.history[-8:],
         }
 
-    def retry(self, session: Any, reason: str = "") -> str:
-        """Put an escalated or stuck ticket back at the start of the pipeline, as if the builder had just finished."""
+    def retry(self, session: Any, reason: str = "", ruling: str = "") -> str:
+        """Put an escalated or stuck ticket back at review. Rounds already spent stay counted; the cap is raised
+        so the next run has room, and a ruling is passed to every later reviewer as binding."""
         state = read_state(session.git_dir)
         self._sessions.end_stage(session.issue.id)
         state.stage = "build"
         session.stage = "build"
         state.clean = 0
-        state.cycles = 0
-        state.round = 0
         state.awaiting_fix = False
         state.review_head = ""
         state.reviewer_restarts = 0
+        state.same_head = 0
+        state.extra_rounds += self._settings.factory_max_rounds
         state.reason = ""
-        state.log("retry", reason=reason)
+        if ruling:
+            state.rulings.append(ruling)
+        state.log("retry", reason=reason, ruling=ruling)
         write_state(session.git_dir, state)
         self._sessions.persist_stage(session.issue.id, "build")
         self._sessions.flag_attention(session.issue.id, "")
@@ -348,12 +377,22 @@ class Factory:
         pr = self._pr_url(session)
         if role == "review":
             previous = read_findings(self._last_findings(state))
-            prompt = reviewer_prompt(session, pr, head, state.round, previous)
+            prompt = reviewer_prompt(
+                session,
+                pr,
+                head,
+                state.round,
+                previous,
+                state.rulings,
+                builder_replies(session.git_dir),
+            )
         else:
             prompt = stage_prompt(role, session, pr, head)
         self._sessions.start_stage(
             session.issue.id, role, self._agent(role), prompt, disallowed=EDIT_TOOLS
         )
+        unchanged = came_from == "build" and state.awaiting_fix and head == state.review_head
+        state.same_head = state.same_head + 1 if unchanged else 0
         state.stage = role
         session.stage = role
         state.review_head = head
@@ -447,13 +486,23 @@ class Factory:
             summary=result.summary,
             findings=result.findings_path,
         )
-        if role == "review" and state.round >= self._settings.factory_max_rounds:
+        cap = self._settings.factory_max_rounds + state.extra_rounds
+        if state.same_head >= 1:
+            replies = builder_replies(session.git_dir, 900)
+            return self._escalate(
+                session,
+                state,
+                f"The builder declined a finding and pushed nothing, and the {HANDOFF_NAMES[role]} still "
+                f"raises it: {result.summary}. Builder's reply: {replies or '(none recorded)'}. "
+                f'Rule on it with factory.sh retry <issue> "<ruling>", or tell the builder to change it.',
+            )
+        if role == "review" and state.round >= cap:
             return self._escalate(
                 session,
                 state,
                 f"{state.round} review rounds and still finding things: {result.summary}",
             )
-        if state.cycles > self._settings.factory_max_rounds + 3:
+        if state.cycles > cap + 3:
             return self._escalate(
                 session,
                 state,
@@ -508,7 +557,9 @@ class Factory:
         status = status_of(self._pr_view(session))
         head = status.get("head") or state.review_head
         if role == "review":
-            prompt = reviewer_prompt(session, self._pr_url(session), head, state.round, "")
+            prompt = reviewer_prompt(
+                session, self._pr_url(session), head, state.round, "", state.rulings
+            )
         else:
             prompt = stage_prompt(role, session, self._pr_url(session), head)
         self._sessions.start_stage(

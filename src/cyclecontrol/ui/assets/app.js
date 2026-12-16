@@ -613,14 +613,22 @@
     const order = { build: 0, review: 2, intent: 3, blast: 4, security: 5, human: 6, escalated: 2 };
     const at = order[f.stage] ?? 0;
     const live = { build: s.phase === "ci" ? 1 : 0 }[f.stage] ?? at;
-    const label = (key, text) => key === "review" && f.round ? `${text} r${f.round}${f.stage === "review" || f.clean ? ` · ${f.clean}/${f.cleanNeeded} clean` : ""}` : text;
+    const sentBack = f.stage === "build" && f.awaitingFix;
+    const rounds = f.round ? `round ${f.round} of ${f.maxRounds}` : "";
+    const label = (key, text) => {
+      if (key === "build" && sentBack) return `↩ Build · fixing review r${f.round}`;
+      if (key === "review" && f.round) return `${text} r${f.round}${sentBack ? " ✗" : ""}${f.stage === "review" || f.clean ? ` · ${f.clean}/${f.cleanNeeded} clean` : ""}`;
+      return text;
+    };
     const cells = FACTORY_ROLES.map(([key, text], i) => {
-      const cls = i < live ? "d" : i === live ? (f.stage === "escalated" ? "bad" : "c") : "";
+      let cls = i < live ? "d" : i === live ? (f.stage === "escalated" ? "bad" : "c") : "";
+      if (key === "review" && sentBack) cls = "back";
       return `<div class="fs ${cls}"><i></i><span>${esc(label(key, text))}</span></div>`;
     }).join("");
     const line = factoryHandoff(f);
+    const counter = [rounds, f.round ? `${f.clean}/${f.cleanNeeded} clean in a row` : ""].filter(Boolean).join(" · ");
     box.hidden = false;
-    box.innerHTML = `<div class="fstrip">${cells}</div>${line ? `<div class="fline mono">${esc(line)}</div>` : ""}`;
+    box.innerHTML = `<div class="fstrip">${cells}</div>${sentBack ? `<div class="fback mono">↩ Sent back to the Builder: the Reviewer asked for changes in round ${f.round}</div>` : ""}<div class="fline mono">${[line, counter].filter(Boolean).map(esc).join(" · ")}</div>`;
   }
 
   function activityHtml(s) {

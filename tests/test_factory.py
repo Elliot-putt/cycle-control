@@ -396,6 +396,54 @@ def test_an_escalation_is_passed_to_the_chief_of_staff_and_retry_restarts_at_rev
     assert session.stage == "escalated"
     assert factory.retry(session, "flaky") == "retrying from review"
     state = read_state(session.git_dir)
-    assert (state.stage, state.round, state.clean, state.cycles) == ("build", 0, 0, 0)
+    assert (state.stage, state.round, state.clean, state.extra_rounds) == ("build", 1, 0, 5)
     assert session.stage == "build"
-    assert factory.tick() == ["SLM-1: review round 1 started"]
+    assert factory.tick() == ["SLM-1: review round 2 started"]
+
+
+def test_a_declined_finding_that_comes_back_on_an_unchanged_head_goes_to_the_chief_of_staff(
+    tmp_path,
+):
+    now = {"t": 1000.0}
+    view = {"v": pr()}
+    session = make(tmp_path)
+    sessions = FakeSessions([session])
+    heard = []
+    factory = Factory(
+        settings(),
+        sessions,
+        lambda s: view["v"],
+        lambda: now["t"],
+        on_escalate=lambda s, reason: heard.append(reason),
+    )
+    factory.tick()
+    write_result(session, "changes", 1500.0, "", "thin Action")
+    factory.tick()
+    handoff = session.git_dir / "spp-handoff"
+    handoff.mkdir()
+    (handoff / "notes-builder.md").write_text("Declined: the ticket says reuse the Action.\n")
+    now["t"] = 2000.0
+    assert factory.tick() == ["SLM-1: review round 2 started"]
+    assert "Declined: the ticket says reuse the Action." in sessions.calls[-1][4]
+    write_result(session, "changes", 2500.0, "", "thin Action again")
+    out = factory.tick()
+    assert out[0].startswith("SLM-1: escalated")
+    assert "declined a finding and pushed nothing" in heard[0]
+    assert "Declined: the ticket says reuse the Action." in heard[0]
+
+
+def test_a_retry_keeps_the_rounds_raises_the_cap_and_passes_the_ruling_to_the_reviewer(tmp_path):
+    view = {"v": pr()}
+    session, sessions, factory = build(tmp_path, view, factory_max_rounds=2)
+    factory.tick()
+    write_result(session, "changes", 2000.0, "", "x")
+    factory.tick()
+    assert factory.retry(session, "stuck", "Keep the Action; the ticket asks for it.") == (
+        "retrying from review"
+    )
+    state = read_state(session.git_dir)
+    assert (state.round, state.extra_rounds, state.same_head) == (1, 2, 0)
+    assert factory.view(session)["maxRounds"] == 4
+    assert factory.tick() == ["SLM-1: review round 2 started"]
+    assert "Keep the Action; the ticket asks for it." in sessions.calls[-1][4]
+    assert "do not raise these again" in sessions.calls[-1][4]
