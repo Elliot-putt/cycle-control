@@ -14,3 +14,9 @@ def no_real_docker(monkeypatch):
     monkeypatch.setattr(stackctl, "all_stacks", list)
     monkeypatch.setattr(stackctl, "stop_stack", lambda project: 0)
     monkeypatch.setattr(stackctl, "start_stack", lambda project: 0)
+
+
+@pytest.fixture(autouse=True)
+def isolated_nextup_log(monkeypatch, tmp_path):
+    """A test that builds the app must never write to the real Next up decision log."""
+    monkeypatch.setenv("NEXTUP_LOG_FILE", str(tmp_path / "nextup.jsonl"))
