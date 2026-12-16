@@ -406,10 +406,11 @@ a{color:inherit;text-decoration:none}
 .nx-list{display:flex;flex-direction:column;gap:12px}
 .nx-card{border:1px solid var(--nx-edge);padding:12px 14px;display:flex;flex-direction:column;gap:6px}
 .nx-card.first{border-color:var(--nx-line);background:var(--nx-card)}
-.nx-top{display:flex;gap:10px;align-items:center;min-width:0}
+.nx-top{display:flex;gap:10px;align-items:flex-start;min-width:0}
+.nx-top .nx-rank,.nx-top .id{flex:none;line-height:1.35}
 .nx-rank{font-size:12px;color:var(--nx)}
 .nx-top .id{font-size:12.5px;color:#93a2b1}
-.nx-top .t{font-size:14px;color:var(--fg)}
+.nx-top .t{font-size:14px;color:var(--fg);white-space:normal;overflow:visible;text-overflow:clip;line-height:1.35;overflow-wrap:anywhere}
 .nx-top a.t:hover{color:var(--nx)}
 .nx-why{font-size:12px;color:var(--muted);line-height:1.5}
 .nx-foot{display:flex;justify-content:space-between;align-items:center}
