@@ -553,3 +553,42 @@ def test_the_hand_over_posts_a_final_comment(tmp_path):
         "**Factory checks passed:** Review 2 clean rounds, Intent ✓, Blast radius ✓, Security ✓. "
         "Ready for human review."
     )
+
+
+def overrides_in(tmp_path):
+    path = tmp_path / "factory" / "overrides.jsonl"
+    return [json.loads(line) for line in path.read_text().splitlines()] if path.exists() else []
+
+
+def test_a_ruling_on_a_dispute_is_logged_as_an_override(tmp_path):
+    view = {"v": pr()}
+    session, _, factory = build(tmp_path, view, factory_dir=str(tmp_path / "factory"))
+    factory.tick()
+    write_result(session, "changes", 2000.0, "", "x")
+    factory.tick()
+    factory.retry(session, "flaky")
+    assert overrides_in(tmp_path) == []
+    factory.retry(session, "stuck", "Keep the Action.")
+    [entry] = overrides_in(tmp_path)
+    assert (entry["kind"], entry["ticket"], entry["decided"]) == (
+        "dispute_ruling",
+        "SLM-1",
+        "Keep the Action.",
+    )
+    assert entry["stage_said"] == "stuck"
+
+
+def test_approving_while_a_stage_is_open_is_logged_and_approving_after_hand_off_is_not(tmp_path):
+    view = {"v": pr()}
+    session, _, factory = build(tmp_path, view, factory_dir=str(tmp_path / "factory"))
+    factory.tick()
+    assert factory.note_early_approval(session) is True
+    [entry] = overrides_in(tmp_path)
+    assert entry["kind"] == "early_approval"
+    assert entry["who"] == "elliot"
+    assert entry["stage_said"].startswith("review:")
+    state = read_state(session.git_dir)
+    state.stage = "human"
+    write_state(session.git_dir, state)
+    assert factory.note_early_approval(session) is False
+    assert len(overrides_in(tmp_path)) == 1

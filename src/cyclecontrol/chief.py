@@ -20,6 +20,7 @@ from pathlib import Path
 from typing import Any
 
 from cyclecontrol.journal import note
+from cyclecontrol.overrides import record_override
 from cyclecontrol.pty import PtySession
 
 logger = logging.getLogger(__name__)
@@ -33,7 +34,8 @@ SENT_KEPT = 200
 START_PROMPT = (
     "You are the chief of staff for Elliot's software factory. Read your knowledge files now: "
     + ", ".join(f"{KNOWLEDGE_DIR}/{name}" for name in KNOWLEDGE_FILES)
-    + ". Re-read decisions.md and rules.md before answering anything. Items arrive here as single lines that "
+    + ". Also read ~/.claude/spp/learnings/chief-of-staff.md, and skim the last lines of "
+    "~/.cycle-control/factory/overrides.jsonl, where Elliot's overrides are logged. Re-read decisions.md and rules.md before answering anything. Items arrive here as single lines that "
     "point at a file; read the file, then answer. Wait for items; do nothing until one arrives."
 )
 
@@ -295,8 +297,17 @@ class ChiefOfStaff:
         return [q for key, q in asked.items() if key not in answered]
 
     def answer_question(self, question_id: str, answer: str) -> bool:
-        if not any(str(q.get("id")) == question_id for q in self.open_questions()):
+        asked = next((q for q in self.open_questions() if str(q.get("id")) == question_id), None)
+        if asked is None:
             return False
+        record_override(
+            self._settings,
+            "chief_question",
+            str(asked.get("issue", "")),
+            f"{asked.get('text', '')} (recommended: {asked.get('recommendation', '')})",
+            answer,
+            clock=self._clock,
+        )
         append_line(
             self.questions,
             {"type": "answered", "id": question_id, "at": self._clock(), "answer": answer},

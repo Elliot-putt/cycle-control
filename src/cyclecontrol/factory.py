@@ -15,6 +15,7 @@ from pathlib import Path
 from typing import Any
 
 from cyclecontrol.journal import note
+from cyclecontrol.overrides import record_override
 
 logger = logging.getLogger(__name__)
 
@@ -50,7 +51,9 @@ REVIEWER_PROMPT = (
     '  ~/.claude/spp/stage.sh done review pass "<one line summary>"            # nothing blocking or minor\n'
     "  ~/.claude/spp/stage.sh done review changes \"<one line summary>\" <<'EOF'   # findings follow\n"
     '  ~/.claude/spp/stage.sh done review escalate "<why>"                      # something only a person can judge\n'
-    "Then stop."
+    "Then stop.\n"
+    "Learnings: read ~/.claude/spp/learnings/reviewer.md first. If you learn something durable, add at most a "
+    'few short lines in total with `~/.claude/spp/learn.sh reviewer "<lesson>"`.'
 )
 
 PIPELINE = ("review", "intent", "blast", "security")
@@ -439,10 +442,35 @@ class Factory:
         if ruling:
             state.rulings.append(ruling)
         state.log("retry", reason=reason, ruling=ruling)
+        if ruling:
+            record_override(
+                self._settings,
+                "dispute_ruling",
+                session.issue.id,
+                reason or self._last_findings(state),
+                ruling,
+                who="chief-of-staff",
+                clock=self._clock,
+            )
         write_state(session.git_dir, state)
         self._sessions.persist_stage(session.issue.id, "build")
         self._sessions.flag_attention(session.issue.id, "")
         return "retrying from review"
+
+    def note_early_approval(self, session: Any) -> bool:
+        """Log an approval given while a stage still had findings open or the factory had stopped on one."""
+        state = read_state(session.git_dir)
+        if state.stage not in (*PIPELINE, "escalated"):
+            return False
+        said = state.reason or self._last_findings(state) or f"still in {state.stage}"
+        return record_override(
+            self._settings,
+            "early_approval",
+            session.issue.id,
+            f"{state.stage}: {said}",
+            "approved the PR before the factory finished",
+            clock=self._clock,
+        )
 
     def _step(self, session: Any, state: FactoryState | None = None) -> str:
         state = state or read_state(session.git_dir)
