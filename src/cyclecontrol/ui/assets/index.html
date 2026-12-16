@@ -24,7 +24,7 @@
   <div id="app" class="app" hidden>
     <aside class="rail">
       <div class="rail-h">
-        <div class="cycle"><b id="cycle-name">Cycle</b><span id="cycle-meta"></span><button class="ov-btn" id="ov-btn">Overview</button></div>
+        <div class="cycle"><b id="cycle-name">Cycle</b><span id="cycle-meta"></span><button class="ov-btn" id="home-btn">Chief<span id="home-badge" class="home-badge" hidden></span></button><button class="ov-btn" id="ov-btn">Overview</button></div>
         <div class="burn"><i id="burn"></i></div>
         <div class="agentview-row"><div class="seg" id="agentview"><button data-agentview="open">Open</button><button data-agentview="done">Done</button></div></div>
         <p id="error" class="err-text" hidden></p>
@@ -33,7 +33,20 @@
     </aside>
 
     <main class="main">
-      <div id="empty" class="empty">Start an issue, or select an agent to see what it needs.</div>
+      <section id="empty" class="home">
+        <div class="home-h"><b>Chief of staff</b><span id="home-status" class="mono"></span><button class="ghost" id="home-start" hidden>Start</button></div>
+        <div id="home-off" class="home-off" hidden>Start an issue, or select an agent to see what it needs.</div>
+        <div id="home-main" class="home-grid" hidden>
+          <div class="home-side">
+            <div id="home-questions"></div>
+            <div id="home-board"></div>
+          </div>
+          <div class="home-chat">
+            <div id="home-term" class="home-term"></div>
+            <form id="home-send-form" class="home-send"><input id="home-say" autocomplete="off" placeholder="Message the chief of staff"><button class="send" type="submit">Send</button></form>
+          </div>
+        </div>
+      </section>
       <section id="overview" class="overview" hidden>
         <div class="ov-bar"><b>Overview</b><span id="ov-count" class="mono"></span><span class="ov-hint mono">drag to pan · pinch or ctrl+scroll to zoom</span><button class="ghost" id="ov-fit">Fit</button></div>
         <div id="ov-canvas" class="ov-canvas"><div id="ov-world" class="ov-world"></div><div id="ov-empty" class="empty" hidden>No open sessions.</div></div>

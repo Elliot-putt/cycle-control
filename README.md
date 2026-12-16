@@ -55,6 +55,10 @@ Each builder is a full Claude Code process, so `MAX_LIVE_BUILDERS` (default 6) a
 - Two clean rounds in a row finish the review (`FACTORY_CLEAN_ROUNDS`); five rounds without that stop the ticket and flag it (`FACTORY_MAX_ROUNDS`). CI going red during a review drops the round and goes back to the builder.
 - Approve is locked until the factory hands over. The ticket panel shows a stage strip with each handoff.
 
+### Chief of staff
+
+With `FACTORY=true` the app also starts one long-lived `spp-chief-of-staff` session, which is the Chief button (top of the rail) and the page you land on when no ticket is selected. Any stage can ask it a question with `~/.claude/spp/ask.sh`, and the factory passes it its own escalations. It answers from `~/.claude/spp/chief-of-staff/` (`rules.md`, `decisions.md`, `notes.md`), and only brings you what it cannot settle: those questions show on the page with its recommendation and fire a Mac notification. Your answer goes back to it, which relays it and records the decision. Its messages and answers pass through `~/.cycle-control/factory/` (`inbox.jsonl`, `outbox.jsonl`, `questions.jsonl`). It can retry an escalated ticket from review or message a stage, and it can never merge, force push, skip security or approve.
+
 Tickets already running are not changed; only builders started after the flag is on join the factory.
 
 ## Next up

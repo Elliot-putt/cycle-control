@@ -218,27 +218,119 @@
   const markSeen = () => store.set("seenAt", Math.floor(Date.now() / 1000));
   document.addEventListener("visibilitychange", () => {
     if (document.hidden) markSeen();
-    else { awayFrom = store.get("seenAt", 0); renderJournal(true); }
+    else { awayFrom = store.get("seenAt", 0); }
   });
   window.addEventListener("pagehide", markSeen);
   setInterval(() => { if (!document.hidden) markSeen(); }, 60000);
 
-  let journalJson = "";
-  function renderJournal(force) {
-    const entries = (state && state.journal) || [];
-    const json = JSON.stringify([entries, selected, awayFrom]);
-    if (!force && json === journalJson) return;
-    journalJson = json;
-    const box = $("empty");
-    if (!entries.length) { box.innerHTML = "Start an issue, or select an agent to see what it needs."; box.classList.remove("journal"); return; }
-    const fresh = entries.filter((e) => e.at > awayFrom);
-    const older = entries.filter((e) => e.at <= awayFrom).slice(0, 40);
-    const row = (e) => `<div class="j-row${e.at > awayFrom ? " new" : ""}"><span class="j-at mono">${esc(whenText(e.at))}</span><span class="j-body">${e.issue ? `<a data-open="${esc(e.issue)}">${esc(e.title)}</a>` : esc(e.title)}${e.message ? `<span class="muted"> · ${esc(e.message)}</span>` : ""}</span></div>`;
-    box.classList.add("journal");
-    box.innerHTML = `<div class="j-h">While you were away<span class="n">${fresh.length}</span></div>` +
-      (fresh.length ? fresh.map(row).join("") : `<div class="none">Nothing happened since you last looked.</div>`) +
-      (older.length ? `<div class="j-h dim">Earlier</div>${older.map(row).join("")}` : "");
+  const STAGE_NAMES = { build: "Build", review: "Review", intent: "Intent", blast: "Blast radius", security: "Security", human: "Waiting for you", escalated: "Stopped" };
+  const homeDrafts = {};
+  let homeJson = "";
+  const homeTerm = { xterm: null, fit: null, ws: null };
+
+  function homeVisible() { return !!state && !session() && $("overview").hidden; }
+
+  function renderHome(force) {
+    const f = (state && state.factory) || { enabled: false };
+    const badge = $("home-badge");
+    const open = f.enabled ? (f.questions || []).length : 0;
+    badge.hidden = !open;
+    badge.textContent = open;
+    const json = JSON.stringify([f, selected]);
+    if (!force && json === homeJson) return;
+    homeJson = json;
+    $("home-off").hidden = f.enabled;
+    $("home-main").hidden = !f.enabled;
+    $("home-start").hidden = !(f.enabled && !f.alive);
+    $("home-status").textContent = !f.enabled ? "factory off" : f.alive ? "running" : "not running";
+    if (!f.enabled) {
+      $("home-off").innerHTML = `Start an issue, or select an agent to see what it needs.<br><span class="muted">The software factory is off. Set <code>FACTORY=true</code> in <code>.env</code> and restart to turn it on.</span>`;
+      return;
+    }
+    const q = f.questions || [];
+    const active = document.activeElement;
+    const typing = active && active.dataset && active.dataset.qdraft;
+    if (!(typing && !force)) {
+      $("home-questions").innerHTML = q.length
+        ? `<div class="hq-h">Waiting for you<span class="n">${q.length}</span></div>` + q.map((x) => `<div class="hq"><div class="hq-t mono">${esc(x.issue || "factory")} · ${esc(x.id)}</div><p>${esc(x.text)}</p>${x.recommendation ? `<p class="hq-rec"><b>Recommends:</b> ${esc(x.recommendation)}</p>` : ""}<textarea rows="2" data-qdraft="${esc(x.id)}" placeholder="Your answer">${esc(homeDrafts[x.id] || "")}</textarea><div class="actions">${x.recommendation ? `<button class="ghost" data-qaccept="${esc(x.id)}">Go with its recommendation</button>` : ""}<button class="send" data-qsend="${esc(x.id)}">Send answer</button></div></div>`).join("")
+        : `<div class="hq-h dim">Waiting for you</div><div class="none">Nothing. The chief of staff is handling it.</div>`;
+    }
+    const t = f.tickets || [];
+    const row = (x) => {
+      const h = x.lastHandoff;
+      const names = { build: "Builder", review: "Reviewer", intent: "Intent reviewer", blast: "Tripwire", security: "Security reviewer", human: "you" };
+      const line = x.stage === "escalated" ? x.reason : h && h.event === "handoff" ? `${names[h.frm] || h.frm} handed to ${names[h.to] || h.to}` : h && h.event === "ci-red" ? `CI failed during ${h.during}` : h && h.event === "head-moved" ? "branch moved, starting again" : h && h.event === "retry" ? "retried" : "";
+      const rounds = x.round ? ` · round ${x.round}${x.stage === "review" || x.clean ? ` · ${x.clean}/${x.cleanNeeded} clean` : ""}` : "";
+      return `<div class="hb-row ${x.stage === "escalated" ? "bad" : x.stage === "human" ? "ok" : ""}"><a data-open="${esc(x.id)}" class="mono">${esc(x.id)}</a><span class="hb-title">${esc(x.title)}</span><span class="hb-stage mono">${esc(STAGE_NAMES[x.stage] || x.stage)}${esc(rounds)}</span>${line ? `<span class="hb-line muted">${esc(line)}</span>` : ""}${x.stage === "escalated" ? `<button class="ghost" data-fretry="${esc(x.id)}">Retry from review</button>` : ""}</div>`;
+    };
+    $("home-board").innerHTML = `<div class="hq-h dim">In the factory<span class="n">${t.length}</span></div>` + (t.length ? t.map(row).join("") : `<div class="none">No factory tickets yet. Start one and it will show here.</div>`);
   }
+
+  function homeTerminalSync() {
+    const f = (state && state.factory) || {};
+    const want = homeVisible() && f.enabled && f.alive;
+    if (!want) {
+      if (homeTerm.ws) homeTerm.ws.close();
+      if (homeTerm.xterm) homeTerm.xterm.dispose();
+      homeTerm.ws = homeTerm.xterm = homeTerm.fit = null;
+      return;
+    }
+    if (homeTerm.xterm) { homeTerm.fit && homeTerm.fit.fit(); return; }
+    homeTerm.xterm = new window.Terminal({
+      cursorBlink: true, fontSize: 12,
+      fontFamily: '"JetBrains Mono", Menlo, monospace',
+      theme: { background: "#04070c", foreground: "#d9f3ff", cursor: "#3fd4ff", selectionBackground: "#3fd4ff44" },
+    });
+    homeTerm.fit = new window.FitAddon.FitAddon();
+    homeTerm.xterm.loadAddon(homeTerm.fit);
+    homeTerm.xterm.open($("home-term"));
+    const send = (msg) => homeTerm.ws && homeTerm.ws.readyState === 1 && homeTerm.ws.send(JSON.stringify(msg));
+    const proto = location.protocol === "https:" ? "wss" : "ws";
+    homeTerm.ws = new WebSocket(`${proto}://${location.host}/ws/chief`);
+    homeTerm.ws.binaryType = "arraybuffer";
+    homeTerm.ws.onopen = () => { homeTerm.fit.fit(); send({ type: "resize", rows: homeTerm.xterm.rows, cols: homeTerm.xterm.cols }); };
+    homeTerm.ws.onmessage = (e) => homeTerm.xterm.write(new Uint8Array(e.data));
+    homeTerm.xterm.onData((data) => send({ type: "input", data }));
+    homeTerm.xterm.onResize(({ rows, cols }) => send({ type: "resize", rows, cols }));
+  }
+
+  function goHome() {
+    if (window.cycleOverviewOff) window.cycleOverviewOff();
+    selected = null;
+    store.set("selected", "");
+    headJson = "";
+    railJson = "";
+    homeJson = "";
+    closeTerminal();
+    render();
+  }
+  window.addEventListener("resize", () => homeTerm.fit && homeTerm.fit.fit());
+  $("home-btn").addEventListener("click", goHome);
+  $("home-start").addEventListener("click", async () => { try { await api("/api/factory/chief/start", {}); } catch (e) { message = e.message; } });
+  $("home-send-form").addEventListener("submit", async (e) => {
+    e.preventDefault();
+    const text = $("home-say").value.trim();
+    if (!text) return;
+    try { await api("/api/factory/chief/send", { text }); $("home-say").value = ""; } catch (err) { message = err.message; render(); }
+  });
+  $("empty").addEventListener("input", (e) => { const id = e.target.dataset && e.target.dataset.qdraft; if (id) homeDrafts[id] = e.target.value; });
+  $("empty").addEventListener("click", async (e) => {
+    const t = e.target.closest("[data-qsend],[data-qaccept],[data-fretry]");
+    if (!t) return;
+    const q = ((state.factory || {}).questions || []);
+    try {
+      if (t.dataset.fretry) { await api(`/api/factory/${encodeURIComponent(t.dataset.fretry)}/retry`, {}); return; }
+      const id = t.dataset.qsend || t.dataset.qaccept;
+      const found = q.find((x) => x.id === id);
+      const answer = t.dataset.qaccept ? `Go with your recommendation: ${found ? found.recommendation : ""}` : (homeDrafts[id] || "").trim();
+      if (!answer) return;
+      const next = await api(`/api/factory/questions/${encodeURIComponent(id)}/answer`, { answer });
+      delete homeDrafts[id];
+      state.factory = next;
+      homeJson = "";
+      renderHome(true);
+    } catch (err) { message = err.message; render(); }
+  });
 
   function commentChip(s) {
     const c = s.comments;
@@ -712,7 +804,7 @@
     $("app").hidden = !state.configured;
     if (!state.configured) return;
     const s = session();
-    renderJournal(false);
+    renderHome(false);
     const justWaiting = s && outcomeOf(s) === "waiting" && !wasWaiting[s.id];
     state.sessions.forEach((x) => { wasWaiting[x.id] = outcomeOf(x) === "waiting"; });
 
@@ -721,6 +813,7 @@
     const head = JSON.stringify([s && [s.id, s.origin, s.title, s.phase, outcomeOf(s), s.prUrl, s.approved, s.attention, s.comments, s.factory, checking, confirming, [...approving], [...waking], tab], tab, selected]);
     if (head !== headJson) { headJson = head; renderHead(); }
     renderBody();
+    homeTerminalSync();
     renderNextUp();
     if (justWaiting && tab !== "terminal") $("say").focus();
   }
