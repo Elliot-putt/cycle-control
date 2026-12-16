@@ -50,6 +50,17 @@
     renderNextUp();
   }
 
+  async function setAutoPickup(enabled) {
+    try {
+      const view = await api("/api/nextup/auto", { enabled });
+      if (state) state.nextUp = view;
+    } catch (e) {
+      toast(`Auto-pickup: ${e.message}`, true);
+    }
+    nxJson = "";
+    renderNextUp();
+  }
+
   async function askNextUp(force) {
     try {
       const view = await api("/api/nextup/refresh", { force });
@@ -95,6 +106,9 @@
     $("nx-tab").setAttribute("aria-expanded", String(nextUpOpen));
     $("nx-tab").setAttribute("aria-label", nextUpOpen ? "Close next up drawer" : "Open next up drawer");
     $("nx-tab-label").textContent = n.count ? `Next up · ${n.count}` : "Next up";
+    const auto = n.autoPickup || { enabled: false, reserve: 2, slotsFree: 0 };
+    $("nx-auto").checked = auto.enabled;
+    $("nx-auto-note").textContent = `keeps ${auto.reserve} ${auto.reserve === 1 ? "slot" : "slots"} free for you`;
     const busy = n.status === "running";
     $("nx-refresh").disabled = busy;
     $("nx-refresh").textContent = busy ? "Reading…" : "Refresh";
@@ -897,7 +911,7 @@
   }
 
   document.addEventListener("click", async (e) => {
-    const t = e.target.closest("[data-open],[data-start],[data-resume],[data-startready],[data-toggle],[data-cancelq],[data-filter],[data-agentview],[data-startas],[data-tab],[data-key],[data-opt],[data-approve],[data-changes],[data-resolved],[data-comments],[data-checknow],[data-postreply],[data-dismiss],[data-wake],[data-answer],[data-gowith],[data-terminal],[data-nuke],[data-nukego],[data-nukeclose],[data-nukeretry],[data-nukedismiss],[data-nxstart],#nx-tab,#nx-refresh,#m-stop,#m-nuke,#send,summary");
+    const t = e.target.closest("[data-open],[data-start],[data-resume],[data-startready],[data-toggle],[data-cancelq],[data-filter],[data-agentview],[data-startas],[data-tab],[data-key],[data-opt],[data-approve],[data-changes],[data-resolved],[data-comments],[data-checknow],[data-postreply],[data-dismiss],[data-wake],[data-answer],[data-gowith],[data-terminal],[data-nuke],[data-nukego],[data-nukeclose],[data-nukeretry],[data-nukedismiss],[data-nxstart],#nx-tab,#nx-refresh,#nx-auto,#m-stop,#m-nuke,#send,summary");
     if (!t) return;
     const d = t.dataset;
     if (t.tagName === "SUMMARY") {
@@ -908,6 +922,7 @@
     if (d.nxstart) return startNextUp(d.nxstart);
     if (t.id === "nx-tab") return setNextUpOpen(!nextUpOpen);
     if (t.id === "nx-refresh") return askNextUp(true);
+    if (t.id === "nx-auto") return setAutoPickup(t.checked);
     if (d.nukeretry) { toasted.delete(d.nukeretry); return nukeAsk(d.nukeretry); }
     if (d.nukedismiss) { state = await api(`/api/nukes/${encodeURIComponent(d.nukedismiss)}/dismiss`, {}); railJson = ""; return render(); }
     if (d.nuke) return nukeAsk(d.nuke);

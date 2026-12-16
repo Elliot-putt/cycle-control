@@ -361,7 +361,7 @@ class NextUp:
         self._clock = clock
         self._record = record
         self._known_active: set[str] | None = None
-        self._chosen: set[str] = set()
+        self._chosen: dict[str, str] = {}
         self._lock = threading.Lock()
         self._running = False
         self._error = ""
@@ -406,21 +406,35 @@ class NextUp:
         self._launch()
         return True
 
-    def choose(self, issue_id: str) -> int | None:
-        """Record that a ticket was started from a pick in the drawer, and return the rank it had."""
+    def ranked(self) -> list[tuple[Issue, str, int]]:
+        """The picks, best first, as (ticket, reason, rank); empty unless the ranking is fresh and settled."""
+        now = self._clock()
+        with self._lock:
+            if self._running or self._error or not self._generated_at:
+                return []
+            if now - self._generated_at >= self._ttl:
+                return []
+            return [
+                (self._issues[i], reason, rank)
+                for rank, (i, reason) in enumerate(self._picks, 1)
+                if i in self._issues
+            ]
+
+    def choose(self, issue_id: str, via: str = "drawer") -> int | None:
+        """Record that a ticket was started from a pick, and return the rank it had."""
         with self._lock:
             order = [i for i, _ in self._picks]
-            self._chosen.add(issue_id)
+            self._chosen[issue_id] = via
         rank = order.index(issue_id) + 1 if issue_id in order else None
         self._record(
-            {"type": "chosen", "id": issue_id, "pickRank": rank, "picks": order, "via": "drawer"}
+            {"type": "chosen", "id": issue_id, "pickRank": rank, "picks": order, "via": via}
         )
         return rank
 
     def unchoose(self, issue_id: str) -> None:
         """The start that was recorded as chosen did not happen."""
         with self._lock:
-            self._chosen.discard(issue_id)
+            self._chosen.pop(issue_id, None)
         self._record({"type": "chose-failed", "id": issue_id})
 
     def _note_started(self, taken: set[str]) -> None:
@@ -432,8 +446,9 @@ class NextUp:
             order = [i for i, _ in self._picks]
             picks = list(order)
             titles = {i: issue.title for i, issue in self._issues.items()}
-            via = {i: "drawer" if i in self._chosen else "elsewhere" for i in taken - known}
-            self._chosen -= taken
+            via = {i: self._chosen.get(i, "elsewhere") for i in taken - known}
+            for ident in taken:
+                self._chosen.pop(ident, None)
         for ident in sorted(taken - known):
             rank = order.index(ident) + 1 if ident in order else None
             self._record(

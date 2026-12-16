@@ -175,6 +175,10 @@ class MemoryWatchdog:
         self._notified_at = 0.0
         self._notified_set: frozenset[str] = frozenset()
 
+    def low(self) -> bool:
+        """Whether memory is short right now, for anything that wants to hold off starting more work."""
+        return self._probe().low
+
     def check(self, now: float | None = None) -> list[StopCandidate]:
         now = time.time() if now is None else now
         reading = self._probe()
