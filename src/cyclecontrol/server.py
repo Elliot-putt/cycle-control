@@ -20,6 +20,7 @@ from pathlib import Path
 import httpx
 from aiohttp import WSMsgType, web
 
+from cyclecontrol.autopickup import AutoPickup
 from cyclecontrol.board import DEMO_CANDIDATES, Board
 from cyclecontrol.comments import CommentStore, merge_label_for
 from cyclecontrol.commentwatch import QUEUE_POLL_SECONDS, CommentWatcher
@@ -235,8 +236,52 @@ class App:
         )
         self.nuker = Nuker(settings, self.sessions, self.board, store)
         self.memory = MemoryWatchdog(self.sessions, notify)
+        self.auto_pickup = AutoPickup(
+            enabled=self._auto_pickup_enabled,
+            max_builders=lambda: settings.max_builders,
+            reserve=lambda: settings.auto_pickup_reserve,
+            used=lambda: len(self.sessions.counted()),
+            slot_free=self.sessions.slot_free,
+            ranked=self.nextup.ranked,
+            taken=self._active_ids,
+            memory_low=self.memory.low,
+            startable=lambda issue: settings.team_for(issue.team) is not None,
+            start=self._auto_start,
+            notify=note,
+        )
         self.journal = ThrottledJournal(settings.journal_path)
         install(self.journal)
+
+    def _auto_pickup_enabled(self) -> bool:
+        stored = self._read_prefs().get("autoPickup")
+        return stored if isinstance(stored, bool) else self.settings.auto_pickup
+
+    def _nextup_view(self) -> dict:
+        return {**self.nextup.view(), "autoPickup": self.auto_pickup.view()}
+
+    def _auto_start(self, issue, reason: str) -> bool:
+        """Start a builder on a pick through the same path as the Start button, in auto mode."""
+        self.board.adopt(issue)
+        self.comments.forget_prs(issue.id, issue)
+        try:
+            outcome = self.sessions.request_start(
+                issue, "auto", flags={"origin": "suggested", "auto": True}
+            )
+        except (
+            NotYoursError,
+            UnmappedTeamError,
+            BuilderLockedError,
+            WorktreeError,
+            OSError,
+        ) as failure:
+            logger.warning("Auto-pickup could not start %s: %s", issue.id, failure)
+            return False
+        if outcome != "started":
+            return False
+        self.nextup.choose(issue.id, via="auto")
+        self.board.mark_in_progress(issue.id)
+        self.nextup.tick()
+        return True
 
     def _ask_product_manager(self, prompt: str) -> str:
         if self.settings.demo:
@@ -353,7 +398,7 @@ class App:
             "queueErrors": self.sessions.errors,
             "nukes": self.nuker.view(),
             "journal": self.journal.recent(),
-            "nextUp": self.nextup.view(),
+            "nextUp": self._nextup_view(),
             "assets": assets_version(),
             **({"webhooks": self.webhooks.view()} if self.webhooks is not None else {}),
         }
@@ -507,7 +552,22 @@ class App:
     async def post_nextup_refresh(self, request: web.Request) -> web.Response:
         body = await request.json() if request.can_read_body else {}
         self.nextup.refresh(force=bool(body.get("force")))
-        return web.json_response(self.nextup.view())
+        return web.json_response(self._nextup_view())
+
+    async def post_nextup_auto(self, request: web.Request) -> web.Response:
+        body = await request.json()
+        if not isinstance(body.get("enabled"), bool):
+            return web.json_response({"error": "enabled must be true or false."}, status=400)
+        prefs = self._read_prefs()
+        prefs["autoPickup"] = body["enabled"]
+        self._prefs_path.parent.mkdir(parents=True, exist_ok=True)
+        tmp = self._prefs_path.with_suffix(".tmp")
+        tmp.write_text(json.dumps(prefs))
+        tmp.replace(self._prefs_path)
+        note(
+            "Auto-pickup " + ("on" if body["enabled"] else "off"), "Switched in the Next up panel."
+        )
+        return web.json_response(self._nextup_view())
 
     async def post_nextup_start(self, request: web.Request) -> web.Response:
         """Start a builder on a Next up pick, assigning the ticket to you first when nobody holds it."""
@@ -1013,6 +1073,7 @@ class App:
                 logger.info("Forgot finished builder %s", issue_id)
             await asyncio.to_thread(self.sessions.drain)
             await asyncio.to_thread(self.sessions.release_dead)
+            await asyncio.to_thread(self.auto_pickup.step)
             self.awake.update(len(self.sessions.counted()))
             if self.webhooks is not None:
                 await asyncio.to_thread(self.webhooks.check)
@@ -1124,6 +1185,7 @@ class App:
                 web.post("/api/start", self.post_start),
                 web.post("/api/nextup/refresh", self.post_nextup_refresh),
                 web.post("/api/nextup/start", self.post_nextup_start),
+                web.post("/api/nextup/auto", self.post_nextup_auto),
                 web.post("/api/sessions/{issue_id}/stop", self.post_stop),
                 web.post("/api/sessions/{issue_id}/wake", self.post_wake),
                 web.get("/api/sessions/{issue_id}/nuke-preview", self.get_nuke_preview),

@@ -57,6 +57,8 @@ class Settings(BaseSettings):
     state_file: str = "~/.cycle-control/sessions.json"
     teams_file: str = str(ROOT / "teams.json")
     max_builders: int = 3
+    auto_pickup: bool = True
+    auto_pickup_reserve: int = 2
     max_live_builders: int = 6
     max_review_builders: int = 8
     park_after_seconds: int = 900
