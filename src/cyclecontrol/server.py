@@ -32,6 +32,7 @@ from cyclecontrol.github import (
     GithubError,
     PullRequest,
     add_label,
+    comment_on_pr,
     find_open_pr,
     find_prs_by_issue,
     get_pr,
@@ -239,11 +240,21 @@ class App:
         self.nuker = Nuker(settings, self.sessions, self.board, store)
         self.chief = ChiefOfStaff(settings, self.sessions, notifier=notify)
         self.factory = Factory(
-            settings, self.sessions, self.comments.view, on_escalate=self._escalate_to_chief
+            settings,
+            self.sessions,
+            self.comments.view,
+            on_escalate=self._escalate_to_chief,
+            post_comment=self._post_factory_comment,
         )
         self.memory = MemoryWatchdog(self.sessions, notify)
         self.journal = ThrottledJournal(settings.journal_path)
         install(self.journal)
+
+    def _post_factory_comment(self, session, pr_url: str, body: str) -> None:
+        match = re.search(r"github\.com/([^/]+/[^/]+)/pull/(\d+)", pr_url)
+        if match is None:
+            raise ValueError(f"not a PR url: {pr_url}")
+        comment_on_pr(match.group(1), int(match.group(2)), body)
 
     def _escalate_to_chief(self, session, reason: str) -> None:
         if self.chief.alive():

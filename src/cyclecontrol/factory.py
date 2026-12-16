@@ -26,6 +26,10 @@ FAILED_CI = ("FAILURE", "ERROR")
 VERDICTS = ("pass", "changes", "escalate")
 HISTORY_KEPT = 40
 MAX_REVIEWER_RESTARTS = 2
+MAX_COMMENT_TRIES = 3
+COMMENT_TITLES = 3
+COMMENT_TITLE_CHARS = 80
+POSTED_KEPT = 60
 
 BUILDER_NOTE = (
     "\n\nFactory mode: a separate reviewer session reviews your PR once CI is green, so do not run your own "
@@ -125,6 +129,8 @@ class FactoryState:
     rulings: list[str] = field(default_factory=list)
     reason: str = ""
     history: list[dict[str, Any]] = field(default_factory=list)
+    pending_comments: list[dict[str, Any]] = field(default_factory=list)
+    posted_comments: list[str] = field(default_factory=list)
 
     def log(self, event: str, **detail: Any) -> None:
         self.history.append({"at": time.time(), "event": event, **detail})
@@ -192,6 +198,57 @@ def builder_replies(git_dir: Path, limit: int = 2500) -> str:
         return (git_dir / HANDOFF_DIR / "notes-builder.md").read_text()[-limit:].strip()
     except OSError:
         return ""
+
+
+def finding_lines(text: str) -> list[str]:
+    """The `blocking:` and `minor:` lines of a findings file, bullets stripped."""
+    lines = []
+    for raw in text.splitlines():
+        line = raw.strip().lstrip("-*0123456789.) ").strip()
+        if line.lower().startswith(("blocking:", "minor:")):
+            lines.append(line)
+    return lines
+
+
+def short_title(line: str) -> str:
+    body = (
+        line.split(":", 1)[1].strip() if line.lower().startswith(("blocking:", "minor:")) else line
+    )
+    body = " ".join(body.split())
+    return body if len(body) <= COMMENT_TITLE_CHARS else body[: COMMENT_TITLE_CHARS - 1] + "…"
+
+
+def round_comment(rnd: int, label: str, findings: str, replies: str) -> str:
+    """One short PR comment for a review round the builder has since fixed."""
+    lines = finding_lines(findings)
+    blocking = sum(1 for line in lines if line.lower().startswith("blocking:"))
+    minor = len(lines) - blocking
+    count = f"{len(lines)} finding{'s' if len(lines) != 1 else ''}"
+    parts = [f"{blocking} blocking"] if blocking else []
+    if minor:
+        parts.append(f"{minor} minor")
+    detail = f" ({', '.join(parts)})" if parts else ""
+    out = [f"**Review round {rnd} ({label}): changes requested** — {count}{detail}."]
+    titles = [short_title(line) for line in lines[:COMMENT_TITLES]]
+    if titles:
+        more = len(lines) - len(titles)
+        out.append(
+            f"Builder fixed: {'; '.join(titles)}" + (f"; and {more} more." if more > 0 else ".")
+        )
+    else:
+        out.append("Builder pushed a fix.")
+    disputed = [short_title(line) for line in replies.splitlines() if line.strip()]
+    if disputed:
+        out.append(f"Disputed: {'; '.join(disputed[:COMMENT_TITLES])}.")
+    return "\n".join(out)
+
+
+def handover_comment(state: FactoryState) -> str:
+    passed = {e.get("event") for e in state.history if e.get("verdict") == "pass"}
+    parts = [f"Review {state.clean} clean round{'s' if state.clean != 1 else ''}"]
+    for role, name in (("intent", "Intent"), ("blast", "Blast radius"), ("security", "Security")):
+        parts.append(f"{name} ✓" if role in passed else f"{name} -")
+    return f"**Factory checks passed:** {', '.join(parts)}. Ready for human review."
 
 
 def reviewer_prompt(
@@ -272,12 +329,14 @@ class Factory:
         pr_view: Callable[[Any], dict[str, Any]],
         clock: Callable[[], float] = time.time,
         on_escalate: Callable[[Any, str], None] | None = None,
+        post_comment: Callable[[Any, str, str], None] | None = None,
     ) -> None:
         self._settings = settings
         self._sessions = sessions
         self._pr_view = pr_view
         self._clock = clock
         self._on_escalate = on_escalate
+        self._post_comment = post_comment
 
     def tick(self) -> list[str]:
         acted: list[str] = []
@@ -288,10 +347,63 @@ class Factory:
                 action = self._step(session)
             except Exception:
                 logger.exception("Factory step failed for %s", session.issue.id)
-                continue
+                action = ""
+            self._flush_comments(session)
             if action:
                 acted.append(f"{session.issue.id}: {action}")
         return acted
+
+    def _queue_comment(self, state: FactoryState, key: str, body: str) -> None:
+        if self._post_comment is None:
+            return
+        if key in state.posted_comments or any(c["key"] == key for c in state.pending_comments):
+            return
+        state.pending_comments.append({"key": key, "body": body, "tries": 0})
+
+    def _flush_comments(self, session: Any) -> None:
+        """Post queued PR comments. A failure is logged and retried next tick, a few times, then dropped."""
+        if self._post_comment is None:
+            return
+        try:
+            state = read_state(session.git_dir)
+            if not state.pending_comments:
+                return
+            pr = self._pr_url(session)
+            kept = []
+            for item in state.pending_comments:
+                try:
+                    if not pr:
+                        raise RuntimeError("no PR url")
+                    self._post_comment(session, pr, item["body"])
+                except Exception:
+                    item["tries"] = int(item.get("tries", 0)) + 1
+                    logger.exception(
+                        "Factory PR comment %s failed for %s", item["key"], session.issue.id
+                    )
+                    if item["tries"] < MAX_COMMENT_TRIES:
+                        kept.append(item)
+                        continue
+                    state.log("comment-dropped", key=item["key"])
+                state.posted_comments.append(item["key"])
+            state.pending_comments = kept
+            del state.posted_comments[:-POSTED_KEPT]
+            write_state(session.git_dir, state)
+        except Exception:
+            logger.exception("Factory comment flush failed for %s", session.issue.id)
+
+    def _fix_comment(self, session: Any, state: FactoryState) -> None:
+        for entry in reversed(state.history):
+            if entry.get("event") in PIPELINE and entry.get("verdict") == "changes":
+                role = str(entry["event"])
+                rnd = int(entry.get("round") or 0)
+                body = round_comment(
+                    rnd,
+                    HANDOFF_NAMES[role],
+                    read_findings(str(entry.get("findings") or "")),
+                    builder_replies(session.git_dir, 900),
+                )
+                self._queue_comment(state, f"fix-{role}-{rnd}-{state.cycles}", body)
+                return
 
     def view(self, session: Any) -> dict[str, Any]:
         if not session.factory:
@@ -392,6 +504,8 @@ class Factory:
             session.issue.id, role, self._agent(role), prompt, disallowed=EDIT_TOOLS
         )
         unchanged = came_from == "build" and state.awaiting_fix and head == state.review_head
+        if came_from == "build" and state.awaiting_fix and not unchanged:
+            self._fix_comment(session, state)
         state.same_head = state.same_head + 1 if unchanged else 0
         state.stage = role
         session.stage = role
@@ -443,6 +557,7 @@ class Factory:
         state.stage = "human"
         session.stage = "human"
         state.log("handoff", frm=came_from, to="human")
+        self._queue_comment(state, "handover", handover_comment(state))
         write_state(session.git_dir, state)
         self._sessions.persist_stage(session.issue.id, "human")
         note(f"{session.issue.id}: ready for you", why)
