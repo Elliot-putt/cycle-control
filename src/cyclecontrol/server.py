@@ -836,6 +836,8 @@ class App:
             return web.json_response({"error": str(failure)}, status=502)
         session.approved = True
         self.sessions.save()
+        if session.factory:
+            await asyncio.to_thread(self.factory.note_early_approval, session)
         if self.comments.ticket_edited(session):
             note(
                 f"{session.issue.id} was approved but its ticket changed since the builder last read it",

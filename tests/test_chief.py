@@ -176,3 +176,29 @@ def test_a_partial_last_line_is_not_read_until_it_is_finished(tmp_path):
 def test_one_line_flattens_newlines():
     assert one_line("a\n  b\n\nc") == "a b c"
     assert chief_module.AGENT == "spp-chief-of-staff"
+
+
+def test_answering_a_question_logs_an_override(tmp_path):
+    bot, _ = make(tmp_path)
+    bot.ensure_running()
+    append_line(
+        bot.questions,
+        {
+            "type": "question",
+            "id": "q-1",
+            "issue": "SLM-1",
+            "text": "Accept?",
+            "recommendation": "No",
+        },
+    )
+    assert bot.answer_question("q-1", "Yes, accept it") is True
+    assert bot.answer_question("q-1", "again") is False
+    path = bot.dir / "overrides.jsonl"
+    [entry] = [json.loads(line) for line in path.read_text().splitlines()]
+    assert (entry["kind"], entry["ticket"], entry["decided"], entry["at"]) == (
+        "chief_question",
+        "SLM-1",
+        "Yes, accept it",
+        1000.0,
+    )
+    assert "Accept?" in entry["stage_said"]
