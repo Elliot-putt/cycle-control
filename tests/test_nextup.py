@@ -350,3 +350,18 @@ def test_starts_are_logged_with_the_pick_rank_and_fed_back_as_recent_decisions(t
 def test_the_agent_is_shown_every_eligible_ticket_not_a_window_of_them():
     pool = pool_of([issue(f"SLM-{n}", in_cycle=False, labels=("Tech Debt",)) for n in range(1, 61)])
     assert len(pool.context["candidates"]) == 60
+
+
+def test_a_sub_issue_under_someone_elses_umbrella_is_held_even_when_unassigned_and_in_the_cycle():
+    theirs = issue("SLM-1", parent_id="SLM-9", parent_assignee="Ed Chadwick", parent_mine=False)
+    mine = issue("SLM-2", parent_id="SLM-8", parent_assignee="Elliot Putt", parent_mine=True)
+    nobody = issue("SLM-3", parent_id="SLM-7")
+    pool = pool_of([theirs, mine, nobody])
+    assert ids(pool) == ["SLM-2", "SLM-3"]
+    assert dict(pool.held) == {"SLM-1": "Ed's umbrella SLM-9"}
+
+
+def test_parent_context_comes_from_the_fetched_ticket_when_the_parent_is_not_on_the_board():
+    child = issue("SLM-1", parent_id="SLM-9", parent_title="Trades", parent_started=True)
+    candidate = pool_of([child]).context["candidates"][0]
+    assert candidate["parentTitle"] == "Trades" and candidate["parentInProgress"] is True

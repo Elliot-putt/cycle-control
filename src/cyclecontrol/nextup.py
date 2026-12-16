@@ -71,7 +71,11 @@ def source_label(issue: Issue, debt_label: str) -> str:
 
 
 def not_ready(issue: Issue) -> str:
-    """Why a ticket that is open and unblocked in Linear is still not ready to hand to a builder, or empty."""
+    """Why a ticket that is open and unblocked in Linear is still not ready to hand to a builder, or empty.
+
+    A sub-issue under someone else's umbrella is theirs to build, whether or not it has an assignee of its own."""
+    if issue.parent_assignee and not issue.parent_mine:
+        return f"{issue.parent_assignee.split()[0]}'s umbrella {issue.parent_id}"
     if "blocked" in issue.status.lower():
         return "marked Blocked in Linear"
     for label in issue.labels:
@@ -106,8 +110,8 @@ def candidate_view(
         "dueDate": issue.due_date,
         "assignee": "me" if issue.is_mine else "unassigned",
         "parent": issue.parent_id,
-        "parentTitle": parent.title if parent else "",
-        "parentInProgress": bool(parent and parent.is_started),
+        "parentTitle": parent.title if parent else issue.parent_title,
+        "parentInProgress": bool(parent.is_started if parent else issue.parent_started),
         "unblocks": unblocks.get(issue.id, []),
         "description": " ".join(issue.description.split())[:DESCRIPTION_CHARS],
     }

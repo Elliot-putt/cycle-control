@@ -40,6 +40,10 @@ class Issue:
     estimate: float = 0
     due_date: str = ""
     cycle_number: int = 0
+    parent_title: str = ""
+    parent_started: bool = False
+    parent_assignee: str = ""
+    parent_mine: bool = False
 
     @property
     def team(self) -> str:

@@ -64,7 +64,7 @@ CANDIDATE_FIELDS = """
 fragment CandidateFields on Issue {
   identifier title url branchName priority createdAt description updatedAt estimate dueDate
   team { key }
-  parent { identifier }
+  parent { identifier title state { type } assignee { id name } }
   children(first: 1) { nodes { identifier } }
   state { name type }
   assignee { id name }
@@ -297,6 +297,9 @@ def _issue(node: dict[str, Any], in_cycle: bool, mine_ids: set[str]) -> Issue:
         estimate=float(node.get("estimate") or 0),
         due_date=node.get("dueDate") or "",
         cycle_number=int((node.get("cycle") or {}).get("number") or 0),
+        parent_title=(node.get("parent") or {}).get("title") or "",
+        parent_started=((node.get("parent") or {}).get("state") or {}).get("type") == "started",
+        parent_assignee=(((node.get("parent") or {}).get("assignee")) or {}).get("name", ""),
     )
 
 
@@ -379,8 +382,11 @@ class LinearClient:
         for key, in_cycle in (("cycle", True), ("debt", False)):
             for raw in data[key]["nodes"]:
                 issue = _issue(raw, in_cycle, set())
+                parent_owner = ((raw.get("parent") or {}).get("assignee")) or {}
                 issue = replace(
-                    issue, is_mine=bool(raw.get("assignee") and raw["assignee"]["id"] == me)
+                    issue,
+                    is_mine=bool(raw.get("assignee") and raw["assignee"]["id"] == me),
+                    parent_mine=parent_owner.get("id") == me,
                 )
                 if not issue.is_cancelled:
                     found.setdefault(issue.id, issue)
