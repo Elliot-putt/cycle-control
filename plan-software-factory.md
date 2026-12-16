@@ -48,7 +48,15 @@ Cycle Control watches CI for the PR head at every stage, through `circleci.py` a
 While a CI fix is in flight, the interrupted stage is paused and marked "waiting on CI fix" on the strip. The feed shows the handoff ("CI failed in lint-js, handed to Builder") and the way back. Any push changes the head, so after a CI fix the pipeline resumes at Review: earlier verdicts apply to the old diff. If CI goes red while a reviewer, intent, blast or security session is running, that session is ended and its round is not counted. Nothing moves to the human stage with a red or running check.
 
 ### Review loop
+**Decided:** the reviewer is read-only. It never edits, commits or pushes; its tools are limited to reading, `gh` reads and the kit's `stage.sh`. Only the builder changes code.
+
 Round counter in the stage record. A round is clean when the reviewer reports zero blocking and zero minor findings. Two consecutive clean rounds end the stage (the loop the self-assessment flow already runs, moved out of the builder). The existing `selfassess.py` marker comment on the PR is posted by Cycle Control from the final round record.
+
+Each round with findings:
+1. The reviewer writes its findings file and ends with verdict `changes`.
+2. Cycle Control resumes the builder with the file. Trivial findings (formatting, unused imports) are batched into the same resume, never one resume per nit.
+3. The builder fixes and pushes, or disputes a finding with a reason in its reply.
+4. CI must be green on the new head, then the next review round starts. The reviewer rules on any dispute in that round. A dispute still open after round 2 goes to the chief of staff.
 
 ### Chief of staff
 The chief of staff is the **chief of staff**: one long-lived `claude --agent spp-chief-of-staff` session, started with the app, tied to no ticket or worktree. It is the single point of contact for Elliot and an advisor to every other agent.
@@ -91,7 +99,6 @@ Behind `FACTORY=true` (default off). With it off, behaviour is unchanged. Per ti
 5. Trim `spp-builder.md` once the reviewer loop lives outside it.
 
 ## Open questions
-- Who fixes review findings: the builder session resumed (planned), or the reviewer applying fixes itself. Planned option keeps the reviewer read-only.
 - Does Tripwire need to read other repos' open PRs through `gh` only, or also Linear for tickets not yet in PR? Planned: both, read-only.
 - Review round cap of 5 before escalating, and 2 clean rounds to finish: right numbers?
 - Should the security stage run before intent? Planned order puts it last so cheap checks fail first.
