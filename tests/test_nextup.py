@@ -9,9 +9,11 @@ from cyclecontrol.nextup import (
     NextUp,
     NextUpError,
     Pool,
+    append_log,
     build_pool,
     not_ready,
     parse_reply,
+    recent_decisions,
     skill_text,
     source_label,
     with_skill,
@@ -132,7 +134,7 @@ def test_source_label_names_the_cycle():
 
 
 def test_parse_reply_keeps_real_candidates_once_and_caps_picks():
-    pool = pool_of([issue(f"SLM-{n}") for n in range(1, 7)])
+    pool = pool_of([issue(f"SLM-{n}") for n in range(1, 9)])
     reply = "Here you go:\n" + json.dumps(
         {
             "summary": "s",
@@ -143,14 +145,16 @@ def test_parse_reply_keeps_real_candidates_once_and_caps_picks():
                 {"id": "slm-3", "reason": "b"},
                 {"id": "SLM-4", "reason": "c"},
                 {"id": "SLM-5", "reason": "d"},
+                {"id": "SLM-6", "reason": "e"},
+                {"id": "SLM-7", "reason": "f"},
             ],
-            "passedOver": [{"id": "SLM-2", "reason": "x"}, {"id": "SLM-6", "reason": "too big"}],
+            "passedOver": [{"id": "SLM-2", "reason": "x"}, {"id": "SLM-8", "reason": "too big"}],
         }
     )
     summary, picks, passed = parse_reply(reply, pool)
     assert summary == "s"
-    assert [p for p, _ in picks] == ["SLM-2", "SLM-3", "SLM-4"]
-    assert passed == [("SLM-6", "too big")]
+    assert [p for p, _ in picks] == ["SLM-2", "SLM-3", "SLM-4", "SLM-5", "SLM-6"]
+    assert passed == [("SLM-8", "too big")]
 
 
 @pytest.mark.parametrize("reply", ["no json here", "{bad json}", "[1, 2]"])
@@ -292,3 +296,52 @@ def test_tick_does_not_retry_straight_after_a_failure_and_goes_stale_on_the_cloc
     now[0] += 1801
     assert nextup._running is False
     assert nextup.tick() is True
+
+
+def test_pool_tells_the_agent_which_active_umbrella_a_ticket_belongs_to():
+    parent = issue("SLM-50", title="Cert Mapping", status_type="started", has_children=True)
+    child = issue("SLM-51", parent_id="SLM-50")
+    pool = pool_of([child], board=[parent])
+    candidate = pool.context["candidates"][0]
+    assert candidate["parentTitle"] == "Cert Mapping"
+    assert candidate["parentInProgress"] is True
+
+
+def test_with_skill_appends_learnings_only_when_there_are_some(tmp_path):
+    skill = tmp_path / "SKILL.md"
+    skill.write_text("---\nname: n\n---\nRules.")
+    learned = tmp_path / "learnings.md"
+    assert "Learnings" not in with_skill("{}", skill, learned)
+    learned.write_text("- Rule: pick siblings.")
+    prompt = with_skill("{}", skill, learned)
+    assert "Learnings from Elliot" in prompt and "pick siblings" in prompt
+    assert prompt.index("Rules.") < prompt.index("pick siblings") < prompt.index("{}")
+
+
+def test_starts_are_logged_with_the_pick_rank_and_fed_back_as_recent_decisions(tmp_path):
+    log = tmp_path / "nextup.jsonl"
+    pool = pool_of([issue("SLM-1"), issue("SLM-2"), issue("SLM-3")])
+    taken: set[str] = set()
+    reply = json.dumps({"picks": [{"id": "SLM-1", "reason": "a"}, {"id": "SLM-2", "reason": "b"}]})
+    nextup = NextUp(
+        1800,
+        lambda: pool,
+        lambda prompt: reply,
+        lambda: set(taken),
+        lambda i: {"id": i.id},
+        record=lambda event: append_log(log, event),
+    )
+    run_and_wait(nextup, nextup.tick)
+    taken.add("SLM-2")
+    run_and_wait(nextup, nextup.tick)
+    taken.add("SLM-3")
+    run_and_wait(nextup, nextup.tick)
+    events = [json.loads(line) for line in log.read_text().splitlines()]
+    assert [e["type"] for e in events].count("ranked") >= 2
+    started = [e for e in events if e["type"] == "started"]
+    assert [(e["id"], e["pickRank"]) for e in started] == [("SLM-2", 2), ("SLM-3", None)]
+    assert started[0]["title"] == "Title SLM-2"
+    decisions = recent_decisions(log)
+    assert decisions[0]["started"] == "SLM-2" and decisions[0]["wasPickRank"] == 2
+    assert decisions[1]["wasPickRank"] is None
+    assert recent_decisions(tmp_path / "missing.jsonl") == []

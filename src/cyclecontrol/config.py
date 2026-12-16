@@ -83,6 +83,7 @@ class Settings(BaseSettings):
     nextup_label: str = "Tech Debt"
     nextup_model: str = "sonnet"
     nextup_ttl_seconds: int = 1800
+    nextup_log_file: str = "~/.cycle-control/nextup.jsonl"
     demo: bool = False
 
     model_config = {"env_file": str(ENV_PATH), "extra": "ignore"}
@@ -98,6 +99,10 @@ class Settings(BaseSettings):
     @property
     def log_path(self) -> Path:
         return Path(self.log_file).expanduser()
+
+    @property
+    def nextup_log_path(self) -> Path:
+        return Path(self.nextup_log_file).expanduser()
 
     @property
     def comments_path(self) -> Path:

@@ -44,8 +44,10 @@ from cyclecontrol.models import DISCARDED
 from cyclecontrol.nextup import (
     NextUp,
     Pool,
+    append_log,
     build_pool,
     demo_ask,
+    recent_decisions,
     run_agent,
     source_label,
     with_skill,
@@ -229,6 +231,7 @@ class App:
             self._ask_product_manager,
             self._active_ids,
             self._pick_view,
+            record=lambda event: append_log(settings.nextup_log_path, event),
         )
         self.nuker = Nuker(settings, self.sessions, self.board, store)
         self.memory = MemoryWatchdog(self.sessions, notify)
@@ -576,6 +579,7 @@ class App:
             capacity=capacity,
             debt_label=settings.nextup_label,
             today=date.today(),
+            history=recent_decisions(settings.nextup_log_path),
         )
 
     def _active_ids(self) -> set[str]:

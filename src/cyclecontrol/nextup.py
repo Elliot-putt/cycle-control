@@ -27,7 +27,7 @@ logger = logging.getLogger(__name__)
 AGENT = "spp-product-manager"
 AGENT_TIMEOUT_SECONDS = 240
 MAX_CANDIDATES = 30
-MAX_PICKS = 3
+MAX_PICKS = 5
 MAX_PASSED = 4
 HELD_FROM_CODE = 3
 DESCRIPTION_CHARS = 400
@@ -91,7 +91,10 @@ def rank_key(issue: Issue, debt_label: str, unblocks: dict[str, list[str]]) -> t
     )
 
 
-def candidate_view(issue: Issue, debt_label: str, unblocks: dict[str, list[str]]) -> dict:
+def candidate_view(
+    issue: Issue, debt_label: str, unblocks: dict[str, list[str]], parents: dict[str, Issue]
+) -> dict:
+    parent = parents.get(issue.parent_id)
     return {
         "id": issue.id,
         "title": issue.title,
@@ -103,6 +106,8 @@ def candidate_view(issue: Issue, debt_label: str, unblocks: dict[str, list[str]]
         "dueDate": issue.due_date,
         "assignee": "me" if issue.is_mine else "unassigned",
         "parent": issue.parent_id,
+        "parentTitle": parent.title if parent else "",
+        "parentInProgress": bool(parent and parent.is_started),
         "unblocks": unblocks.get(issue.id, []),
         "description": " ".join(issue.description.split())[:DESCRIPTION_CHARS],
     }
@@ -120,6 +125,7 @@ def build_pool(
     capacity: dict,
     debt_label: str,
     today: date,
+    history: list[dict] | None = None,
 ) -> Pool:
     """Merge the Linear candidates with the tickets already on the board, and split them into those the agent may
     pick and those held back."""
@@ -150,16 +156,18 @@ def build_pool(
                 held.append((issue.id, reason))
             continue
         eligible.append(issue)
+    parents = {i.id: i for i in [*board, *merged.values()]}
     eligible.sort(key=lambda i: rank_key(i, debt_label, unblocks))
     chosen = tuple(eligible[:MAX_CANDIDATES])
     context = {
         "today": today.isoformat(),
         "cycle": {"number": cycle.number, "daysLeft": cycle.days_left} if cycle else None,
         "capacity": capacity,
+        "recentDecisions": history or [],
         "running": [
             {k: r.get(k, "") for k in ("id", "title", "phase", "outcome")} for r in running
         ],
-        "candidates": [candidate_view(i, debt_label, unblocks) for i in chosen],
+        "candidates": [candidate_view(i, debt_label, unblocks, parents) for i in chosen],
     }
     return Pool(chosen, tuple(held[:HELD_FROM_CODE]), context)
 
@@ -178,8 +186,67 @@ def skill_text(path: Path = SKILL_PATH) -> str:
     return raw.strip()
 
 
-def with_skill(context_json: str, path: Path = SKILL_PATH) -> str:
-    return f"{skill_text(path)}\n\nHere is the input JSON. Reply with the output JSON only.\n\n{context_json}"
+LEARNINGS_PATH = Path("~/.claude/spp/next-up-learnings.md")
+
+
+def learnings_text(path: Path = LEARNINGS_PATH) -> str:
+    """Elliot's corrections to past picks, or an empty string when there are none yet."""
+    try:
+        return path.expanduser().read_text().strip()
+    except OSError:
+        return ""
+
+
+def with_skill(
+    context_json: str, path: Path = SKILL_PATH, learnings_path: Path = LEARNINGS_PATH
+) -> str:
+    learned = learnings_text(learnings_path)
+    lessons = (
+        f"\n\n# Learnings from Elliot's corrections\n\nThese override the rules above where they conflict.\n\n{learned}"
+        if learned
+        else ""
+    )
+    return f"{skill_text(path)}{lessons}\n\nHere is the input JSON. Reply with the output JSON only.\n\n{context_json}"
+
+
+HISTORY_EVENTS = 12
+
+
+def recent_decisions(path: Path, limit: int = HISTORY_EVENTS) -> list[dict]:
+    """What Elliot most recently started: which ticket, whether it was one of the picks and at which rank, and the
+    picks that were on offer. This is how the ranking learns what he takes and what he leaves."""
+    try:
+        lines = path.expanduser().read_text().splitlines()
+    except OSError:
+        return []
+    found: list[dict] = []
+    for line in reversed(lines):
+        try:
+            event = json.loads(line)
+        except ValueError:
+            continue
+        if isinstance(event, dict) and event.get("type") == "started":
+            found.append(
+                {
+                    "started": event.get("id", ""),
+                    "title": event.get("title", ""),
+                    "wasPickRank": event.get("pickRank"),
+                    "offered": event.get("picks", []),
+                }
+            )
+            if len(found) >= limit:
+                break
+    return list(reversed(found))
+
+
+def append_log(path: Path, event: dict) -> None:
+    """One line per decision in the log the picks are later judged against: what was ranked and what Elliot did."""
+    try:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        with path.open("a") as handle:
+            handle.write(json.dumps({"at": time.time(), **event}) + "\n")
+    except OSError as failure:
+        logger.warning("Could not write the Next up log: %s", failure)
 
 
 def agent_argv(claude_bin: str, model: str) -> list[str]:
@@ -280,6 +347,7 @@ class NextUp:
         active_ids: Callable[[], set[str]],
         describe: Callable[[Issue], dict],
         clock: Callable[[], float] = time.time,
+        record: Callable[[dict], None] = lambda event: None,
     ) -> None:
         self._ttl = ttl_seconds
         self._gather = gather
@@ -287,6 +355,8 @@ class NextUp:
         self._active_ids = active_ids
         self._describe = describe
         self._clock = clock
+        self._record = record
+        self._known_active: set[str] | None = None
         self._lock = threading.Lock()
         self._running = False
         self._error = ""
@@ -318,6 +388,7 @@ class NextUp:
         """Re-rank when a ranking is due: there is none yet, one of its picks has since been started, or it has
         gone stale. Checking costs nothing; only a due ranking runs the agent. Never more than one at a time."""
         taken = self._active_ids()
+        self._note_started(taken)
         now = self._clock()
         with self._lock:
             if self._running or now - self._failed_at < RETRY_AFTER_ERROR_SECONDS:
@@ -329,6 +400,27 @@ class NextUp:
             self._running = True
         self._launch()
         return True
+
+    def _note_started(self, taken: set[str]) -> None:
+        """Log each ticket that has just started and whether it was one of the picks, and at which rank."""
+        with self._lock:
+            known, self._known_active = self._known_active, set(taken)
+            if known is None:
+                return
+            order = [i for i, _ in self._picks]
+            picks = list(order)
+            titles = {i: issue.title for i, issue in self._issues.items()}
+        for ident in sorted(taken - known):
+            rank = order.index(ident) + 1 if ident in order else None
+            self._record(
+                {
+                    "type": "started",
+                    "id": ident,
+                    "title": titles.get(ident, ""),
+                    "pickRank": rank,
+                    "picks": picks,
+                }
+            )
 
     def _launch(self) -> None:
         threading.Thread(target=self.run_once, name="nextup", daemon=True).start()
@@ -350,6 +442,15 @@ class NextUp:
                 self._passed = (held + passed)[:MAX_PASSED]
                 self._generated_at = self._clock()
                 self._error = ""
+            self._record(
+                {
+                    "type": "ranked",
+                    "candidates": len(pool.candidates),
+                    "capacity": pool.context["capacity"],
+                    "picks": [{"id": i, "reason": r} for i, r in picks],
+                    "passedOver": [{"id": i, "reason": r} for i, r in passed],
+                }
+            )
         except (NextUpError, LinearError, httpx.HTTPError, OSError) as failure:
             logger.warning("Next up failed: %s", failure)
             self._fail(str(failure) or failure.__class__.__name__)
