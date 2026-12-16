@@ -84,7 +84,8 @@
     $("nx-refresh").textContent = busy ? "Reading…" : "Refresh";
     const note = $("nx-note");
     note.className = `nx-note mono${n.error ? " err" : busy ? " busy" : ""}`;
-    note.textContent = busy ? (n.generatedAt ? "Claude is picking again…" : "Claude is reading your tickets…") : n.error ? n.error : n.generatedAt ? `${n.summary ? n.summary + " · " : ""}updated ${ago(n.generatedAt)}` : "Ask Claude what to pick up next.";
+    note.textContent = busy ? (n.generatedAt ? "Claude is picking again…" : "Claude is reading your tickets…") : n.error ? n.error : n.generatedAt ? `Updated ${ago(n.generatedAt)}` : "Ask Claude what to pick up next.";
+    note.title = n.summary || "";
     $("nx-list").innerHTML = n.picks.length ? n.picks.map(nextUpCard).join("") : (!busy && n.generatedAt && !n.error ? `<div class="none">Nothing is ready to start.</div>` : "");
     const passed = $("nx-passed");
     passed.hidden = !n.passedOver.length;
