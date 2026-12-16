@@ -33,10 +33,19 @@ Tripwire name: other candidates were Cartographer and Shockwave. Tripwire fits b
 - A stage ends by running `stage.sh done <pass|changes|escalate> "<summary>"` (kit script, same pattern as `phase.sh`). It writes `spp-stage-<role>.json` and a handoff note `spp-handoff/<n>-<from>-to-<to>.md` in the git dir: what was done, what to look at, open doubts.
 - Cycle Control watches for the stage file (the way it watches `spp-phase.json`), ends the finished session, then starts the next stage with a prompt built from the handoff note, the ticket and the PR. The next agent never needs the previous chat.
 - `changes` resumes the builder with `--resume <builder session id>` and the findings file, as review comments do today (`commentwatch.py` already has this path).
-- Gate between stages: Cycle Control, not the agent, checks the pre-conditions (PR open before review, CI green before review, no unresolved review threads before intent).
+- Gate between stages: Cycle Control, not the agent, checks the pre-conditions (PR open before review, CI green on the current head before every stage, no unresolved review threads before intent).
 
-### CI wait
-Reuse `circleci.py` and `github.py` PR status. Stage 2 is a poll, not a session. Failures use the existing CI-fix nudge to the builder, then the pipeline waits again.
+### CI watch (runs the whole time, not just stage 2)
+Cycle Control watches CI for the PR head at every stage, through `circleci.py` and `github.py`. Stage 2 is only the first wait. A red check at any point, including after a review round pushes a fix, is flagged and handed to the right agent:
+
+| Failure | Goes to | How |
+|---|---|---|
+| Infra (network, checkout, restore; the `INFRA_SIGNS` list) | nobody | Cycle Control re-runs the failed jobs, no agent woken |
+| Lint, tests, types, build from the branch's code | Builder | Builder resumed with the failing job, log tail and head sha |
+| Failure the builder cannot own (pipeline config, secrets, another repo's change) | Overseer | Escalation with the evidence |
+| Same check still red after 3 builder attempts | Overseer, then Elliot if it cannot unblock | Escalation |
+
+While a CI fix is in flight, the interrupted stage is paused and marked "waiting on CI fix" on the strip. The feed shows the handoff ("CI failed in lint-js, handed to Builder") and the way back. Any push changes the head, so after a CI fix the pipeline resumes at Review: earlier verdicts apply to the old diff. If CI goes red while a reviewer, intent, blast or security session is running, that session is ended and its round is not counted. Nothing moves to the human stage with a red or running check.
 
 ### Review loop
 Round counter in the stage record. A round is clean when the reviewer reports zero blocking and zero minor findings. Two consecutive clean rounds end the stage (the loop the self-assessment flow already runs, moved out of the builder). The existing `selfassess.py` marker comment on the PR is posted by Cycle Control from the final round record.
