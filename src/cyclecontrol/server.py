@@ -239,6 +239,8 @@ class App:
             record=lambda event: append_log(settings.nextup_log_path, event),
         )
         self.nuker = Nuker(settings, self.sessions, self.board, store)
+        self._tidying = False
+        self._tidied: set[str] = set()
         self.chief = ChiefOfStaff(settings, self.sessions, notifier=notify)
         self.factory = Factory(
             settings,
@@ -315,6 +317,39 @@ class App:
             "questions": questions,
             "tickets": tickets,
         }
+
+    def _tidy_one_merged(self) -> None:
+        """Start tearing down one finished ticket's worktree in the background; one at a time, each tried once a run."""
+        if self._tidying or self.settings.demo:
+            return
+        for session in self.sessions.all():
+            issue_id = session.issue.id
+            if not session.finished or issue_id in self._tidied or session.pty.is_alive():
+                continue
+            team = self.settings.team_for(session.issue.team)
+            if team is None or not team.worktree_path(issue_id).exists():
+                self._tidied.add(issue_id)
+                continue
+            self._tidied.add(issue_id)
+            self._tidying = True
+            threading.Thread(
+                target=self._tidy_job, args=(session.issue,), daemon=True, name=f"tidy-{issue_id}"
+            ).start()
+            return
+
+    def _tidy_job(self, issue) -> None:
+        try:
+            result = self.nuker.tidy_merged(issue)
+            logger.info("Tidied %s: %s", issue.id, result)
+            if result.startswith("containers down"):
+                note(
+                    f"{issue.id} cleaned up",
+                    "Merged: containers down, worktree directory and branch removed.",
+                )
+        except Exception:
+            logger.exception("Could not tidy %s", issue.id)
+        finally:
+            self._tidying = False
 
     def _auto_pickup_enabled(self) -> bool:
         stored = self._read_prefs().get("autoPickup")
@@ -1222,6 +1257,7 @@ class App:
             await asyncio.to_thread(self.sessions.drain)
             await asyncio.to_thread(self.sessions.release_dead)
             await asyncio.to_thread(self.auto_pickup.step)
+            self._tidy_one_merged()
             self.awake.update(len(self.sessions.counted()))
             if self.webhooks is not None:
                 await asyncio.to_thread(self.webhooks.check)

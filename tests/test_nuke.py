@@ -239,3 +239,34 @@ def test_a_failed_step_is_kept_in_the_view_until_dismissed(tmp_path, monkeypatch
     assert view["ok"] is False and view["failed"] == [{"step": "linear", "detail": "linear down"}]
     nuker.dismiss("PP-1035")
     assert "PP-1035" not in nuker.view()
+
+
+def test_tidy_merged_removes_containers_directory_and_branch_for_a_merged_pr(tmp_path, monkeypatch):
+    pr = PrState(7, "https://x/pull/7", "feature/pp-1035", "MERGED", "develop", "abc")
+    nuker, _, _, _, runner, closed, unassigned = make(tmp_path, monkeypatch, pr)
+    worktree = linked_worktree(tmp_path)
+    runner.on_remove = lambda: (worktree / ".git").unlink() or worktree.rmdir()
+    result = nuker.tidy_merged(issue())
+    assert result == "containers down, directory and branch removed"
+    assert not worktree.exists()
+    assert [c[0][:2] for c in runner.calls if c[0][0] == "just"] == [
+        ["just", "worktree-down"],
+        ["just", "worktree-remove"],
+    ]
+    assert closed == [] and unassigned == []
+    assert ["git", "branch", "-D", "feature/pp-1035"] in [c[0] for c in runner.calls]
+
+
+def test_tidy_merged_keeps_the_directory_when_the_pr_is_not_merged_or_has_edits(
+    tmp_path, monkeypatch
+):
+    open_pr = PrState(7, "https://x/pull/7", "feature/pp-1035", "OPEN", "develop", "abc")
+    nuker, _, _, _, runner, *_ = make(tmp_path, monkeypatch, open_pr)
+    worktree = linked_worktree(tmp_path)
+    assert nuker.tidy_merged(issue()) == "PR not merged, kept"
+    assert worktree.exists() and not runner.calls
+    merged = PrState(7, "https://x/pull/7", "feature/pp-1035", "MERGED", "develop", "abc")
+    nuker, _, _, _, runner, *_ = make(tmp_path, monkeypatch, merged)
+    runner.status = " M app/Thing.php\n"
+    assert nuker.tidy_merged(issue()) == "uncommitted changes, kept"
+    assert worktree.exists() and all(c[0][0] != "just" for c in runner.calls)

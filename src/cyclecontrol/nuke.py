@@ -315,6 +315,49 @@ class Nuker:
         )
         return StepResult("worktree", True, "; ".join(notes))
 
+    def tidy_merged(self, issue: Issue) -> str:
+        """Tear down a merged ticket's containers, worktree directory and local branch. Returns what happened.
+
+        Only when GitHub says the PR is merged and the working tree has nothing uncommitted. Never closes the PR,
+        unassigns, or forgets the row.
+        """
+        team = self._settings.team_for(issue.team)
+        if self._settings.demo or team is None or not team.worktree_path(issue.id).exists():
+            return "nothing to tidy"
+        path = verified_worktree(team, issue)
+        pr = self._find_pr(team.github_repo, issue.branch)
+        if pr is None or pr.state != "MERGED":
+            return "PR not merged, kept"
+        status = self._git(path, "status", "--porcelain")
+        if status.returncode != 0 or status.stdout.strip():
+            return "uncommitted changes, kept"
+        session = self._sessions.get(issue.id)
+        if session is not None and session.pty.is_alive():
+            return "a session is still running, kept"
+        self._run(
+            ["just", "worktree-down"],
+            cwd=str(path),
+            check=False,
+            capture_output=True,
+            text=True,
+            timeout=300,
+        )
+        self._run(
+            ["just", "worktree-remove", issue.branch],
+            cwd=str(team.repo_path),
+            check=False,
+            capture_output=True,
+            text=True,
+            timeout=600,
+        )
+        if path.exists():
+            forced = self._git(team.repo_path, "worktree", "remove", "--force", str(path))
+            if forced.returncode != 0:
+                return f"could not remove the directory: {forced.stderr.strip()[-120:]}"
+        self._git(team.repo_path, "worktree", "prune")
+        self._git(team.repo_path, "branch", "-D", issue.branch)
+        return "containers down, directory and branch removed"
+
     def _forget(self, issue: Issue) -> str:
         self._board.forget(issue.id)
         return "row removed"
