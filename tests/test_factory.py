@@ -447,3 +447,109 @@ def test_a_retry_keeps_the_rounds_raises_the_cap_and_passes_the_ruling_to_the_re
     assert factory.tick() == ["SLM-1: review round 2 started"]
     assert "Keep the Action; the ticket asks for it." in sessions.calls[-1][4]
     assert "do not raise these again" in sessions.calls[-1][4]
+
+
+def commenting(tmp_path, view, fail=0):
+    posted = []
+    left = {"fail": fail}
+
+    def post(session, pr_url, body):
+        if left["fail"] > 0:
+            left["fail"] -= 1
+            raise RuntimeError("gh down")
+        posted.append((pr_url, body))
+
+    session = make(tmp_path)
+    sessions = FakeSessions([session])
+    factory = Factory(settings(), sessions, lambda s: view["v"], lambda: 1000.0, post_comment=post)
+    return session, factory, posted
+
+
+def fix_round(session, factory, view, tmp_path):
+    factory.tick()
+    findings = tmp_path / "f.md"
+    findings.write_text(
+        "blocking: a.php:1 missing auth check\nminor: b.php:2 rename x\n- minor: c.php:3 typo\n"
+    )
+    write_result(session, "changes", 2000.0, str(findings), "three")
+    factory.tick()
+    (session.git_dir / "spp-handoff").mkdir()
+    (session.git_dir / "spp-handoff" / "notes-builder.md").write_text("rename x is fine as it is\n")
+    view["v"] = pr(head="def7654321")
+    factory.tick()
+
+
+def test_a_fix_landing_posts_one_short_comment_once(tmp_path):
+    view = {"v": pr()}
+    session, factory, posted = commenting(tmp_path, view)
+    fix_round(session, factory, view, tmp_path)
+    assert len(posted) == 1
+    url, body = posted[0]
+    assert url.endswith("pull/9")
+    assert "Review round 1 (Reviewer): changes requested" in body
+    assert "3 findings (1 blocking, 2 minor)" in body
+    assert "missing auth check" in body and "Disputed: rename x is fine" in body
+    assert len(body.splitlines()) <= 8
+    factory.tick()
+    factory.tick()
+    assert len(posted) == 1
+    state = read_state(session.git_dir)
+    assert state.pending_comments == [] and len(state.posted_comments) == 1
+
+
+def test_a_failed_post_is_retried_next_tick_and_never_breaks_the_tick(tmp_path):
+    view = {"v": pr()}
+    session, factory, posted = commenting(tmp_path, view, fail=1)
+    fix_round(session, factory, view, tmp_path)
+    assert posted == []
+    assert len(read_state(session.git_dir).pending_comments) == 1
+    factory.tick()
+    assert len(posted) == 1
+    factory.tick()
+    assert len(posted) == 1
+
+
+def test_a_post_that_keeps_failing_is_dropped_after_a_few_tries(tmp_path):
+    view = {"v": pr()}
+    session, factory, posted = commenting(tmp_path, view, fail=99)
+    fix_round(session, factory, view, tmp_path)
+    for _ in range(5):
+        factory.tick()
+    state = read_state(session.git_dir)
+    assert posted == [] and state.pending_comments == []
+    assert len(state.posted_comments) == 1
+
+
+def test_a_restart_does_not_post_the_same_round_twice(tmp_path):
+    view = {"v": pr()}
+    session, factory, posted = commenting(tmp_path, view)
+    fix_round(session, factory, view, tmp_path)
+    again = Factory(
+        settings(),
+        FakeSessions([session]),
+        lambda s: view["v"],
+        lambda: 1000.0,
+        post_comment=lambda s, u, b: posted.append((u, b)),
+    )
+    state = read_state(session.git_dir)
+    again._fix_comment(session, state)
+    again._flush_comments(session)
+    assert len(posted) == 1
+
+
+def test_the_hand_over_posts_a_final_comment(tmp_path):
+    view = {"v": pr()}
+    session, factory, posted = commenting(tmp_path, view)
+    clean_review(session, factory, view)
+    write_result(session, "pass", 4000.0, role="intent")
+    factory.tick()
+    write_result(session, "pass", 5000.0, role="blast")
+    factory.tick()
+    write_result(session, "pass", 6000.0, role="security")
+    factory.tick()
+    factory.tick()
+    assert len(posted) == 1
+    assert posted[0][1] == (
+        "**Factory checks passed:** Review 2 clean rounds, Intent ✓, Blast radius ✓, Security ✓. "
+        "Ready for human review."
+    )
