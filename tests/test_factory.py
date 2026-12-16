@@ -350,8 +350,8 @@ def test_state_round_trips(tmp_path):
 def test_stage_argv_turns_edit_tools_off():
     argv = stage_argv(Settings(linear_api_key="x"), "spp-reviewer", "go", EDIT_TOOLS)
     assert argv[:3] == ["claude", "--agent", "spp-reviewer"]
-    assert argv[argv.index("--disallowedTools") + 1] == "Edit,Write,MultiEdit,NotebookEdit"
-    assert argv[-1] == "go"
+    assert argv[-2:] == ["--disallowedTools", "Edit,Write,MultiEdit,NotebookEdit"]
+    assert argv[argv.index("go") + 1] == "--disallowedTools"
 
 
 def test_factory_flags_persist():

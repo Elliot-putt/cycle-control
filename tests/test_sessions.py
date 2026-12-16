@@ -1164,7 +1164,7 @@ def test_a_stage_session_replaces_the_builder_and_the_builder_resumes_its_own_co
 
     assert session.stage == "review" and session.builder_session_id == "builder-convo"
     assert started[0][:3] == ["claude", "--agent", "spp-reviewer"]
-    assert "--disallowedTools" in started[0] and started[0][-1] == "review it"
+    assert started[0][-3:] == ["review it", "--disallowedTools", "Edit,Write"]
 
     transcripts.append(tmp_path / "reviewer-convo.jsonl")
     manager.end_stage("PP-5")
@@ -1178,3 +1178,12 @@ def test_a_stage_session_replaces_the_builder_and_the_builder_resumes_its_own_co
     manager.wake("PP-5", "fix these", ignore_cap=True)
     assert resumed[0]["resume_id"] == "builder-convo" and resumed[0]["prompt"] == "fix these"
     assert resumed[0]["flags"]["factory"] is True
+
+
+def test_a_factory_ticket_in_a_review_stage_is_restored_asleep_not_resumed_as_a_builder(tmp_path):
+    manager = SessionManager(settings_for(tmp_path))
+    found = issue("PP-5")
+    entry = {"issue": asdict(found), "factory": True, "stage": "review"}
+    assert manager._restore_kind(entry, found) == "sleep"
+    entry["stage"] = "build"
+    assert manager._restore_kind(entry, found) in ("resume", "sleep")

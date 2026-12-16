@@ -208,9 +208,9 @@ def stage_argv(
         argv.append("--dangerously-skip-permissions")
     if settings.claude_model:
         argv += ["--model", settings.claude_model]
+    argv.append(prompt)
     if disallowed:
         argv += ["--disallowedTools", ",".join(disallowed)]
-    argv.append(prompt)
     return argv
 
 
@@ -1108,6 +1108,8 @@ class SessionManager:
         if self._settings.resume_all_on_launch:
             return "resume"
         if entry.get("asleep") or entry.get("waiting"):
+            return "sleep"
+        if entry.get("factory") and entry.get("stage") in ("review", "intent", "blast", "security"):
             return "sleep"
         worktree = self._team(issue).worktree_path(issue.id)
         phase = read_progress(self._git_dir_or_default(worktree)).phase
