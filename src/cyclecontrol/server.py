@@ -1033,7 +1033,13 @@ class App:
             while True:
                 await ws.send_bytes(await queue.get())
 
+        async def follow() -> None:
+            while pty_of() is session.pty:
+                await asyncio.sleep(1)
+            await ws.close()
+
         pump_task = asyncio.create_task(pump())
+        follow_task = asyncio.create_task(follow())
         try:
             async for message in ws:
                 if message.type != WSMsgType.TEXT:
@@ -1045,6 +1051,7 @@ class App:
                     session.pty.resize(int(payload["rows"]), int(payload["cols"]))
         finally:
             pump_task.cancel()
+            follow_task.cancel()
             session.pty.detach(reader)
         return ws
 

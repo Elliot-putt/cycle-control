@@ -777,6 +777,8 @@
     const proto = location.protocol === "https:" ? "wss" : "ws";
     term.ws = new WebSocket(`${proto}://${location.host}/ws/terminal/${encodeURIComponent(id)}`);
     term.ws.binaryType = "arraybuffer";
+    const mine = term.ws;
+    mine.onclose = () => setTimeout(() => { if (term.ws === mine && term.id === id) openTerminal(id); }, 1000);
     term.ws.onopen = () => { term.fit.fit(); send({ type: "resize", rows: term.xterm.rows, cols: term.xterm.cols }); };
     term.ws.onmessage = (e) => term.xterm.write(new Uint8Array(e.data));
     term.xterm.onData((data) => send({ type: "input", data }));
