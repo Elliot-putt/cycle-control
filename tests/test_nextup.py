@@ -115,7 +115,7 @@ def test_pool_context_carries_cycle_and_capacity_and_trims_descriptions():
     assert pool.context["cycle"] == {"number": 13, "daysLeft": 2}
     assert pool.context["capacity"] == {"slotsFree": 5}
     assert pool.context["today"] == "2026-12-16"
-    assert len(pool.context["candidates"][0]["description"]) <= 400
+    assert len(pool.context["candidates"][0]["description"]) <= 300
 
 
 def test_not_ready_reads_status_and_labels():
@@ -345,3 +345,8 @@ def test_starts_are_logged_with_the_pick_rank_and_fed_back_as_recent_decisions(t
     assert decisions[0]["started"] == "SLM-2" and decisions[0]["wasPickRank"] == 2
     assert decisions[1]["wasPickRank"] is None
     assert recent_decisions(tmp_path / "missing.jsonl") == []
+
+
+def test_the_agent_is_shown_every_eligible_ticket_not_a_window_of_them():
+    pool = pool_of([issue(f"SLM-{n}", in_cycle=False, labels=("Tech Debt",)) for n in range(1, 61)])
+    assert len(pool.context["candidates"]) == 60

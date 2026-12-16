@@ -26,11 +26,11 @@ logger = logging.getLogger(__name__)
 
 AGENT = "spp-product-manager"
 AGENT_TIMEOUT_SECONDS = 240
-MAX_CANDIDATES = 30
+MAX_CANDIDATES = 100
 MAX_PICKS = 5
 MAX_PASSED = 4
 HELD_FROM_CODE = 3
-DESCRIPTION_CHARS = 400
+DESCRIPTION_CHARS = 300
 REASON_CHARS = 110
 STARTABLE_TYPES = ("unstarted", "backlog")
 NOT_READY_LABELS = {"needs design": "waiting on design", "refinement needed": "needs refinement"}
