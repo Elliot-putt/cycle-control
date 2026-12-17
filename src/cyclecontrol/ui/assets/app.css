@@ -286,7 +286,6 @@ a{color:inherit;text-decoration:none}
 .home-side{display:flex;flex-direction:column;gap:6px;overflow:auto;min-height:0}
 .home-chat{display:flex;flex-direction:column;gap:8px;min-height:0}
 .home-term{flex:1;min-height:200px;background:#04070c;border:1px solid var(--line);padding:6px}
-.home-send{display:flex;gap:8px}.home-send input{flex:1;background:var(--raise);border:1px solid var(--line);color:var(--fg);padding:8px 10px;font:12px var(--mono)}
 .hq-h{font:600 11px var(--display);letter-spacing:.26em;text-transform:uppercase;color:var(--amber);padding:6px 0;display:flex;gap:10px;align-items:center}.hq-h.dim{color:var(--faint)}.hq-h .n{font:11px var(--mono);letter-spacing:0;color:var(--muted)}
 .hq{border:1px solid rgba(255,179,71,.4);padding:10px 12px;display:flex;flex-direction:column;gap:6px;margin-bottom:8px}.hq p{margin:0}.hq-t{color:var(--faint);font-size:11px}.hq-rec{color:var(--muted)}
 .hq textarea{background:var(--raise);border:1px solid var(--line);color:var(--fg);padding:6px 8px;font:12px var(--mono);resize:vertical}

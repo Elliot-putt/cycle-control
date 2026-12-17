@@ -337,12 +337,6 @@
   window.addEventListener("resize", () => homeTerm.fit && homeTerm.fit.fit());
   $("home-btn").addEventListener("click", goHome);
   $("home-start").addEventListener("click", async () => { try { await api("/api/factory/chief/start", {}); } catch (e) { message = e.message; } });
-  $("home-send-form").addEventListener("submit", async (e) => {
-    e.preventDefault();
-    const text = $("home-say").value.trim();
-    if (!text) return;
-    try { await api("/api/factory/chief/send", { text }); $("home-say").value = ""; } catch (err) { message = err.message; render(); }
-  });
   $("empty").addEventListener("input", (e) => { const id = e.target.dataset && e.target.dataset.qdraft; if (id) homeDrafts[id] = e.target.value; });
   $("empty").addEventListener("click", async (e) => {
     const t = e.target.closest("[data-qsend],[data-qaccept],[data-fretry]");
@@ -625,7 +619,6 @@
     } else {
       banner.hidden = true;
     }
-    $("say").placeholder = `Answer or instruct ${s.id}…`;
     $("composer").hidden = tab === "terminal" || o === "finished";
   }
 
@@ -865,7 +858,6 @@
     renderBody();
     homeTerminalSync();
     renderNextUp();
-    if (justWaiting && tab !== "terminal") $("say").focus();
   }
 
   async function send(payload) {
@@ -886,7 +878,7 @@
     headJson = "";
     railJson = "";
     activity = { feed: [], question: null, unavailable: false };
-    refreshActivity().then(() => { const b = $("body"); b.scrollTop = b.scrollHeight; if (session() && outcomeOf(session()) === "waiting") $("say").focus(); });
+    refreshActivity().then(() => { const b = $("body"); b.scrollTop = b.scrollHeight; });
     render();
   }
 
@@ -1025,18 +1017,20 @@
     if (d.key) return send({ key: d.key });
     if (d.opt) return d.kind === "text" ? send({ text: d.opt }) : send({ key: d.opt });
     if (t.id === "m-stop") { state = await api(`/api/sessions/${encodeURIComponent(selected)}/stop`, {}); return render(); }
-    if (t.id === "send") return submitSay();
   });
 
   function requestChanges() {
-    tab = "activity";
+    const draft = "We need to change some of the code: ";
+    tab = "terminal";
     bodyJson = "";
     headJson = "";
     render();
-    const input = $("say");
-    input.value = "We need to change some of the code: ";
-    input.focus();
-    input.setSelectionRange(input.value.length, input.value.length);
+    const started = Date.now();
+    const typeDraft = () => {
+      if (term.ws && term.ws.readyState === 1) return term.ws.send(JSON.stringify({ type: "input", data: draft }));
+      if (Date.now() - started < 5000) setTimeout(typeDraft, 200);
+    };
+    typeDraft();
   }
 
 
@@ -1231,19 +1225,10 @@
     nukeRender();
   }
 
-  function submitSay() {
-    const input = $("say");
-    const text = input.value.trim();
-    if (!text) return;
-    input.value = "";
-    send({ text });
-  }
   document.addEventListener("input", (e) => {
     const area = e.target.closest("[data-draft]");
     if (area) drafts[area.dataset.draft] = area.value;
   });
-
-  $("say").addEventListener("keydown", (e) => { if (e.key === "Enter") { e.preventDefault(); submitSay(); } });
 
   $("setup-form").addEventListener("submit", async (e) => {
     e.preventDefault();
