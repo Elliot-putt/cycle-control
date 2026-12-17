@@ -436,6 +436,9 @@
 
   const slotLimits = (st) => `${st.liveBuilders}/${st.maxLiveBuilders} working and ${st.reviewBuilders}/${st.maxReviewBuilders} review builders are live`;
 
+  const blockedReason = (s) => String(s.note || "").replace(/^needs you:?\s*/i, "");
+  const blockedChip = (s) => (blockedOnYou(s) ? `<div class="chip held" title="${esc(blockedReason(s))}">${esc(blockedReason(s))}</div>` : "");
+
   function agentCard(s) {
     const o = outcomeOf(s);
     const label = (PHASES[phaseIndex(s.phase)] || [s.phase, s.phase === "starting" ? "starting" : s.phase])[1];
@@ -456,6 +459,7 @@
       <div class="a-top"><span class="dot ${isMerged(s) ? "merged" : agentBucket(s) === "review" ? "review" : dotClass(o)}"></span><span class="id">${esc(s.id)}</span>${suggestedMark(s)}<span class="t" title="${esc(s.title)}">${esc(s.title)}</span></div>
       <div class="strip">${strip(s)}</div>
       <div class="a-meta"><b>${esc(label)}</b>${right}</div>
+      ${blockedChip(s)}
       ${stackChip(s)}
       ${commentChip(s)}
       <button class="nuke" data-nuke="${esc(s.id)}" title="Tear this issue down: builder, PR, assignment, worktree">Nuke</button>
@@ -629,6 +633,10 @@
       banner.className = `banner stage ${holding ? "factory" : stage.tone}`;
       const lead = holding ? `<i class="spin"></i><b>Pre-release checks running</b><span class="muted">${esc(factoryProgress(s))}</span>` : `${pulse}<b>${esc(stage.headline)}</b><span class="muted">${esc(stage.next)}</span>`;
       banner.innerHTML = `<div class="stage-main">${lead}${button}</div><div class="stage-facts">${esc(facts)}</div>`;
+      banner.hidden = false;
+    } else if (blockedOnYou(s)) {
+      banner.className = "banner stage need";
+      banner.innerHTML = `<div class="stage-main"><span class="pulse"></span><b>Blocked: needs you</b><span class="muted">${esc(blockedReason(s))}</span></div><div class="stage-facts">No PR of its own · the builder stopped here and is waiting for a decision</div>`;
       banner.hidden = false;
     } else {
       banner.hidden = true;
