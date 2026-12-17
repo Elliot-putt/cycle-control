@@ -39,6 +39,7 @@ from cyclecontrol.github import (
     find_prs_by_issue,
     get_pr,
     pr_files_by_url,
+    pr_state_by_url,
     viewer_login,
 )
 from cyclecontrol.journal import ISSUE, Journal, install, note
@@ -265,6 +266,8 @@ class App:
             on_escalate=self._escalate_to_chief,
             post_comment=self._post_factory_comment,
             files_of=pr_files_by_url,
+            pr_state_of=pr_state_by_url,
+            on_wait=self._tell_chief_it_is_waiting,
         )
         self.memory = MemoryWatchdog(self.sessions, notify)
         self.auto_pickup = AutoPickup(
@@ -293,6 +296,12 @@ class App:
         session = self.sessions.get(issue_id)
         if session is not None and session.factory:
             self.factory.resume_after_answer(session, answer)
+
+    def _tell_chief_it_is_waiting(self, session, text: str) -> None:
+        if self.chief.alive():
+            self.chief.submit(
+                session.issue.id, "factory", "fyi", text, worktree=str(session.checkout)
+            )
 
     def _escalate_to_chief(self, session, reason: str) -> None:
         if self.chief.alive():

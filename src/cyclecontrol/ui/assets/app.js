@@ -256,7 +256,7 @@
   window.addEventListener("pagehide", markSeen);
   setInterval(() => { if (!document.hidden) markSeen(); }, 60000);
 
-  const STAGE_NAMES = { build: "Build", review: "Review", intent: "Intent", blast: "Blast radius", security: "Security", human: "Waiting for you", escalated: "Stopped" };
+  const STAGE_NAMES = { build: "Build", review: "Review", intent: "Intent", blast: "Blast radius", security: "Security", human: "Waiting for you", escalated: "Stopped", waiting: "Waiting on PR" };
   const homeDrafts = {};
   let homeJson = "";
   const homeTerm = { xterm: null, fit: null, ws: null };
@@ -427,9 +427,10 @@
     const o = outcomeOf(s);
     const c = s.comments || {};
     if (o === "failed" || o === "ended") return "needs";
-    if (chiefAskOf(s) || escalatedOf(s) || (factoryHolding(s) && quietOf(s))) return "needs";
+    if (chiefAskOf(s) || (factoryHolding(s) && quietOf(s))) return "needs";
     if (blockedOnYou(s)) return "needs";
     if (c.needsYou > 0 || s.attention || c.gaveUp || (c.roundsPaused && !postedOf(s)) || c.conflictStuck || (c.stuck && c.stuck.who === "you")) return "needs";
+    if (escalatedOf(s) || waitingOf(s)) return "parked";
     if (isReviewOnly(s) || readyToQueue(s)) return "review";
     if (c.waiting > 0 || o === "working") return "working";
     if (factoryHolding(s) && !approvedOf(s) && !isMerged(s)) return "working";
@@ -466,12 +467,22 @@
   };
   const chiefAskOf = (s) => (((state && state.factory) || {}).questions || []).find((q) => String(q.text || "").trim().startsWith(s.id));
   const escalatedOf = (s) => !!(s.factory && s.factory.enabled && s.factory.stage === "escalated" && s.comments && s.comments.hasPr && !isMerged(s) && !approvedOf(s));
+  const waitingOf = (s) => !!(s.factory && s.factory.enabled && s.factory.stage === "waiting" && s.comments && s.comments.hasPr && !isMerged(s));
+  const STOP_NAMES = { build: "Builder", review: "Review", intent: "Intent", blast: "Tripwire", security: "Security" };
   const overrideStage = (s) => {
     const ask = chiefAskOf(s);
     if (ask) return { tone: "need", headline: "Waiting for your answer in Chief", next: String(ask.text).slice(0, 260) };
     const real = s.comments && s.comments.stage;
     if (real && factoryHolding(s) && (real.tone === "need" || /^Merge conflicts/.test(real.headline))) return real;
-    if (escalatedOf(s)) return { tone: "need", headline: "Factory stopped, not restarted", next: `${String((s.factory || {}).reason || "").slice(0, 260)} The chief of staff sees every stopped ticket first. Nothing restarts the checks until someone retries it; you can also approve it yourself.` };
+    const f = s.factory || {};
+    if (waitingOf(s)) {
+      const prs = (f.waitingOn || []).map((n) => "#" + n).join(", ");
+      return { tone: "wait", headline: `Waiting on ${prs} to merge`, next: `${STOP_NAMES[f.waitingRole] || "A check"} says this PR depends on ${prs}. ${String(f.reason || "").slice(0, 200)} Nothing for you to do: the factory carries on when it merges or closes.` };
+    }
+    if (escalatedOf(s)) {
+      const name = STOP_NAMES[f.stoppedOn] || "Factory";
+      return { tone: "wait", headline: `With the chief: ${name} decision`, next: `${String(f.reason || "").slice(0, 260)} The chief of staff settles it from your recorded decisions or asks you in Chief. The checks restart when it answers or when the builder pushes a new commit.` };
+    }
     return null;
   };
   const shownStage = (s) => overrideStage(s) || (factoryHolding(s) ? holdStage(s) : s.comments && s.comments.stage);
@@ -709,7 +720,7 @@
   const blockedOnYou = (s) => blockedBase(s) && !["chief", "settled"].includes(blockedRouteOf(s));
   const blockedWithChief = (s) => blockedBase(s) && blockedRouteOf(s) === "chief";
   const blockedSettled = (s) => blockedBase(s) && blockedRouteOf(s) === "settled";
-  const factoryHolding = (s) => !!(s.factory && s.factory.enabled && !["human", "escalated"].includes(s.factory.stage) && s.comments && s.comments.hasPr);
+  const factoryHolding = (s) => !!(s.factory && s.factory.enabled && !["human", "escalated", "waiting"].includes(s.factory.stage) && s.comments && s.comments.hasPr);
   function factoryHandoff(f) {
     const last = [...(f.history || [])].reverse().find((e) => ["handoff", "ci-red", "escalated", "head-moved"].includes(e.event));
     if (!last) return "";
@@ -723,7 +734,7 @@
     const box = $("m-factory");
     const f = s.factory;
     if (!f || !f.enabled) { box.hidden = true; box.innerHTML = ""; return; }
-    const order = { build: 0, review: 2, intent: 3, blast: 4, security: 5, human: 6, escalated: 2 };
+    const order = { build: 0, review: 2, intent: 3, blast: 4, security: 5, human: 6, escalated: 2, waiting: 4 };
     const at = order[f.stage] ?? 0;
     const live = { build: s.phase === "ci" ? 1 : 0 }[f.stage] ?? at;
     const sentBack = f.stage === "build" && f.awaitingFix;

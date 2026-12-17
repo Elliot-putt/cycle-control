@@ -8,7 +8,7 @@ You may be a different AI from the one that built this, with none of its memory.
 
 1. Never write code comments of any kind. Docblocks (a docstring directly under a `def` or `class`) are the only allowed prose. CI rejects comments.
 2. Never push this repo unless Elliot says so. If he does, push only to `Elliot-putt/cycle-control` with his personal GitHub account.
-3. Never merge a PR, approve one, force push, add the `mergequeue` label, or skip a security stage on Elliot's behalf.
+3. Never merge a PR, approve one, force push, add the `mergequeue` label, or skip a security stage on Elliot's behalf. The one exception is Elliot's own rule below ("Later checks"): Cycle skips security only when the diff touches no sensitive path.
 4. Never touch the `spectre_insights` database.
 5. Tests must never write to `~/.cycle-control` or call Slack. Use `tmp_path` and fakes.
 6. Never print, commit or paste the Slack token or the Linear key (both live in `.env`, mode 600). If you see one in a transcript, tell Elliot to rotate it.
@@ -53,6 +53,19 @@ Tests are in `tests/`, one file per area, using small fakes. Copy the nearest ex
 ## The factory in one paragraph
 
 With `FACTORY=true`, a builder (`spp-builder`) opens a PR and gets CI green. The app then ends the builder and starts a read-only reviewer session in the same worktree. Findings go back to the builder, which is resumed in its own conversation, fixes and waits for CI; two clean review rounds in a row finish review (five rounds stops the ticket). Then Intent, Tripwire (blast radius) and Security run. A single long-lived chief-of-staff session (`spp-chief-of-staff`) answers questions from `~/.claude/spp/chief-of-staff/{rules,decisions,notes}.md` and only brings Elliot what it cannot settle. A PR approved and queued by a human before the factory finishes is normal; the banner then says the builder is addressing review comments.
+
+### Decisions about the factory (Elliot, 2026-12-17)
+
+- **Later checks are trimmed and capped** (`factory.py`, `FactoryState`). Intent, blast radius (Tripwire) and security each run at most `MAX_STAGE_RUNS` (2) times per PR; a second blocking finding goes to the chief. Minor-only `changes` from those three count as a pass: the notes go to `state.advisories` and into the hand-over comment, and the builder is not woken. Three minor-only review rounds in a row (`MAX_MINOR_LOOPS`) go to the chief.
+- **Skip rules** (`_skip_reason`): blast radius is skipped when every changed file is a test, doc, CI or lint-config file (`non_runtime_only`); intent and blast are skipped for `size/XS` PRs; security runs only when a changed path concerns auth, uploads, personal data, permissions, config, routes or dependencies (`touches_sensitive`). The file list comes from `github.pr_files_by_url`. A skip is logged as a `skipped` event and shown in the hand-over comment.
+- **One ticket can be several PRs.** The caps belong to the lead PR: when it changes, `_reset_for_new_pr` clears `stage_runs`, `minor_loops` and `advisories`.
+- **`waiting` stage.** A later check that writes `waits-on: #<pr> <why>` (and no `blocking:` line) puts the ticket in the `waiting` stage instead of waking the builder. The chief gets an `fyi` item, the card says "Waiting on #<pr> to merge", and `_resume_if_unblocked` retries it at review once those PRs merge or close. The Tripwire agent is told to use `waits-on:` for anything the PR's author cannot fix.
+- **Stopped tickets say who has them.** An escalated ticket shows "With the chief: <stage> decision" (`stoppedOn` in the factory view) and sits under Parked; it is under Needs you only when a chief question for Elliot is open. It resumes by itself when the chief answers the escalation (`Factory.resume_after_answer`, wired from `chief.on_escalation_answered`) or when the builder pushes a new commit (`_resume_if_cleared`, at most 2 times).
+- **Stage sessions survive a Cycle restart.** A stage stopped by Cycle (`session.asleep`) is resumed with `claude --resume <its own id>` and a short carry-on note when its transcript still exists for that round (`SessionManager._resumable_stage`); otherwise it starts fresh. Cycle-caused restarts are counted separately (`cycle_restarts`) and never escalate a reviewer.
+- **When the Mac wakes** (`App.on_wake`): `nudge_cut_off` for sessions showing an API error, and `Factory.wake_stages` for every live stage session with no verdict and every builder fixing findings. The per-ticket nudge counter resets when a new stage or builder session starts.
+- **Size exceptions.** The kit's size gate has no exemption except the file `spp-size-exception.json`, which only Cycle writes: `factory.sh size-exception <issue> "<reason>" [elliot|chief-of-staff]`, route `POST /api/factory/{id}/size-exception`, written to every state dir with `write_everywhere`. The builder hook denies any attempt to write it. Each grant is logged as an override.
+- **Builder files live in two git dirs.** Read `spp-*` files through `state_dirs(session)` (see "Two repos").
+- **Tests must not touch the real overrides log:** `tests/conftest.py` redirects it. Do not add a test that writes under `~/.cycle-control`.
 
 ## The SPP agent kit (outside this repo)
 

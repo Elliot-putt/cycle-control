@@ -304,3 +304,16 @@ def pr_files_by_url(url: str) -> list[str] | None:
     except GithubError:
         return None
     return [line for line in out.splitlines() if line.strip()] or None
+
+
+def pr_state_by_url(url: str) -> str:
+    """OPEN, MERGED or CLOSED for a PR link, or "" when it cannot be read."""
+    found = re.match(r"https://github\.com/([\w.-]+/[\w.-]+)/pull/(\d+)", url or "")
+    if found is None:
+        return ""
+    try:
+        return _gh(
+            "pr", "view", found.group(2), "-R", found.group(1), "--json", "state", "--jq", ".state"
+        ).strip()
+    except GithubError:
+        return ""

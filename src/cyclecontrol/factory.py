@@ -35,6 +35,7 @@ MAX_CYCLE_RESTARTS = 8
 MAX_AUTO_RESUMES = 2
 MAX_COMMENT_TRIES = 3
 MAX_STAGE_RUNS = 2
+WAIT_CHECK_SECONDS = 120
 MAX_MINOR_LOOPS = 3
 LATER_STAGES = ("intent", "blast", "security")
 NON_RUNTIME_PREFIXES = (
@@ -186,6 +187,11 @@ class FactoryState:
     stage_runs: dict[str, int] = field(default_factory=dict)
     advisories: list[str] = field(default_factory=list)
     minor_loops: int = 0
+    lead_pr: str = ""
+    waiting_on: list[str] = field(default_factory=list)
+    waiting_role: str = ""
+    waiting_checked_at: float = 0.0
+    stopped_on: str = ""
     same_head: int = 0
     extra_rounds: int = 0
     rulings: list[str] = field(default_factory=list)
@@ -273,11 +279,11 @@ def builder_replies(where: Path | Sequence[Path], limit: int = 2500) -> str:
 
 
 def finding_lines(text: str) -> list[str]:
-    """The `blocking:` and `minor:` lines of a findings file, bullets stripped."""
+    """The `blocking:`, `minor:` and `waits-on:` lines of a findings file, bullets stripped."""
     lines = []
     for raw in text.splitlines():
         line = raw.strip().lstrip("-*0123456789.) ").strip()
-        if line.lower().startswith(("blocking:", "minor:")):
+        if line.lower().startswith(("blocking:", "minor:", "waits-on:")):
             lines.append(line)
     return lines
 
@@ -427,7 +433,11 @@ class Factory:
         on_escalate: Callable[[Any, str], None] | None = None,
         post_comment: Callable[[Any, str, str], None] | None = None,
         files_of: Callable[[str], list[str] | None] | None = None,
+        pr_state_of: Callable[[str], str] | None = None,
+        on_wait: Callable[[Any, str], None] | None = None,
     ) -> None:
+        self._pr_state_of = pr_state_of
+        self._on_wait = on_wait
         self._files_of = files_of
         self._files_cache: dict[tuple[str, str], list[str] | None] = {}
         self._settings = settings
@@ -520,6 +530,9 @@ class Factory:
             "rulings": state.rulings,
             "awaitingFix": state.awaiting_fix,
             "reason": state.reason,
+            "stoppedOn": state.stopped_on,
+            "waitingOn": state.waiting_on,
+            "waitingRole": state.waiting_role,
             "history": state.history[-8:],
         }
 
@@ -574,6 +587,9 @@ class Factory:
     def _step(self, session: Any, state: FactoryState | None = None) -> str:
         state = state or read_state(session.git_dir)
         stage = session.stage or state.stage
+        self._reset_for_new_pr(session, state)
+        if stage == "waiting":
+            return self._resume_if_unblocked(session, state)
         if stage == "build":
             return self._from_build(session, state)
         if stage in PIPELINE:
@@ -581,6 +597,82 @@ class Factory:
         if stage == "escalated":
             return self._resume_if_cleared(session, state)
         return ""
+
+    def _reset_for_new_pr(self, session: Any, state: FactoryState) -> None:
+        """A ticket can be split into several PRs, one after another. The caps on later checks and minor-only
+        loops belong to the PR under review, so they start again when the lead PR changes."""
+        pr = self._pr_url(session)
+        if not pr or pr == state.lead_pr:
+            return
+        if state.lead_pr:
+            state.stage_runs = {}
+            state.minor_loops = 0
+            state.advisories = []
+            state.log("pr-changed", frm=state.lead_pr, to=pr)
+        state.lead_pr = pr
+        write_state(session.git_dir, state)
+
+    def _wait_numbers(self, result: StageResult, pr: str) -> list[str]:
+        """The other PRs a later check says this one has to wait for: its `waits-on:` findings, and no
+        `blocking:` finding the builder could fix instead."""
+        lines = finding_lines(read_findings(result.findings_path)) if result.findings_path else []
+        if any(line.lower().startswith("blocking:") for line in lines):
+            return []
+        own = re.search(r"/pull/(\d+)", pr)
+        found: list[str] = []
+        for line in lines:
+            if line.lower().startswith("waits-on:"):
+                found += [n for n in re.findall(r"#(\d+)", line) if not own or n != own.group(1)]
+        return list(dict.fromkeys(found))
+
+    def _wait_for_prs(
+        self, session: Any, state: FactoryState, role: str, result: StageResult, numbers: list[str]
+    ) -> str:
+        state.stage = "waiting"
+        session.stage = "waiting"
+        state.waiting_on = numbers
+        state.waiting_role = role
+        state.waiting_checked_at = self._clock()
+        state.reason = f"{HANDOFF_NAMES[role]}: {result.summary}"
+        state.log("waiting", role=role, prs=numbers, summary=result.summary)
+        write_state(session.git_dir, state)
+        self._sessions.persist_stage(session.issue.id, "waiting")
+        listed = ", ".join(f"#{n}" for n in numbers)
+        note(f"{session.issue.id}: waiting on {listed}", state.reason)
+        if self._on_wait is not None:
+            self._on_wait(
+                session,
+                f"FYI, no answer needed: the {HANDOFF_NAMES[role]} says this PR has to wait for {listed} to "
+                f"merge ({result.summary}). Cycle holds the ticket in a waiting state and carries on once "
+                "they merge or close.",
+            )
+        return f"waiting on {listed}"
+
+    def _resume_if_unblocked(self, session: Any, state: FactoryState) -> str:
+        """Back to review once every PR the ticket was waiting on has merged or closed."""
+        if self._pr_state_of is None or not state.waiting_on:
+            return ""
+        now = self._clock()
+        if now - state.waiting_checked_at < WAIT_CHECK_SECONDS:
+            return ""
+        state.waiting_checked_at = now
+        pr = self._pr_url(session)
+        repo = re.match(r"(https://github\.com/[\w.-]+/[\w.-]+)/pull/", pr)
+        if repo is None:
+            write_state(session.git_dir, state)
+            return ""
+        open_ones = [
+            n
+            for n in state.waiting_on
+            if self._pr_state_of(f"{repo.group(1)}/pull/{n}") not in ("MERGED", "CLOSED")
+        ]
+        if open_ones:
+            write_state(session.git_dir, state)
+            return ""
+        listed = ", ".join(f"#{n}" for n in state.waiting_on)
+        state.waiting_on, state.waiting_role = [], ""
+        self.retry(session, reason=f"{listed} merged or closed")
+        return f"resumed: {listed} merged or closed"
 
     def _resume_if_cleared(self, session: Any, state: FactoryState) -> str:
         """A stopped ticket goes back to review by itself once the builder has pushed a new commit since the stop and
@@ -680,8 +772,9 @@ class Factory:
 
     def _skip_reason(self, session: Any, state: FactoryState, role: str, pr: str, head: str) -> str:
         """Why a later check adds nothing for this PR, or "" when it should run."""
-        if state.stage_runs.get(role, 0) >= MAX_STAGE_RUNS:
-            return f"it already ran {state.stage_runs[role]} times on this PR"
+        runs = state.stage_runs.get(role, 0)
+        if runs >= MAX_STAGE_RUNS:
+            return f"it already ran {runs} times on this PR"
         labels = status_of(self._pr_view(session)).get("labels") or []
         if role in ("intent", "blast") and "size/XS" in labels:
             return "the PR is size/XS"
@@ -764,6 +857,10 @@ class Factory:
         if result is None:
             return self._restart_dead(session, state, role)
         self._sessions.end_stage(session.issue.id)
+        if result.verdict == "changes" and role in LATER_STAGES:
+            numbers = self._wait_numbers(result, self._pr_url(session))
+            if numbers:
+                return self._wait_for_prs(session, state, role, result, numbers)
         if result.verdict == "changes" and role in LATER_STAGES and self._minor_only(result):
             state.log(role, verdict="pass", summary=result.summary, note="minor findings only")
             state.advisories.append(f"{HANDOFF_NAMES[role]}: {result.summary}")
@@ -986,6 +1083,8 @@ class Factory:
 
     def _escalate(self, session: Any, state: FactoryState, reason: str) -> str:
         self._sessions.end_stage(session.issue.id)
+        if state.stage in (*PIPELINE, "build"):
+            state.stopped_on = state.stage
         state.stage = "escalated"
         session.stage = "escalated"
         state.reason = reason

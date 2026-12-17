@@ -820,3 +820,93 @@ def test_review_rounds_that_only_find_minor_things_go_to_the_chief_after_three(t
     assert outcomes[0].startswith("SLM-1: findings sent to builder from review")
     assert outcomes[2].startswith("SLM-1: findings sent to builder from review")
     assert outcomes[3].startswith("SLM-1: escalated") and "only minor" in outcomes[3]
+
+
+def waiting_rig(tmp_path, states):
+    view = {"v": pr()}
+    session = make(tmp_path)
+    sessions = FakeSessions([session])
+    heard = []
+    now = {"t": 1000.0}
+    factory = Factory(
+        settings(),
+        sessions,
+        lambda s: view["v"],
+        lambda: now["t"],
+        pr_state_of=lambda url: states.get(url.rsplit("/", 1)[1], "OPEN"),
+        on_wait=lambda s, text: heard.append(text),
+    )
+    clean_review(session, factory, view)
+    write_result(session, "pass", 4000.0, role="intent")
+    factory.tick()
+    return view, session, sessions, factory, heard, now
+
+
+def test_a_finding_that_waits_on_another_pr_puts_the_ticket_in_a_waiting_state_and_tells_the_chief(
+    tmp_path,
+):
+    states = {}
+    _view, session, sessions, factory, heard, now = waiting_rig(tmp_path, states)
+    notes = tmp_path / "w.md"
+    notes.write_text(
+        "waits-on: #2843 renames the ratcheted test files, so CI trips once this merges"
+    )
+    write_result(session, "changes", 5000.0, str(notes), "collides with #2843", role="blast")
+    assert factory.tick() == ["SLM-1: waiting on #2843"]
+    state = read_state(session.git_dir)
+    assert (state.stage, state.waiting_on, state.waiting_role) == ("waiting", ["2843"], "blast")
+    assert session.stage == "waiting" and not [c for c in sessions.calls if c[0] == "wake"]
+    assert len(heard) == 1 and "#2843" in heard[0] and "no answer needed" in heard[0]
+    view = factory.view(session)
+    assert (
+        view["stage"] == "waiting"
+        and view["waitingOn"] == ["2843"]
+        and view["waitingRole"] == "blast"
+    )
+    assert factory.tick() == []
+    now["t"] += 130
+    assert factory.tick() == []
+    states["2843"] = "MERGED"
+    now["t"] += 130
+    assert factory.tick() == ["SLM-1: resumed: #2843 merged or closed"]
+    assert read_state(session.git_dir).stage == "build"
+    assert factory.tick() == ["SLM-1: review round 3 started"]
+
+
+def test_a_blocking_finding_beats_a_waits_on_line(tmp_path):
+    _view, session, _sessions, factory, heard, _now = waiting_rig(tmp_path, {})
+    notes = tmp_path / "w.md"
+    notes.write_text("blocking: breaks the consumer\nwaits-on: #2843 also collides")
+    write_result(session, "changes", 5000.0, str(notes), "both", role="blast")
+    assert factory.tick()[0].startswith("SLM-1: findings sent to builder from blast")
+    assert heard == []
+
+
+def test_the_caps_start_again_when_the_ticket_moves_to_its_next_pr(tmp_path):
+    view = {"v": pr()}
+    session = make(tmp_path)
+    sessions = FakeSessions([session])
+    factory = Factory(settings(), sessions, lambda s: view["v"], lambda: 1000.0)
+    clean_review(session, factory, view)
+    state = read_state(session.git_dir)
+    state.stage_runs, state.minor_loops, state.advisories = {"intent": 2}, 2, ["x"]
+    write_state(session.git_dir, state)
+    session.progress = lambda: SimpleNamespace(
+        phase="human", pr_url="https://github.com/o/r/pull/10"
+    )
+    view["v"] = {**pr(), "prs": [{"url": "https://github.com/o/r/pull/10"}]}
+    factory.tick()
+    state = read_state(session.git_dir)
+    assert state.stage_runs == {} and state.minor_loops == 0 and state.advisories == []
+    assert state.lead_pr.endswith("/pull/10")
+
+
+def test_the_stage_a_ticket_stopped_on_is_remembered(tmp_path):
+    view = {"v": pr()}
+    session, _sessions, factory = build(tmp_path, view)
+    clean_review(session, factory, view)
+    write_result(session, "pass", 4000.0, role="intent")
+    factory.tick()
+    write_result(session, "escalate", 5000.0, summary="needs a person", role="blast")
+    factory.tick()
+    assert factory.view(session)["stoppedOn"] == "blast"
