@@ -30,7 +30,13 @@ from cyclecontrol.linear import dispatch_hold
 from cyclecontrol.models import Health, Issue, Mode, Progress
 from cyclecontrol.progress import progress_stamp, read_progress
 from cyclecontrol.pty import PtySession, SleepingPty, latest_line
-from cyclecontrol.sessionlog import new_session_id, record_session, tag_name
+from cyclecontrol.sessionlog import (
+    builder_conversation_id,
+    new_session_id,
+    record_session,
+    stage_session_ids,
+    tag_name,
+)
 from cyclecontrol.worktrees import (
     WorktreeError,
     ensure_worktree,
@@ -803,6 +809,15 @@ class SessionManager:
         factory = bool((flags or {}).get("factory")) or bool(existing and existing.factory)
         if not existing and not (flags and "factory" in flags):
             factory = self._settings.factory
+        if existing:
+            self._fix_builder_id(existing)
+        if (
+            resume_id
+            and existing
+            and factory
+            and resume_id in stage_session_ids(self._settings, issue.id)
+        ):
+            resume_id = existing.builder_session_id
         if resume and not resume_id and existing and existing.builder_session_id:
             resume_id = existing.builder_session_id
         resume_note = prompt if resume else ""
@@ -866,8 +881,8 @@ class SessionManager:
         if existing:
             session.stage = session.stage or existing.stage
         session.stage = session.stage or ("build" if factory else "")
-        if factory and resume:
-            session.builder_session_id = ""
+        if factory and resume and resume_id:
+            session.builder_session_id = resume_id
         session.ticket_seen_at = time.time()
         self._warn_siblings(session)
         if not session.stack and existing:
@@ -934,6 +949,26 @@ class SessionManager:
         ]
         write_registry(self._settings.state_path, sessions, self._queue)
 
+    def _fix_builder_id(self, session: Session) -> None:
+        """Put the builder's own conversation back when the saved id is a stage reviewer's, so a resume reaches the builder."""
+        if not session.factory:
+            return
+        stages = stage_session_ids(self._settings, session.issue.id)
+        if session.builder_session_id and session.builder_session_id not in stages:
+            return
+        real = builder_conversation_id(self._settings, session.issue.id)
+        if session.builder_session_id and session.builder_session_id in stages:
+            logger.warning(
+                "%s: builder session id %s was a stage session; using %s",
+                session.issue.id,
+                session.builder_session_id,
+                real or "none",
+            )
+        if real:
+            session.builder_session_id = real
+        elif session.builder_session_id in stages:
+            session.builder_session_id = ""
+
     def wake(self, issue_id: str, prompt: str = "", ignore_cap: bool = False) -> str:
         """Bring a sleeping builder back with its conversation, and give it the prompt if there is one.
 
@@ -951,14 +986,17 @@ class SessionManager:
             logger.warning(
                 "Ended leftover builder pid %s for %s before waking it", killed, issue_id
             )
+        self._fix_builder_id(session)
         found = newest_transcript(session.worktree, session.transcript_home)
+        stages = stage_session_ids(self._settings, issue_id) if session.factory else set()
+        fallback = found.stem if found and found.stem not in stages else ""
         return self.request_start(
             session.issue,
             session.mode,
             base=session.base,
             resume=True,
             flags=flags_of(session),
-            resume_id=session.builder_session_id or (found.stem if found else ""),
+            resume_id=session.builder_session_id or fallback,
             prompt=prompt,
             ignore_cap=ignore_cap,
         )
@@ -1150,6 +1188,7 @@ class SessionManager:
             was_waiting=bool(entry.get("waiting")),
         )
         self._apply_flags(session, entry)
+        self._fix_builder_id(session)
         self._sessions[issue.id] = session
 
     @staticmethod

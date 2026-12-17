@@ -79,3 +79,22 @@ def read_sessions(settings: Settings, ticket: str = "", role: str = "") -> list[
         ):
             entries.append(entry)
     return entries
+
+
+def stage_session_ids(settings: Settings, ticket: str) -> set[str]:
+    """Conversation ids of the ticket's reviewer, intent, tripwire and security sessions: never the builder's."""
+    return {
+        str(e["sessionId"])
+        for e in read_sessions(settings, ticket)
+        if e.get("role") != "builder" and e.get("sessionId")
+    }
+
+
+def builder_conversation_id(settings: Settings, ticket: str) -> str:
+    """The builder's own conversation id: the first builder session the log recorded for the ticket."""
+    stages = stage_session_ids(settings, ticket)
+    for entry in read_sessions(settings, ticket, "builder"):
+        found = str(entry.get("sessionId") or "")
+        if entry.get("kind") == "start" and found and found not in stages:
+            return found
+    return ""
