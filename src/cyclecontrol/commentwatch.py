@@ -795,6 +795,7 @@ class CommentWatcher:
         self._nudge_dismiss()
         self._announce()
         self._route_to_chief()
+        self._route_blocked()
         return delivered
 
     def _routing(self, session: Session, known: list[tuple[Any, int, str]]) -> dict[str, str]:
@@ -809,6 +810,51 @@ class CommentWatcher:
                 if self.chief.comment_route(qid) is not None:
                     out[item_key] = self.chief.comment_status(qid)
         return out
+
+    def _blocked_note(self, session: Session) -> str:
+        """The "needs you" note of a builder that handed over with no PR of its own: it is blocked on a decision,
+        not waiting for review. A link it printed to someone else's PR does not make that PR its own."""
+        progress = session.progress()
+        note = " ".join(progress.note.split())
+        if progress.phase != "human" or not note.lower().startswith("needs you"):
+            return ""
+        return "" if self._known_prs(session) else note
+
+    def _route_blocked(self) -> None:
+        """A builder blocked on a decision with no PR becomes one question for the chief of staff, which tries
+        first; the question closes when the builder moves on or a PR of its own is tracked."""
+        if self.chief is None or not self._settings.factory:
+            return
+        open_routes = self.chief.open_comment_routes()
+        for session in list(self._sessions.all()):
+            if session.stopped or session.finished:
+                continue
+            note = self._blocked_note(session)
+            item_key = f"blocked:{hashlib.sha1(note.encode()).hexdigest()[:8]}" if note else ""
+            for qid, route in open_routes.items():
+                item = str(route.get("item", ""))
+                if (
+                    route.get("issue") == session.issue.id
+                    and route.get("pr") == "blocked"
+                    and item.startswith("blocked:")
+                    and item != item_key
+                ):
+                    self.chief.close_comment(qid, "the builder is no longer blocked")
+            if not note:
+                continue
+            text = (
+                f"[blocked {item_key}] {session.issue.id} has no PR of its own and is blocked on a decision: {note}\n"
+                f"Settle it from decisions.md and rules.md with answer.sh (the answer wakes the builder), or take "
+                f"it to Elliot with elliot.sh, with your recommendation."
+            )
+            self.chief.route_comment(
+                session.issue.id,
+                "blocked",
+                item_key,
+                text,
+                str(session.worktree),
+                {"item": item_key, "pr": "blocked"},
+            )
 
     def _route_to_chief(self) -> None:
         """Every needs_you review comment becomes one question for the chief of staff, which tries first. A

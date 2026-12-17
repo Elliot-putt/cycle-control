@@ -408,6 +408,7 @@
     const o = outcomeOf(s);
     const c = s.comments || {};
     if (o === "failed" || o === "ended") return "needs";
+    if (blockedOnYou(s)) return "needs";
     if (c.needsYou > 0 || s.attention || c.gaveUp || (c.roundsPaused && !(s.slackLink && !partialOf(s))) || c.conflictStuck || (c.stuck && c.stuck.who === "you")) return "needs";
     if (isReviewOnly(s)) return "review";
     if (c.waiting > 0 || o === "working") return "working";
@@ -443,6 +444,7 @@
     if (shown) right = `<span class="${isReviewOnly(s) ? "review" : shown.tone === "need" ? "needs" : ""}">${esc(shown.headline.slice(0, 34))}</span>`;
     else if (approvedOf(s)) right = `<span>${noQueueOf(s) ? "you posted it in Slack" : "you added mergequeue"}</span>`;
     else if (s.slackLink) right = "<span>you posted it in Slack</span>";
+    else if (blockedOnYou(s)) right = '<span class="needs">blocked: needs you</span>';
     else if (o === "waiting") right = '<span class="needs">needs you</span>';
     else if (o === "failed") right = "<span>failed</span>";
     else if (o === "sleeping") right = "<span>sleeping</span>";
@@ -641,7 +643,8 @@
     const done = f.round ? `Review round ${f.round} done${f.clean ? `, ${f.clean}/${f.cleanNeeded} clean` : ""}. ` : "";
     return `Pre-release checks are still running: ${STAGE_LABEL[f.stage] || "the factory is checking it"}. ${done}`;
   };
-  const factoryHolding = (s) => !!(s.factory && s.factory.enabled && !["human", "escalated"].includes(s.factory.stage));
+  const blockedOnYou = (s) => s.phase === "human" && !(s.comments && s.comments.hasPr) && /^needs you/i.test(s.note || "");
+  const factoryHolding = (s) => !!(s.factory && s.factory.enabled && !["human", "escalated"].includes(s.factory.stage) && s.comments && s.comments.hasPr);
   function factoryHandoff(f) {
     const last = [...(f.history || [])].reverse().find((e) => ["handoff", "ci-red", "escalated", "head-moved"].includes(e.event));
     if (!last) return "";

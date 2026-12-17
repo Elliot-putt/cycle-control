@@ -262,3 +262,38 @@ def test_a_changed_reason_replaces_the_old_stuck_question(tmp_path):
     watcher._route_stuck(session, 7, KEY, first.reason, first)
     watcher._route_stuck(session, 7, KEY, second.reason, second)
     assert len(chief.open_comment_routes()) == 1
+
+
+def blocked_rig(tmp_path, phase="human", note="needs you: blocked by open PR #1856", known=False):
+    session, chief, _store, watcher = rig(tmp_path)
+    session.progress = lambda: SimpleNamespace(phase=phase, note=note)
+    watcher._known_prs = lambda s: [(SimpleNamespace(github_repo="o/r"), 7, KEY)] if known else []
+    return session, chief, watcher
+
+
+def test_a_builder_handed_over_with_no_pr_of_its_own_is_blocked_and_goes_to_the_chief(tmp_path):
+    session, chief, watcher = blocked_rig(tmp_path)
+    assert watcher._blocked_note(session).startswith("needs you: blocked by open PR #1856")
+    watcher._route_blocked()
+    watcher._route_blocked()
+    routes = chief.open_comment_routes()
+    assert len(routes) == 1
+    assert next(iter(routes.values()))["item"].startswith("blocked:")
+
+
+def test_the_blocked_question_closes_when_the_builder_moves_on(tmp_path):
+    session, chief, watcher = blocked_rig(tmp_path)
+    watcher._route_blocked()
+    session.progress = lambda: SimpleNamespace(phase="ci", note="PR opened")
+    watcher._route_blocked()
+    assert chief.open_comment_routes() == {}
+
+
+def test_a_builder_with_a_tracked_pr_is_not_blocked(tmp_path):
+    session, _chief, watcher = blocked_rig(tmp_path, known=True)
+    assert watcher._blocked_note(session) == ""
+
+
+def test_a_plain_handover_note_is_not_blocked(tmp_path):
+    session, _chief, watcher = blocked_rig(tmp_path, note="https://github.com/o/r/pull/7")
+    assert watcher._blocked_note(session) == ""
