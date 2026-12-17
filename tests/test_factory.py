@@ -1126,3 +1126,29 @@ def test_a_stage_stuck_at_the_trust_prompt_is_flagged_once_instead_of_restarted(
     session.pty = TrustPty("working on the review")
     factory.tick()
     assert flagged[-1] == "" and session.attention == ""
+
+
+def test_a_stage_with_no_verdict_after_45_minutes_is_flagged_once(tmp_path):
+    view = {"v": pr()}
+    now = {"t": 1000.0}
+    session = make(tmp_path)
+    sessions = FakeSessions([session])
+    factory = Factory(settings(), sessions, lambda s: view["v"], lambda: now["t"])
+    flagged = []
+    sessions.flag_attention = lambda issue, message: (
+        flagged.append(message),
+        setattr(session, "attention", message),
+    )
+    session.attention = ""
+    factory.tick()
+    session.pty = FakePty(alive=True, last_output=0)
+    now["t"] += 40 * 60
+    assert factory.tick() == []
+    now["t"] += 10 * 60
+    assert factory.tick() == ["SLM-1: review has run 50 minutes with no verdict"]
+    assert len(flagged) == 1 and flagged[0].startswith("No verdict yet from the Reviewer after 50")
+    assert factory.tick() == []
+    assert len(flagged) == 1
+    write_result(session, "pass", now["t"] + 1)
+    factory.tick()
+    assert session.attention == ""

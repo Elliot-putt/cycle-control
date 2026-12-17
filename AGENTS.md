@@ -19,7 +19,7 @@ You may be a different AI from the one that built this, with none of its memory.
 
 ```bash
 cd ~/code/cycle-control
-uv run pytest -q                       # all tests, about a minute
+uv run pytest -q                       # all tests, about 20 seconds (includes the node tests for status.js)
 uv run ruff format -q src tests        # then:
 uv run ruff check src tests -q         # both must be clean before a commit
 launchctl kickstart -k gui/$(id -u)/com.cyclecontrol.app    # restart the real app
@@ -46,7 +46,8 @@ launchctl kickstart -k gui/$(id -u)/com.cyclecontrol.app    # restart the real a
 | `workpath.py` | Finds the checkout a PR really lives in (see below) |
 | `nuke.py`, `stackctl.py`, `memwatch.py`, `locks.py` | Tearing a ticket down, Docker stacks per worktree, memory pressure, one builder per worktree |
 | `nextup.py`, `autopickup.py` | The Next up drawer and (disabled) auto-start |
-| `ui/assets/app.js` | The whole front end. Buckets: Needs you, Ready for review, Working, Parked |
+| `ui/assets/status.js` | Every rule that decides what a ticket is: its bucket (Needs you, Ready for review, Working, Parked), its headline, and the Approve box (`planOf`). Pure functions of a session object, no DOM. Tests: `tests/js/status.test.mjs` |
+| `ui/assets/app.js` | The rest of the front end: rendering, clicks, terminals. It gets the status functions from `window.cycleStatus` |
 
 Tests are in `tests/`, one file per area, using small fakes. Copy the nearest existing test when you add one. When you add a field to `Session`, add it to the fake sessions in the tests that serialise sessions.
 
@@ -64,6 +65,7 @@ With `FACTORY=true`, a builder (`spp-builder`) opens a PR and gets CI green. The
 - **Stage sessions survive a Cycle restart.** A stage stopped by Cycle (`session.asleep`) is resumed with `claude --resume <its own id>` and a short carry-on note when its transcript still exists for that round (`SessionManager._resumable_stage`); otherwise it starts fresh. Cycle-caused restarts are counted separately (`cycle_restarts`) and never escalate a reviewer.
 - **When the Mac wakes** (`App.on_wake`): `nudge_cut_off` for sessions showing an API error, and `Factory.wake_stages` for every live stage session with no verdict and every builder fixing findings. The per-ticket nudge counter resets when a new stage or builder session starts.
 - **Size exceptions.** The kit's size gate has no exemption except the file `spp-size-exception.json`, which only Cycle writes: `factory.sh size-exception <issue> "<reason>" [elliot|chief-of-staff]`, route `POST /api/factory/{id}/size-exception`, written to every state dir with `write_everywhere`. The builder hook denies any attempt to write it. Each grant is logged as an override.
+- **Slow stage.** A stage with no verdict 45 minutes after it began (`STAGE_SLOW_SECONDS`, `state.stage_started_at`) is flagged once as "No verdict yet from the <stage> after N minutes", which puts the ticket under Needs you; the flag clears when the verdict arrives.
 - **Trust prompt.** A stage session started in a checkout Claude has never opened (a new worktree of a repo not yet trusted) sits at "Yes, I trust this folder" forever. `_on_trust_prompt` spots it on the terminal, flags attention ("Waiting for you to trust the folder ...", which keeps the idle sleeper off it) and does not restart it; once the answer is given the flag clears. Answer it in the ticket's Terminal tab (arrow down to Yes, Enter); Claude remembers it per repository.
 - **Approval wording for a re-review wait.** A PR awaiting a named reviewer's re-review that you have not posted to Slack, approved or queued shows "Ready for your approval" under Ready for review; once posted it is Parked.
 - **Builder files live in two git dirs.** Read `spp-*` files through `state_dirs(session)` (see "Two repos").
@@ -115,6 +117,17 @@ Before sending anything to a live builder, read `/screen` or `/activity` so you 
 ## Two repos: the worktree trap
 
 `teams.json` gives each ticket a worktree path like `~/code/slm-1981` in Partner Platform. Street tickets are actually built in the Street repo elsewhere. `workpath.py` finds the real checkout from the PR's repo and branch (Linear branch names are `feature/slm-<n>`), and the factory stores it as `workPath` on the session next to `builderSessionId`. Use `session.checkout` (not `session.worktree`) whenever you run git, gh or a script about the PR, or tell a reviewer where the code is. `session.worktree` is still right for the builder's own lock and transcript lookup, because the builder conversation was opened there. The scripts (`phase.sh`, `comment.sh`, `stage.sh`) write `spp-*` files into the git dir of whichever checkout they run in, so a builder that moved between the two leaves files in both. Read them through `state_dirs(session)` (`statedirs.py`), never `session.git_dir` alone; `read_actions`, `read_requeue`, `read_progress`, `read_result`, `builder_replies` and `plan_context` take that list. Files a script reads from its own git dir (`spp-pr.json`, `spp-base`) go through `write_everywhere`.
+
+## Changing what a ticket shows
+
+Status rules live only in `ui/assets/status.js`. Do not add bucket or headline logic to `app.js`. Add a case to `tests/js/status.test.mjs` (a `session()` fixture plus an assertion on `agentBucket`, `shownStage` or `planOf`) and run `node --test tests/js/status.test.mjs`. To see what the real board would show without a browser:
+
+```bash
+curl -s localhost:8770/api/state > /tmp/state.json
+node -e "const {create}=require('./src/cyclecontrol/ui/assets/status.js');const d=require('/tmp/state.json');const st=create(()=>d);for(const s of d.sessions.filter(x=>!(x.comments&&x.comments.status&&x.comments.status.merged)))console.log(s.id,st.agentBucket(s),(st.shownStage(s)||{}).headline)"
+```
+
+Tests never search the real disk for a PR's checkout (`tests/conftest.py` stubs `workpath.locate`), so a factory test that needs a checkout sets `session.work_path` itself.
 
 ## Making a change safely
 

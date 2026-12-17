@@ -188,35 +188,9 @@
 
   const phaseIndex = (phase) => PHASES.findIndex(([key]) => key === phase);
   const session = () => (state ? state.sessions.find((s) => s.id === selected) : null);
-  const outcomeOf = (s) => s.outcome || s.health;
   const dotClass = (o) => ({ working: "work", waiting: "wait", done: "done", failed: "err", ended: "err", sleeping: "done", finished: "done" })[o] || "done";
 
-  const MERGE_LABELS = ["mergequeue", "Merge Queue: Good to Go"];
-  // Approved here means "in the merge queue": Cycle's own flag, or the PR already carries the merge label.
-  const unqueuedOf = (s) => ((s.comments && s.comments.prs) || []).filter((p) => p.open && !p.merged && !p.owner && !p.draft && !/\/street-infra\//.test(p.url || "") && !(p.labels || []).some((l) => MERGE_LABELS.includes(l)));
-  const approvedOf = (s) => (!!s.approved || !!(s.comments && s.comments.status && (s.comments.status.labels || []).some((l) => MERGE_LABELS.includes(l)))) && unqueuedOf(s).length === 0;
-  const liveOf = (s) => ((s.comments && s.comments.prs) || []).filter((p) => p.open && !p.merged && !p.owner && !p.draft && !/\/street-infra\//.test(p.url || ""));
-  const waitingInQueueOf = (s) => {
-    const live = liveOf(s);
-    return live.length > 0 && !noQueueOf(s) && live.every((p) => p.approved && (p.labels || []).some((l) => MERGE_LABELS.includes(l)));
-  };
-  const partialOf = (s) => !!s.approved && unqueuedOf(s).length > 0;
-  const postedOf = (s) => {
-    if (!s.slackLink) return false;
-    const live = liveOf(s);
-    const links = s.slackLinks || {};
-    if (live.length && Object.keys(links).length) return live.every((p) => links[p.url]);
-    return !partialOf(s);
-  };
-  const noQueueOf = (s) => !!(s.comments && s.comments.noQueue);
-  const readyToQueue = (s) => {
-    const c = s.comments || {};
-    const st = c.status;
-    if (!st || !st.open || st.merged || !st.approved || st.ci !== "SUCCESS" || st.conflicting) return false;
-    if ((st.labels || []).some((l) => MERGE_LABELS.includes(l)) || noQueueOf(s) || postedOf(s)) return false;
-    return !c.needsYou && !c.waiting && !c.gaveUp && !factoryHolding(s);
-  };
-  const isMerged = (s) => !!(s.comments && s.comments.status && s.comments.status.merged);
+  const { outcomeOf, MERGE_LABELS, approvedOf, postedOf, noQueueOf, readyToQueue, isMerged, isReviewOnly, agentBucket, quietOf, holdStage, overrideStage, shownStage, shownLane, idleBlocked, blockedOnYou, blockedWithChief, blockedSettled, factoryHolding, knownPrUrl, planOf, labelOnlyOf } = window.cycleStatus(() => state);
 
   function strip(s) {
     const at = phaseIndex(s.phase);
@@ -410,35 +384,6 @@
     return `${lane}<div class="chip" data-comments="${esc(s.id)}" title="Show each comment, what was done and the reply">addressed ${c.addressed}${needs}${waiting}</div>${poll}`;
   }
 
-  // Waiting only for Elliot to read and approve the code: nothing is broken and no question is open.
-  const isReviewOnly = (s) => {
-    const stage = s.comments && s.comments.stage;
-    const c = s.comments || {};
-    if (factoryHolding(s)) return false;
-    if (!(s.prUrl || knownPrUrl(s)) || approvedOf(s) || postedOf(s) || isMerged(s)) return false;
-    const o = outcomeOf(s);
-    if (o === "failed" || o === "ended" || o === "finished" || o === "done") return false;
-    if (c.needsYou > 0 || c.waiting > 0 || s.attention) return false;
-    if (stage && stage.tone === "wait" && /^Awaiting re-review/.test(stage.headline || "")) return true;
-    return !stage || stage.tone === "review" || stage.tone === "work";
-  };
-
-  // Which part of the Agents list a builder sits in: what needs Elliot, what is moving, what waits on others.
-  function agentBucket(s) {
-    const o = outcomeOf(s);
-    const c = s.comments || {};
-    if (o === "failed" || o === "ended") return "needs";
-    if (chiefAskOf(s) || (factoryHolding(s) && quietOf(s))) return "needs";
-    if (blockedOnYou(s)) return "needs";
-    if (c.needsYou > 0 || s.attention || c.gaveUp || (c.roundsPaused && !postedOf(s)) || c.conflictStuck || (c.stuck && c.stuck.who === "you")) return "needs";
-    if (escalatedOf(s) || waitingOf(s)) return "parked";
-    if (isReviewOnly(s) || readyToQueue(s)) return "review";
-    if (c.waiting > 0 || o === "working") return "working";
-    if (factoryHolding(s) && !approvedOf(s) && !isMerged(s)) return "working";
-    if (approvedOf(s) || postedOf(s) || isMerged(s) || o === "sleeping" || s.phase === "human") return "parked";
-    return "working";
-  }
-
   const stackOf = (s) => (s.comments && s.comments.stack) || [];
   function stackChip(s) {
     const st = stackOf(s);
@@ -452,51 +397,6 @@
   const SPARK = '<svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 3l1.8 5.2L19 10l-5.2 1.8L12 17l-1.8-5.2L5 10l5.2-1.8z"></path><path d="M19 17l.7 2 2 .7-2 .7-.7 2-.7-2-2-.7 2-.7z"></path></svg>';
   const suggestedMark = (s) => (s.origin === "suggested" ? `<span class="nx-mark" data-tip="Auto-suggested ticket">${SPARK}</span>` : "");
 
-  const HOLD_STAGE = { headline: "Factory checks running", tone: "work" };
-  const BUILD_HOLD_STAGE = { headline: "Builder addressing review comments", tone: "work" };
-  const READY_HOLD_STAGE = { headline: "Waiting for the builder to hand over", tone: "work" };
-  const QUIET_HOLD_STAGE = { headline: "Builder stopped: see its note", tone: "need" };
-  const quietOf = (s) => {
-    const f = s.factory || {};
-    return f.enabled && f.stage === "build" && !f.awaitingFix && !f.queued && s.comments && s.comments.hasPr ? s.comments.quietSay || "" : "";
-  };
-  const stackSuffix = (f) => {
-    const p = f.prs || {};
-    return p.total > 1 ? ` (PR ${Math.min(p.done + 1, p.total)} of ${p.total})` : "";
-  };
-  const holdStage = (s) => {
-    const f = s.factory || {};
-    if (f.stage !== "build") return { ...HOLD_STAGE, headline: HOLD_STAGE.headline + stackSuffix(f) };
-    if (f.awaitingFix) return BUILD_HOLD_STAGE;
-    if (f.queued) return { headline: `Next PR waits for its CI${stackSuffix(f)}`, tone: "work" };
-    return quietOf(s) ? QUIET_HOLD_STAGE : READY_HOLD_STAGE;
-  };
-  const chiefAskOf = (s) => (((state && state.factory) || {}).questions || []).find((q) => String(q.text || "").trim().startsWith(s.id));
-  const escalatedOf = (s) => !!(s.factory && s.factory.enabled && s.factory.stage === "escalated" && s.comments && s.comments.hasPr && !isMerged(s) && !approvedOf(s));
-  const waitingOf = (s) => !!(s.factory && s.factory.enabled && s.factory.stage === "waiting" && s.comments && s.comments.hasPr && !isMerged(s));
-  const STOP_NAMES = { build: "Builder", review: "Review", intent: "Intent", blast: "Tripwire", security: "Security" };
-  const overrideStage = (s) => {
-    const ask = chiefAskOf(s);
-    if (ask) return { tone: "need", headline: "Waiting for your answer in Chief", next: String(ask.text).slice(0, 260) };
-    const real = s.comments && s.comments.stage;
-    if (real && factoryHolding(s) && (real.tone === "need" || /^Merge conflicts/.test(real.headline))) return real;
-    const f = s.factory || {};
-    if (waitingOf(s)) {
-      const prs = (f.waitingOn || []).map((n) => "#" + n).join(", ");
-      return { tone: "wait", headline: `Waiting on ${prs} to merge`, next: `${STOP_NAMES[f.waitingRole] || "A check"} says this PR depends on ${prs}. ${String(f.reason || "").slice(0, 200)} Nothing for you to do: the factory carries on when it merges or closes.` };
-    }
-    if (real && /^Awaiting re-review/.test(real.headline || "") && !factoryHolding(s) && !postedOf(s) && !approvedOf(s) && !isMerged(s)) {
-      const who = real.headline.replace(/^Awaiting re-review by /, "");
-      return { tone: "review", headline: "Ready for your approval", next: `The comments are addressed and ${who} still has to re-review. You have not posted it to Slack or queued it, so it needs your approval: approve to add mergequeue and post it. Aviator holds the PR until ${who} approves.` };
-    }
-    if (escalatedOf(s)) {
-      const name = STOP_NAMES[f.stoppedOn] || "Factory";
-      return { tone: "wait", headline: `With the chief: ${name} decision`, next: `${String(f.reason || "").slice(0, 260)} The chief of staff settles it from your recorded decisions or asks you in Chief. The checks restart when it answers or when the builder pushes a new commit.` };
-    }
-    return null;
-  };
-  const shownStage = (s) => overrideStage(s) || (factoryHolding(s) ? holdStage(s) : s.comments && s.comments.stage);
-  const shownLane = (s) => (factoryHolding(s) ? "" : (s.comments && s.comments.lane) || "");
 
   const slotLimits = (st) => `${st.liveBuilders}/${st.maxLiveBuilders} working and ${st.reviewBuilders}/${st.maxReviewBuilders} review builders are live`;
 
@@ -724,13 +624,6 @@
     const done = f.round ? `Review round ${f.round} done${f.clean ? `, ${f.clean}/${f.cleanNeeded} clean` : ""}. ` : "";
     return `${STAGE_LABEL[f.stage] || "The factory is checking it"}. ${done}`;
   };
-  const idleBlocked = (s) => !!(s.comments && !s.comments.hasPr && s.comments.idleReason);
-  const blockedBase = (s) => idleBlocked(s) || (s.phase === "human" && !(s.comments && s.comments.hasPr) && /^needs you/i.test(s.note || ""));
-  const blockedRouteOf = (s) => (s.comments && s.comments.blockedRoute) || "";
-  const blockedOnYou = (s) => blockedBase(s) && !["chief", "settled"].includes(blockedRouteOf(s));
-  const blockedWithChief = (s) => blockedBase(s) && blockedRouteOf(s) === "chief";
-  const blockedSettled = (s) => blockedBase(s) && blockedRouteOf(s) === "settled";
-  const factoryHolding = (s) => !!(s.factory && s.factory.enabled && !["human", "escalated", "waiting"].includes(s.factory.stage) && s.comments && s.comments.hasPr);
   function factoryHandoff(f) {
     const last = [...(f.history || [])].reverse().find((e) => ["handoff", "ci-red", "escalated", "head-moved"].includes(e.event));
     if (!last) return "";
@@ -1137,38 +1030,6 @@
   }
 
 
-  // The builder's own record of its PR can lag (it only lands with `phase.sh human <url>`); the comment watcher
-  // finds the PR by branch, so use that when the builder has not said yet.
-  function knownPrUrl(s) {
-    const c = s.comments;
-    if (!c || !c.hasPr || !c.repoUrl || !c.prNumber) return "";
-    return `${c.repoUrl}/pull/${c.prNumber}`;
-  }
-  function planOf(s) {
-    const st = (s.comments && s.comments.status) || {};
-    const queued = approvedOf(s);
-    const unq = unqueuedOf(s).length || 1;
-    const prs = unq === 1 ? "1 PR" : `${unq} PRs`;
-    if (noQueueOf(s)) {
-      return s.slackLink
-        ? { mode: "done", title: "Posted in Slack, merge it yourself once approved", note: "This repo has no merge queue, so there is no label to add. You posted it in Slack:" }
-        : { mode: "slack", title: "PR needs you: review it and post it", note: "This repo has no merge queue. The button only posts the PR links to Slack.", button: "Post to Slack", busy: "Posting to Slack…" };
-    }
-    if (queued && waitingInQueueOf(s)) return { mode: "wait", title: "In the merge queue", note: "Every PR is approved and queued. Nothing to do." };
-    if (queued && s.slackLink) return { mode: "done", title: "Added to the merge queue by you", note: "mergequeue is on, and it is posted in Slack:" };
-    if (queued) return { mode: "slack", title: "In the merge queue, not posted in Slack yet", note: "mergequeue is already on. The button only posts the PR links to Slack; no labels change.", button: "Post to Slack", busy: "Posting to Slack…" };
-    const fresh = partialOf(s) ? "New PRs came in after you approved. " : "";
-    const holding = !st.approved && (st.blocking || []).length ? (st.blocking || []).map((b) => "@" + b).join(", ") : "";
-    if (holding && !postedOf(s)) {
-      return { mode: "both", title: `Ready for your approval: ${holding} still to re-review`, note: `You have not posted this to Slack or queued it, so it needs your approval. The comments are addressed. Approving adds mergequeue and posts the links to Slack; Aviator holds the PR until ${holding} approves.`, button: "Approve: add mergequeue and post to Slack", busy: "Approving…" };
-    }
-    if (s.slackLink || st.approved) {
-      const why = s.slackLink ? "It is already posted in Slack." : "A reviewer already approved it.";
-      return { mode: "label", title: `${fresh || ""}Add the mergequeue label`, note: `${fresh}${why} The button adds mergequeue to ${prs} and posts nothing to Slack.`, button: "Add mergequeue label", busy: "Adding label…" };
-    }
-    return { mode: "both", title: `${fresh}PR needs you: review it and approve`, note: `${fresh}The button adds mergequeue to ${prs} and posts the links to Slack, leaving out any PR a reviewer has already approved.`, button: "Approve: add mergequeue and post to Slack", busy: "Approving…" };
-  }
-  const labelOnlyOf = (s) => planOf(s).mode === "label";
 
   async function approve(id) {
     if (confirming !== id) {

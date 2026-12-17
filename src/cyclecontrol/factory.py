@@ -67,6 +67,8 @@ SENSITIVE = re.compile(
     re.IGNORECASE,
 )
 TRUST_FLAG = "Waiting for you to trust the folder"
+SLOW_FLAG = "No verdict yet"
+STAGE_SLOW_SECONDS = 45 * 60
 ANSI = re.compile(r"\x1b\[[0-9;?]*[ -/]*[@-~]|\x1b\][^\x07]*\x07")
 COMMENT_TITLES = 3
 COMMENT_TITLE_CHARS = 80
@@ -180,6 +182,7 @@ class FactoryState:
     clean: int = 0
     review_head: str = ""
     review_started_at: float = 0.0
+    stage_started_at: float = 0.0
     fix_sent_at: float = 0.0
     awaiting_fix: bool = False
     reviewer_restarts: int = 0
@@ -923,6 +926,7 @@ class Factory:
         session.stage = role
         state.review_head = head
         state.review_started_at = self._clock()
+        state.stage_started_at = state.review_started_at
         state.awaiting_fix = False
         state.reviewer_restarts = 0
         state.cycle_restarts = 0
@@ -949,7 +953,9 @@ class Factory:
         if result is None:
             if self._on_trust_prompt(session):
                 return self._flag_trust_prompt(session, role)
-            self._clear_trust_flag(session)
+            slow = self._flag_slow_stage(session, state, role)
+            if slow:
+                return slow
             return self._restart_dead(session, state, role)
         self._clear_trust_flag(session)
         self._sessions.end_stage(session.issue.id)
@@ -993,8 +999,32 @@ class Factory:
         note(f"{session.issue.id}: {HANDOFF_NAMES[role]} is waiting on a trust prompt", str(where))
         return f"{role} is waiting for you to trust {where}"
 
+    def _flag_slow_stage(self, session: Any, state: FactoryState, role: str) -> str:
+        """A stage with no verdict long after it started, whatever the reason, is put in front of Elliot once."""
+        attention = str(getattr(session, "attention", ""))
+        if attention.startswith(TRUST_FLAG):
+            self._clear_trust_flag(session)
+        started = state.stage_started_at
+        if (
+            not started
+            or self._clock() - started < STAGE_SLOW_SECONDS
+            or attention.startswith(SLOW_FLAG)
+        ):
+            return ""
+        minutes = int((self._clock() - started) // 60)
+        self._sessions.flag_attention(
+            session.issue.id,
+            f"{SLOW_FLAG} from the {HANDOFF_NAMES[role]} after {minutes} minutes: look at its terminal.",
+        )
+        state.log("slow-stage", role=role, minutes=minutes)
+        write_state(session.git_dir, state)
+        note(
+            f"{session.issue.id}: {HANDOFF_NAMES[role]} has no verdict after {minutes} minutes", ""
+        )
+        return f"{role} has run {minutes} minutes with no verdict"
+
     def _clear_trust_flag(self, session: Any) -> None:
-        if str(getattr(session, "attention", "")).startswith(TRUST_FLAG):
+        if str(getattr(session, "attention", "")).startswith((TRUST_FLAG, SLOW_FLAG)):
             self._sessions.flag_attention(session.issue.id, "")
 
     def _advance(self, session: Any, state: FactoryState, role: str, status: dict[str, Any]) -> str:

@@ -53,3 +53,13 @@ def no_real_overrides_log(monkeypatch, tmp_path_factory):
         return (sandbox if folder == real else folder) / overrides.FILE_NAME
 
     monkeypatch.setattr(overrides, "overrides_path", path_for)
+
+
+@pytest.fixture(autouse=True)
+def no_real_checkout_search(monkeypatch):
+    """The factory looks for a PR's checkout with git and gh; a test must not scan the real disk for it."""
+    from types import SimpleNamespace
+
+    from cyclecontrol import factory
+
+    monkeypatch.setattr(factory, "workpath", SimpleNamespace(locate=lambda *args, **kwargs: None))
