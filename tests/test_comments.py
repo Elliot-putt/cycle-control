@@ -921,10 +921,10 @@ def test_a_pr_that_does_not_qualify_never_reaches_the_script(requeue_rig, change
 def test_a_needs_you_item_holds_the_requeue_back(requeue_rig):
     watcher, session, _fake, calls, _notes, _runner = requeue_rig
     watcher._store.record(
-        "o/abc#7", parse_pr(pr(threads=[thread("T1", [c(1, "sam", "Drop it")])]))[1]
+        "o/abc#7", parse_pr(pr(threads=[thread("T9", [c(9, "sam", "Drop it")])]))[1]
     )
     (session.git_dir / "spp-comments.jsonl").write_text(
-        json.dumps({"id": "t:1", "action": "needs_you", "reply": "x"}) + "\n"
+        json.dumps({"id": "t:9", "action": "needs_you", "reply": "x"}) + "\n"
     )
     watcher.tick()
     assert calls == []
@@ -2310,3 +2310,35 @@ def test_reviews_of_a_closed_pr_and_by_an_approver_stop_counting_as_waiting(tmp_
     stack = merged_store_pr(store.peek("o/r#1"), [store.peek("o/r#2")])
     rows = {row["key"]: row["state"] for row in comments_view(stack, {}, None)["items"]}
     assert rows["r:9"] == "skipped" and rows["r:2"] == "delivered"
+
+
+def test_a_comment_the_builder_marked_needs_you_stops_needing_you_once_its_thread_is_resolved(
+    tmp_path,
+):
+    store = CommentStore(tmp_path / "c.json")
+    store.record("o/r#1", [], 900.0)
+    store.record(
+        "o/r#1",
+        [
+            ReviewItem(
+                "t:5",
+                "thread",
+                "coderabbitai",
+                False,
+                True,
+                "HEIC keeps GPS",
+                "a.php",
+                3,
+                "u",
+                "T5",
+                1,
+            )
+        ],
+        1000.0,
+    )
+    store.mark_delivered("o/r#1", 1000.0)
+    actions = {"t:5": {"action": "needs_you", "reply": "Options: 1, 2", "at": "2026-12-17"}}
+    assert comments_view(store.peek("o/r#1"), actions, None)["needsYou"] == 1
+    store.pr("o/r#1")["resolved_threads"] = ["T5"]
+    view = comments_view(store.peek("o/r#1"), actions, None)
+    assert view["needsYou"] == 0 and view["items"][0]["state"] == "answered"

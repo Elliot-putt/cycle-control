@@ -15,6 +15,7 @@ from cyclecontrol.worktrees import WorktreeError, git_dir
 
 logger = logging.getLogger(__name__)
 
+SIZE_EXCEPTION_FILE = "spp-size-exception.json"
 _RESOLVED: dict[str, Path | None] = {}
 
 
@@ -47,3 +48,12 @@ def write_everywhere(session: Any, name: str, text: str) -> None:
             (directory / name).write_text(text)
         except OSError:
             logger.warning("Could not write %s into %s", name, directory)
+
+
+def remove_everywhere(session: Any, name: str) -> None:
+    """Remove a file from every one of the session's git dirs."""
+    for directory in state_dirs(session):
+        try:
+            (directory / name).unlink(missing_ok=True)
+        except OSError:
+            logger.warning("Could not remove %s from %s", name, directory)

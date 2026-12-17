@@ -1183,7 +1183,7 @@ def comments_view(
             item.get("pr_approvers") or list((store_pr.get("state") or {}).get("approvers") or []),
         ):
             state = "skipped"
-        if state in ("queued", "delivered") and item.get("thread_id") in store_pr.get(
+        if state in ("queued", "delivered", "needs_you") and item.get("thread_id") in store_pr.get(
             "resolved_threads", []
         ):
             # Resolved on GitHub (the builder, or you): nothing is waiting, whether or not it reported back.

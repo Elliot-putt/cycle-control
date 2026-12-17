@@ -36,3 +36,20 @@ def no_real_docker(monkeypatch):
 def isolated_nextup_log(monkeypatch, tmp_path):
     """A test that builds the app must never write to the real Next up decision log."""
     monkeypatch.setenv("NEXTUP_LOG_FILE", str(tmp_path / "nextup.jsonl"))
+
+
+@pytest.fixture(autouse=True)
+def no_real_overrides_log(monkeypatch, tmp_path_factory):
+    """A test must never append to the real overrides log the chief of staff reads."""
+    from pathlib import Path
+
+    from cyclecontrol import overrides
+
+    real = Path("~/.cycle-control/factory").expanduser()
+    sandbox = tmp_path_factory.mktemp("overrides")
+
+    def path_for(settings):
+        folder = Path(settings.factory_dir).expanduser()
+        return (sandbox if folder == real else folder) / overrides.FILE_NAME
+
+    monkeypatch.setattr(overrides, "overrides_path", path_for)

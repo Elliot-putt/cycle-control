@@ -59,6 +59,7 @@ from cyclecontrol.nextup import (
     with_skill,
 )
 from cyclecontrol.nuke import Nuker
+from cyclecontrol.overrides import record_override
 from cyclecontrol.rebasewatch import RebaseWatcher
 from cyclecontrol.sessionlog import read_sessions
 from cyclecontrol.sessions import (
@@ -70,6 +71,7 @@ from cyclecontrol.sessions import (
     screen_text,
 )
 from cyclecontrol.slack import SlackError, post_pr_link, post_pr_links, posted_pr_links, use_token
+from cyclecontrol.statedirs import SIZE_EXCEPTION_FILE, remove_everywhere, write_everywhere
 from cyclecontrol.webhooks import (
     ENDPOINT_PATH,
     Debouncer,
@@ -1304,6 +1306,39 @@ class App:
         )
         return web.json_response({"ok": True, "outcome": outcome})
 
+    async def post_factory_size_exception(self, request: web.Request) -> web.Response:
+        """Elliot or the chief of staff lets one ticket go over the PR size limit. The kit's size gate honours the file
+        written here and nothing else, and the builder is forbidden to write it, so the decision binds."""
+        session = self.sessions.get(request.match_info["issue_id"])
+        if session is None or not session.factory:
+            return web.json_response({"error": "No factory ticket."}, status=404)
+        body = await request.json() if request.can_read_body else {}
+        reason = str(body.get("reason", "")).strip()
+        who = str(body.get("by", "")).strip() or "chief-of-staff"
+        issue_id = session.issue.id
+        if body.get("revoke"):
+            await asyncio.to_thread(remove_everywhere, session, SIZE_EXCEPTION_FILE)
+            return web.json_response({"ok": True, "granted": False})
+        if not reason:
+            return web.json_response({"error": "A reason is needed."}, status=400)
+        record = {"issue": issue_id, "reason": reason, "by": who, "at": time.time()}
+        await asyncio.to_thread(write_everywhere, session, SIZE_EXCEPTION_FILE, json.dumps(record))
+        record_override(
+            self.settings,
+            "size_exception",
+            issue_id,
+            "the PR size gate blocks the change",
+            reason,
+            who=who,
+        )
+        note(f"{issue_id}: size exception granted", f"By {who}: {reason}")
+        message = (
+            f"A size exception is now recorded for {issue_id} ({who}: {reason}). `gates.sh size` and the push and "
+            "PR hooks accept it. Say so in the PR description and the self-assessment, with the file count."
+        )
+        await asyncio.to_thread(self.sessions.wake, issue_id, message)
+        return web.json_response({"ok": True, "granted": True})
+
     async def post_factory_start(self, request: web.Request) -> web.Response:
         """Start a new factory builder on a ticket for the chief of staff, refreshing the board first so a ticket
         created a moment ago is found, and assigning it to you when nobody holds it."""
@@ -1593,6 +1628,9 @@ class App:
                 web.post("/api/factory/broadcast", self.post_factory_broadcast),
                 web.post("/api/factory/start", self.post_factory_start),
                 web.post("/api/factory/{issue_id}/retry", self.post_factory_retry),
+                web.post(
+                    "/api/factory/{issue_id}/size-exception", self.post_factory_size_exception
+                ),
                 web.post("/api/factory/{issue_id}/message", self.post_factory_message),
                 web.post("/api/factory/{issue_id}/nuke", self.post_factory_nuke),
                 web.static("/static", ASSETS, follow_symlinks=False),

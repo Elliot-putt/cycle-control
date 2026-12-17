@@ -129,3 +129,13 @@ def test_write_everywhere_reaches_every_dir(tmp_path):
     write_everywhere(session, "spp-base", "origin/develop\n")
     assert (team_git / "spp-base").read_text() == "origin/develop\n"
     assert (checkout_git / "spp-base").read_text() == "origin/develop\n"
+
+
+def test_remove_everywhere_clears_every_dir(tmp_path):
+    statedirs._RESOLVED.clear()
+    session, team_git, checkout_git = fake(tmp_path)
+    write_everywhere(session, "spp-size-exception.json", "{}")
+    statedirs.remove_everywhere(session, "spp-size-exception.json")
+    assert not (team_git / "spp-size-exception.json").exists()
+    assert not (checkout_git / "spp-size-exception.json").exists()
+    statedirs.remove_everywhere(session, "spp-size-exception.json")

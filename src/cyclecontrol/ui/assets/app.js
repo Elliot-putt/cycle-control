@@ -727,7 +727,7 @@
     const at = order[f.stage] ?? 0;
     const live = { build: s.phase === "ci" ? 1 : 0 }[f.stage] ?? at;
     const sentBack = f.stage === "build" && f.awaitingFix;
-    const rounds = f.round ? `round ${f.round} of ${f.maxRounds}` : "";
+    const rounds = f.round ? (f.round > f.maxRounds ? `round ${f.round} (the cap of ${f.maxRounds} counts review findings only)` : `round ${f.round} of ${f.maxRounds}`) : "";
     const label = (key, text) => {
       if (key === "build" && sentBack) return `↩ Build · fixing review r${f.round}`;
       if (key === "review" && f.round) return `${text} r${f.round}${sentBack ? " ✗" : ""}${f.stage === "review" || f.clean ? ` · ${f.clean}/${f.cleanNeeded} clean` : ""}`;
