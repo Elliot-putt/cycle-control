@@ -224,3 +224,11 @@ def test_nothing_is_routed_outside_the_factory(tmp_path):
     watcher._route_to_chief()
     assert inbox(chief) == []
     assert view(session, store, chief, watcher)["items"][0]["routing"] == "you"
+
+
+def test_the_chief_settling_a_question_it_put_to_elliot_closes_it(tmp_path):
+    _session, chief, _store, _watcher = rig(tmp_path)
+    append_line(chief.questions, {"type": "question", "id": "q-1", "text": "Run the backfill?"})
+    assert [q["id"] for q in chief.open_questions()] == ["q-1"]
+    chief._deliver_answer({"id": "q-1", "issue": "SLM-1", "text": "Done on all four."})
+    assert chief.open_questions() == []

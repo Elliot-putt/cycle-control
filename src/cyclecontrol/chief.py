@@ -360,6 +360,7 @@ class ChiefOfStaff:
             self.close_comment(str(answer.get("id")), "answered")
             if self.on_comment_answered is not None:
                 self.on_comment_answered(route, one_line(str(answer.get("text", ""))))
+        self._close_open_question(str(answer.get("id")), str(answer.get("text", "")))
         issue = str(answer.get("issue") or origin.get("issue") or "")
         text = one_line(str(answer.get("text", "")))
         if not issue or not text:
@@ -374,6 +375,19 @@ class ChiefOfStaff:
             self._sessions.wake(issue, message, ignore_cap=True)
         note(f"{issue}: the chief of staff answered", text[:200])
         return f"answer {answer.get('id')} sent to {issue}"
+
+    def _close_open_question(self, question_id: str, answer: str) -> None:
+        """The chief settled a question it had put to Elliot: close it so the count and the list stop showing it."""
+        if any(str(q.get("id")) == question_id for q in self.open_questions()):
+            append_line(
+                self.questions,
+                {
+                    "type": "answered",
+                    "id": question_id,
+                    "at": self._clock(),
+                    "answer": one_line(answer),
+                },
+            )
 
     def open_questions(self) -> list[dict[str, Any]]:
         asked: dict[str, dict[str, Any]] = {}
