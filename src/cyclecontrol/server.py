@@ -23,6 +23,7 @@ from aiohttp import WSMsgType, web
 
 from cyclecontrol.autopickup import AutoPickup
 from cyclecontrol.board import DEMO_CANDIDATES, Board
+from cyclecontrol.broadcast import broadcast
 from cyclecontrol.chief import ChiefOfStaff
 from cyclecontrol.comments import CommentStore, merge_label_for
 from cyclecontrol.commentwatch import QUEUE_POLL_SECONDS, CommentWatcher
@@ -73,8 +74,8 @@ from cyclecontrol.webhooks import (
     ENDPOINT_PATH,
     Debouncer,
     WebhookSupervisor,
-    parse_repos,
     install_shutdown_cleanup,
+    parse_repos,
     pr_of_event,
     signature_valid,
 )
@@ -233,8 +234,8 @@ class App:
                 settings.webhook_secret = secrets.token_hex(32)
                 save_env_value("WEBHOOK_SECRET", settings.webhook_secret)
             self.webhooks = WebhookSupervisor(repos, settings.port, settings.webhook_secret)
-            self.comments.webhook_healthy = self.webhooks.healthy
             install_shutdown_cleanup(self.webhooks)
+            self.comments.webhook_healthy = self.webhooks.healthy
         if not settings.demo:
             self.comments.find_all_by_issue = find_prs_by_issue
             self.comments.ticket_changed = self._ticket_changed
@@ -1256,6 +1257,27 @@ class App:
         )
         return web.json_response({"ok": True, "outcome": outcome})
 
+    async def post_factory_broadcast(self, request: web.Request) -> web.Response:
+        body = await request.json()
+        text = str(body.get("text", "")).strip()
+        if not text:
+            return web.json_response({"error": "Text is needed."}, status=400)
+        tickets = body.get("tickets") or []
+        if isinstance(tickets, str):
+            tickets = tickets.split(",")
+        results = await broadcast(
+            self.sessions,
+            self.sessions.pending,
+            text,
+            [str(t) for t in tickets],
+            wake=bool(body.get("wake")),
+            live_only=bool(body.get("liveOnly")),
+        )
+        counts: dict[str, int] = {}
+        for result in results:
+            counts[result["status"]] = counts.get(result["status"], 0) + 1
+        return web.json_response({"results": results, "counts": counts})
+
     async def post_factory_message(self, request: web.Request) -> web.Response:
         session = self.sessions.get(request.match_info["issue_id"])
         if session is None or not session.factory:
@@ -1459,6 +1481,7 @@ class App:
                 web.post("/api/factory/chief/send", self.post_chief_send),
                 web.post("/api/factory/questions/{question_id}/answer", self.post_question_answer),
                 web.get("/api/factory/sessions", self.get_factory_sessions),
+                web.post("/api/factory/broadcast", self.post_factory_broadcast),
                 web.post("/api/factory/{issue_id}/retry", self.post_factory_retry),
                 web.post("/api/factory/{issue_id}/message", self.post_factory_message),
                 web.static("/static", ASSETS, follow_symlinks=False),

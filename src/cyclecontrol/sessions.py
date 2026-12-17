@@ -22,6 +22,7 @@ from cyclecontrol.activity import (
     span,
     write_demo_transcript,
 )
+from cyclecontrol.broadcast import PendingMessages, with_pending
 from cyclecontrol.busy import WATCHER
 from cyclecontrol.comments import REPO_MERGE_LABELS
 from cyclecontrol.config import Settings, TeamConfig
@@ -550,6 +551,7 @@ def memory_kill_of(session: Session) -> dict[str, str] | None:
 class SessionManager:
     def __init__(self, settings: Settings) -> None:
         self._settings = settings
+        self.pending = PendingMessages(settings.state_path.with_name("pending-messages.json"))
         self._sessions: dict[str, Session] = {}
         self._queue: list[dict] = []
         self.errors: dict[str, str] = {}
@@ -999,6 +1001,7 @@ class SessionManager:
             if prompt:
                 session.send(text=prompt)
             return "running"
+        prompt = with_pending(self.pending, issue_id, prompt)
         killed = locks.end_own(session.git_dir)
         if killed:
             logger.warning(
