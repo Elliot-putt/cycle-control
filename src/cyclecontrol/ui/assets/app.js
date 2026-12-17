@@ -442,7 +442,11 @@
   const slotLimits = (st) => `${st.liveBuilders}/${st.maxLiveBuilders} working and ${st.reviewBuilders}/${st.maxReviewBuilders} review builders are live`;
 
   const blockedReason = (s) => String(s.note || "").replace(/^needs you:?\s*/i, "");
-  const blockedChip = (s) => (blockedOnYou(s) ? `<div class="chip held" title="${esc(blockedReason(s))}">${esc(blockedReason(s))}</div>` : "");
+  const blockedChip = (s) => {
+    if (blockedWithChief(s)) return `<div class="chip dim" title="${esc(blockedReason(s))}">with the chief: ${esc(blockedReason(s))}</div>`;
+    if (blockedSettled(s)) return `<div class="chip dim" title="${esc(blockedReason(s))}">settled by the chief, waiting on the builder: ${esc(blockedReason(s))}</div>`;
+    return blockedOnYou(s) ? `<div class="chip held" title="${esc(blockedReason(s))}">${esc(blockedReason(s))}</div>` : "";
+  };
 
   function agentCard(s) {
     const o = outcomeOf(s);
@@ -453,6 +457,8 @@
     else if (approvedOf(s)) right = `<span>${noQueueOf(s) ? "you posted it in Slack" : "you added mergequeue"}</span>`;
     else if (s.slackLink) right = "<span>you posted it in Slack</span>";
     else if (blockedOnYou(s)) right = '<span class="needs">blocked: needs you</span>';
+    else if (blockedWithChief(s)) right = "<span>with the chief</span>";
+    else if (blockedSettled(s)) right = "<span>settled by the chief</span>";
     else if (o === "waiting") right = '<span class="needs">needs you</span>';
     else if (o === "failed") right = "<span>failed</span>";
     else if (o === "sleeping") right = "<span>sleeping</span>";
@@ -656,7 +662,11 @@
     const done = f.round ? `Review round ${f.round} done${f.clean ? `, ${f.clean}/${f.cleanNeeded} clean` : ""}. ` : "";
     return `Pre-release checks are still running: ${STAGE_LABEL[f.stage] || "the factory is checking it"}. ${done}`;
   };
-  const blockedOnYou = (s) => s.phase === "human" && !(s.comments && s.comments.hasPr) && /^needs you/i.test(s.note || "");
+  const blockedBase = (s) => s.phase === "human" && !(s.comments && s.comments.hasPr) && /^needs you/i.test(s.note || "");
+  const blockedRouteOf = (s) => (s.comments && s.comments.blockedRoute) || "";
+  const blockedOnYou = (s) => blockedBase(s) && !["chief", "settled"].includes(blockedRouteOf(s));
+  const blockedWithChief = (s) => blockedBase(s) && blockedRouteOf(s) === "chief";
+  const blockedSettled = (s) => blockedBase(s) && blockedRouteOf(s) === "settled";
   const factoryHolding = (s) => !!(s.factory && s.factory.enabled && !["human", "escalated"].includes(s.factory.stage) && s.comments && s.comments.hasPr);
   function factoryHandoff(f) {
     const last = [...(f.history || [])].reverse().find((e) => ["handoff", "ci-red", "escalated", "head-moved"].includes(e.event));

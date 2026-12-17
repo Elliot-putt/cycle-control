@@ -820,6 +820,23 @@ class CommentWatcher:
             return ""
         return "" if self._known_prs(session) else note
 
+    def _blocked_route(self, session: Session) -> str:
+        """Where a blocked builder's question stands: "chief" while the chief of staff is on it, "settled" once the
+        chief answered it, "you" when it was escalated to Elliot, "" when it is not routed."""
+        if self.chief is None:
+            return ""
+        note = self._blocked_note(session)
+        if not note:
+            return ""
+        item_key = f"blocked:{hashlib.sha1(note.encode()).hexdigest()[:8]}"
+        qid = self.chief.comment_question_id(session.issue.id, "blocked", item_key)
+        route = self.chief.comment_route(qid)
+        if route is None:
+            return ""
+        if route.get("closed"):
+            return "settled"
+        return self.chief.comment_status(qid)
+
     def _route_blocked(self) -> None:
         """A builder blocked on a decision with no PR becomes one question for the chief of staff, which tries
         first; the question closes when the builder moves on or a PR of its own is tracked."""
@@ -1729,6 +1746,7 @@ class CommentWatcher:
                 "stack": stack if len(stack) > 1 else [],
                 "prs": stack,
                 "hasPr": number is not None,
+                "blockedRoute": self._blocked_route(session),
                 # Some repos (consumer-v3) have no merge queue: Approve there only posts to Slack.
                 "noQueue": bool(
                     known

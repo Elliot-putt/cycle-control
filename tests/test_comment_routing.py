@@ -297,3 +297,13 @@ def test_a_builder_with_a_tracked_pr_is_not_blocked(tmp_path):
 def test_a_plain_handover_note_is_not_blocked(tmp_path):
     session, _chief, watcher = blocked_rig(tmp_path, note="https://github.com/o/r/pull/7")
     assert watcher._blocked_note(session) == ""
+
+
+def test_a_blocked_builder_shows_with_the_chief_then_settled_once_the_chief_closes_it(tmp_path):
+    session, chief, watcher = blocked_rig(tmp_path)
+    assert watcher._blocked_route(session) == ""
+    watcher._route_blocked()
+    assert watcher._blocked_route(session) == "chief"
+    qid = next(iter(chief.open_comment_routes()))
+    chief.close_comment(qid, "settled")
+    assert watcher._blocked_route(session) == "settled"
