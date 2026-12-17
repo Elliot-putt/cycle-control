@@ -1108,7 +1108,7 @@
       const why = s.slackLink ? "It is already posted in Slack." : "A reviewer already approved it.";
       return { mode: "label", title: `${fresh || ""}Add the mergequeue label`, note: `${fresh}${why} The button adds mergequeue to ${prs} and posts nothing to Slack.`, button: "Add mergequeue label", busy: "Adding label…" };
     }
-    return { mode: "both", title: `${fresh}PR needs you: review it and approve`, note: `${fresh}The button adds mergequeue to ${prs} and posts the links to Slack.`, button: "Approve: add mergequeue and post to Slack", busy: "Approving…" };
+    return { mode: "both", title: `${fresh}PR needs you: review it and approve`, note: `${fresh}The button adds mergequeue to ${prs} and posts the links to Slack, leaving out any PR a reviewer has already approved.`, button: "Approve: add mergequeue and post to Slack", busy: "Approving…" };
   }
   const labelOnlyOf = (s) => planOf(s).mode === "label";
 

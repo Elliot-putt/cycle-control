@@ -1104,6 +1104,44 @@ def test_approving_a_stack_leaves_prs_already_in_the_merge_queue_out_of_the_slac
     assert "https://github.com/o/abc/pull/10" not in session.slack_links
 
 
+def test_approving_a_stack_leaves_prs_a_reviewer_already_approved_out_of_the_slack_post(
+    tmp_path, monkeypatch
+):
+    import asyncio
+    from types import SimpleNamespace
+
+    from cyclecontrol import server
+    from cyclecontrol.github import PullRequest
+
+    app = server.App(settings_for(tmp_path, comments_file=str(tmp_path / "c.json")))
+    session = add_session(app.sessions, tmp_path, issue("SLM-1904", "ABC"), phase="human")
+    session.pty = ChattyPty("https://github.com/o/abc/pull/30\n")
+    monkeypatch.setattr(
+        app.comments,
+        "open_stack_urls",
+        lambda s: ["https://github.com/o/abc/pull/10", "https://github.com/o/abc/pull/20"],
+    )
+    monkeypatch.setattr(
+        server,
+        "get_pr",
+        lambda repo, n: PullRequest(
+            n,
+            f"PR {n}",
+            f"https://github.com/{repo}/pull/{n}",
+            False,
+            [],
+            approved=n in (10, 30),
+        ),
+    )
+    single, many = [], []
+    monkeypatch.setattr(server, "add_label", lambda *a: None)
+    monkeypatch.setattr(server, "post_pr_link", lambda *a: single.append(a[2]) or "x")
+    monkeypatch.setattr(server, "post_pr_links", lambda b, c, prs: many.append(prs) or "y")
+    request = SimpleNamespace(match_info={"issue_id": "SLM-1904"})
+    assert asyncio.run(app.post_approve(request)).status == 200
+    assert single == ["PR 20"] and many == []
+
+
 def test_the_overview_node_carries_each_prs_ci_approval_and_conflicts():
     from cyclecontrol.commentwatch import pr_node
 

@@ -1151,7 +1151,9 @@ class App:
         unposted = [
             pr
             for _, pr in prs
-            if pr.url not in session.slack_links and pr.url not in already_queued
+            if pr.url not in session.slack_links
+            and pr.url not in already_queued
+            and not pr.approved
         ]
         if not unposted or not post_slack:
             return

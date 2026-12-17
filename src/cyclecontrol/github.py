@@ -20,6 +20,7 @@ class PullRequest:
     labels: list[str]
     base: str = ""
     head: str = ""
+    approved: bool = False
 
 
 def _gh(*args: str) -> str:
@@ -55,7 +56,7 @@ def find_open_pr(repo: str, branch: str) -> PullRequest:
         "--limit",
         "1",
         "--json",
-        "number,title,url,isDraft,labels,baseRefName,headRefName",
+        "number,title,url,isDraft,labels,baseRefName,headRefName,reviewDecision",
     )
     found = json.loads(out)
     if not found:
@@ -69,6 +70,7 @@ def find_open_pr(repo: str, branch: str) -> PullRequest:
         [label["name"] for label in pr["labels"]],
         pr.get("baseRefName", ""),
         pr.get("headRefName", ""),
+        pr.get("reviewDecision") == "APPROVED",
     )
 
 
@@ -126,7 +128,7 @@ def get_pr(repo: str, number: int) -> PullRequest:
         "--repo",
         repo,
         "--json",
-        "number,title,url,isDraft,labels,baseRefName,headRefName",
+        "number,title,url,isDraft,labels,baseRefName,headRefName,reviewDecision",
     )
     pr = json.loads(out)
     return PullRequest(
@@ -137,6 +139,7 @@ def get_pr(repo: str, number: int) -> PullRequest:
         [label["name"] for label in pr["labels"]],
         pr.get("baseRefName", ""),
         pr.get("headRefName", ""),
+        pr.get("reviewDecision") == "APPROVED",
     )
 
 
