@@ -90,6 +90,11 @@
         const who = (real.reviewers || []).map((r) => "@" + r).join(", ");
         return { tone: "review", headline: "Ready for your approval", next: `The comments are addressed and ${who} still has to re-review. You have not posted it to Slack or queued it, so it needs your approval: approve to add mergequeue and post it. Aviator holds the PR until ${who} approves.` };
       }
+      if (!(s.comments && s.comments.hasPr) && (blockedSettled(s) || blockedWithChief(s))) {
+        const pr = blockedPr(s);
+        const who = blockedSettled(s) ? "settled by the chief" : "with the chief";
+        return { tone: "wait", headline: pr ? `Waiting on #${pr} to merge` : who[0].toUpperCase() + who.slice(1), next: `${blockedReason(s)} (${who}). Nothing for you to do.` };
+      }
       if (escalatedOf(s)) {
         const name = STOP_NAMES[f.stoppedOn] || "Factory";
         return { tone: "wait", headline: `With the chief: ${name} decision`, next: `${String(f.reason || "").slice(0, 260)} The chief of staff settles it from your recorded decisions or asks you in Chief. The checks restart when it answers or when the builder pushes a new commit.` };
@@ -101,6 +106,8 @@
     const idleBlocked = (s) => !!(s.comments && !s.comments.hasPr && s.comments.idleReason);
     const blockedBase = (s) => idleBlocked(s) || (s.phase === "human" && !(s.comments && s.comments.hasPr) && /^needs you/i.test(s.note || ""));
     const blockedRouteOf = (s) => (s.comments && s.comments.blockedRoute) || "";
+    const blockedReason = (s) => (idleBlocked(s) ? `went quiet asking: ${s.comments.idleReason}` : String(s.note || "").replace(/^needs you:?\s*/i, ""));
+    const blockedPr = (s) => ((String(s.note || "").match(/blocked by (?:open )?PR #(\d+)/i) || [])[1] || "");
     const blockedOnYou = (s) => blockedBase(s) && !["chief", "settled"].includes(blockedRouteOf(s));
     const blockedWithChief = (s) => blockedBase(s) && blockedRouteOf(s) === "chief";
     const blockedSettled = (s) => blockedBase(s) && blockedRouteOf(s) === "settled";
@@ -135,7 +142,14 @@
       return { mode: "both", title: `${fresh}PR needs you: review it and approve`, note: `${fresh}The button adds mergequeue to ${prs} and posts the links to Slack, leaving out any PR a reviewer has already approved.`, button: "Approve: add mergequeue and post to Slack", busy: "Approving…" };
     }
     const labelOnlyOf = (s) => planOf(s).mode === "label";
-    return { outcomeOf, MERGE_LABELS, unqueuedOf, approvedOf, liveOf, waitingInQueueOf, partialOf, postedOf, noQueueOf, readyToQueue, isMerged, isReviewOnly, agentBucket, HOLD_STAGE, BUILD_HOLD_STAGE, READY_HOLD_STAGE, QUIET_HOLD_STAGE, quietOf, stackSuffix, holdStage, chiefAskOf, escalatedOf, waitingOf, STOP_NAMES, overrideStage, shownStage, shownLane, idleBlocked, blockedBase, blockedRouteOf, blockedOnYou, blockedWithChief, blockedSettled, factoryHolding, knownPrUrl, planOf, labelOnlyOf };
+    const tagClass = (s) => {
+      const shown = shownStage(s);
+      if (isReviewOnly(s)) return "review";
+      if (shown && shown.tone === "need") return "needs";
+      if (shown && shown.tone === "wait" && (waitingOf(s) || escalatedOf(s) || blockedSettled(s) || blockedWithChief(s))) return "review";
+      return "";
+    };
+    return { tagClass, blockedReason, blockedPr, outcomeOf, MERGE_LABELS, unqueuedOf, approvedOf, liveOf, waitingInQueueOf, partialOf, postedOf, noQueueOf, readyToQueue, isMerged, isReviewOnly, agentBucket, HOLD_STAGE, BUILD_HOLD_STAGE, READY_HOLD_STAGE, QUIET_HOLD_STAGE, quietOf, stackSuffix, holdStage, chiefAskOf, escalatedOf, waitingOf, STOP_NAMES, overrideStage, shownStage, shownLane, idleBlocked, blockedBase, blockedRouteOf, blockedOnYou, blockedWithChief, blockedSettled, factoryHolding, knownPrUrl, planOf, labelOnlyOf };
   }
 
   root.cycleStatus = create;

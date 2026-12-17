@@ -216,3 +216,22 @@ test("merge conflicts on a PR under factory checks show the conflict, not the ch
   });
   assert.equal(status().shownStage(s).code, "merge_conflicts");
 });
+
+test("a ticket settled by the chief as blocked on another PR is labelled like any other wait on a PR", () => {
+  const s = session({
+    outcome: "waiting",
+    prUrl: "https://github.com/o/r/pull/1856",
+    note: "needs you: SLM-1 blocked by open PR #1856 (not on develop)",
+    comments: { hasPr: false, status: null, stage: null, prs: [], blockedRoute: "settled" },
+  });
+  const st = status();
+  assert.equal(st.shownStage(s).headline, "Waiting on #1856 to merge");
+  assert.equal(st.tagClass(s), "review");
+});
+
+test("the tag of a ticket waiting on a PR matches the tag of one waiting on the chief", () => {
+  const waiting = session({ factory: { enabled: true, stage: "waiting", waitingOn: ["9"], waitingRole: "blast", reason: "x" } });
+  const chief = session({ factory: { enabled: true, stage: "escalated", stoppedOn: "blast", reason: "x" } });
+  const st = status();
+  assert.equal(st.tagClass(waiting), st.tagClass(chief));
+});

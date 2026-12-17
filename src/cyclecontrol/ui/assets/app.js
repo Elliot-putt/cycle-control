@@ -190,7 +190,7 @@
   const session = () => (state ? state.sessions.find((s) => s.id === selected) : null);
   const dotClass = (o) => ({ working: "work", waiting: "wait", done: "done", failed: "err", ended: "err", sleeping: "done", finished: "done" })[o] || "done";
 
-  const { outcomeOf, MERGE_LABELS, approvedOf, postedOf, noQueueOf, readyToQueue, isMerged, isReviewOnly, agentBucket, quietOf, holdStage, overrideStage, shownStage, shownLane, idleBlocked, blockedOnYou, blockedWithChief, blockedSettled, factoryHolding, knownPrUrl, planOf, labelOnlyOf } = window.cycleStatus(() => state);
+  const { tagClass, blockedReason, outcomeOf, MERGE_LABELS, approvedOf, postedOf, noQueueOf, readyToQueue, isMerged, isReviewOnly, agentBucket, quietOf, holdStage, overrideStage, shownStage, shownLane, idleBlocked, blockedOnYou, blockedWithChief, blockedSettled, factoryHolding, knownPrUrl, planOf, labelOnlyOf } = window.cycleStatus(() => state);
 
   function strip(s) {
     const at = phaseIndex(s.phase);
@@ -400,7 +400,6 @@
 
   const slotLimits = (st) => `${st.liveBuilders}/${st.maxLiveBuilders} working and ${st.reviewBuilders}/${st.maxReviewBuilders} review builders are live`;
 
-  const blockedReason = (s) => (idleBlocked(s) ? `went quiet asking: ${s.comments.idleReason}` : String(s.note || "").replace(/^needs you:?\s*/i, ""));
   const blockedChip = (s) => {
     if (blockedWithChief(s)) return `<div class="chip dim" title="${esc(blockedReason(s))}">with the chief: ${esc(blockedReason(s))}</div>`;
     if (blockedSettled(s)) return `<div class="chip dim" title="${esc(blockedReason(s))}">settled by the chief, builder not running: ${esc(blockedReason(s))}</div>`;
@@ -412,7 +411,7 @@
     const label = (PHASES[phaseIndex(s.phase)] || [s.phase, s.phase === "starting" ? "starting" : s.phase])[1];
     let right = "";
     const shown = shownStage(s);
-    if (shown) right = `<span class="${isReviewOnly(s) ? "review" : shown.tone === "need" ? "needs" : ""}" title="${esc(shown.headline + ". " + (shown.next || ""))}">${esc(shown.headline.slice(0, 34))}</span>`;
+    if (shown) right = `<span class="${tagClass(s)}" title="${esc(shown.headline + ". " + (shown.next || ""))}">${esc(shown.headline.slice(0, 34))}</span>`;
     else if (approvedOf(s)) right = `<span>${noQueueOf(s) ? "you posted it in Slack" : "you added mergequeue"}</span>`;
     else if (postedOf(s)) right = "<span>you posted it in Slack</span>";
     else if (readyToQueue(s)) right = '<span class="needs">ready: add mergequeue</span>';
