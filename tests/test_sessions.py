@@ -949,7 +949,12 @@ def test_a_pr_link_the_terminal_wrapped_mid_number_is_not_read_as_a_second_pr():
     base = "https://github.com/AgentSoftware/street/pull/"
     fake = SimpleNamespace(
         _garbled=lambda url: False,
-        pty=SimpleNamespace(tail=lambda: f"{base}36\n{base}36269 and {base}41".encode()),
+        _chat_links=None,
+        labelled=[],
+        git_dir=None,
+        pty=SimpleNamespace(
+            last_output=1.0, tail=lambda: f"{base}36\n{base}36269 and {base}41".encode()
+        ),
     )
     assert sessions.Session.pr_urls_from_chat(fake) == [f"{base}36269", f"{base}41"]
 

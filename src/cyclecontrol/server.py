@@ -138,6 +138,7 @@ async def no_cache_assets(request: web.Request, handler):
 
 
 CLOCK_JUMP_SECONDS = 120
+STATE_TTL_SECONDS = 1.5
 
 
 def thread_dump() -> list[dict[str, str]]:
@@ -208,6 +209,9 @@ def stack_order(prs: list[tuple[str, PullRequest]]) -> list[tuple[str, PullReque
 class App:
     def __init__(self, settings: Settings) -> None:
         self.settings = settings
+        self._state_gen = 0
+        self._state_cached: tuple[int, float, dict] | None = None
+        self._state_inflight: tuple[int, asyncio.Future] | None = None
         if not settings.github_login and not settings.demo:
             settings.github_login = viewer_login()
         self.board = Board(settings)
@@ -538,8 +542,44 @@ class App:
             "hasWorktree": team.worktree_path(issue.id).exists(),
         }
 
+    def invalidate_state(self) -> None:
+        self._state_gen += 1
+        self._state_cached = None
+
+    @web.middleware
+    async def invalidate_state_on_writes(self, request: web.Request, handler):
+        if request.method in ("GET", "HEAD", "OPTIONS"):
+            return await handler(request)
+        self.invalidate_state()
+        try:
+            return await handler(request)
+        finally:
+            self.invalidate_state()
+
+    async def cached_state(self) -> dict:
+        """The state dict, rebuilt at most once per STATE_TTL_SECONDS and shared by concurrent requests, and never
+        served across a write: every non-GET request bumps the generation, which voids the cache and any build that
+        started before it."""
+        gen = self._state_gen
+        cached = self._state_cached
+        if cached and cached[0] == gen and time.monotonic() - cached[1] < STATE_TTL_SECONDS:
+            return cached[2]
+        inflight = self._state_inflight
+        if inflight and inflight[0] == gen:
+            return await asyncio.shield(inflight[1])
+        future = asyncio.ensure_future(asyncio.to_thread(self.state))
+        self._state_inflight = (gen, future)
+        try:
+            result = await asyncio.shield(future)
+        finally:
+            if self._state_inflight and self._state_inflight[1] is future:
+                self._state_inflight = None
+        if gen == self._state_gen:
+            self._state_cached = (gen, time.monotonic(), result)
+        return result
+
     async def get_state(self, _: web.Request) -> web.Response:
-        return web.json_response(await asyncio.to_thread(self.state))
+        return web.json_response(await self.cached_state())
 
     async def get_screen(self, request: web.Request) -> web.Response:
         """What the builder's terminal shows now, as the nudges read it: for checking why one did or did not fire."""
@@ -1374,7 +1414,7 @@ class App:
         self.chief.stop()
 
     def build(self) -> web.Application:
-        app = web.Application(middlewares=[no_cache_assets])
+        app = web.Application(middlewares=[no_cache_assets, self.invalidate_state_on_writes])
         app.cleanup_ctx.append(self.background)
         app.add_routes(
             [

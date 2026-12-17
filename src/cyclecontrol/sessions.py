@@ -310,6 +310,8 @@ class Session:
     nudged_at: float = 0.0
     nudges: int = 0
     ci_nudged_at: float = 0.0
+    _origin_repo: str | None = field(default=None, init=False, repr=False, compare=False)
+    _chat_links: tuple | None = field(default=None, init=False, repr=False, compare=False)
     ci_nudges: int = 0
     ci_escalated: bool = False
     memory_kill_handled: str = ""
@@ -364,21 +366,27 @@ class Session:
         links = self.pr_urls_from_chat()
         return links[-1] if links else ""
 
+    def _origin_repo_name(self) -> str:
+        if self._origin_repo is None:
+            try:
+                out = subprocess.run(
+                    ["git", "--git-dir", str(self.git_dir), "config", "--get", "remote.origin.url"],
+                    capture_output=True,
+                    text=True,
+                    timeout=5,
+                    check=False,
+                ).stdout.strip()
+            except (OSError, subprocess.SubprocessError):
+                out = ""
+            match = re.search(r"github\.com[:/]([\w.-]+/[\w.-]+?)(?:\.git)?$", out)
+            self._origin_repo = match.group(1) if match else ""
+        return self._origin_repo
+
     def _known_repos(self) -> set[str]:
         repos = set(REPO_MERGE_LABELS)
-        try:
-            out = subprocess.run(
-                ["git", "--git-dir", str(self.git_dir), "config", "--get", "remote.origin.url"],
-                capture_output=True,
-                text=True,
-                timeout=5,
-                check=False,
-            ).stdout.strip()
-        except (OSError, subprocess.SubprocessError):
-            out = ""
-        match = re.search(r"github\.com[:/]([\w.-]+/[\w.-]+?)(?:\.git)?$", out)
-        if match:
-            repos.add(match.group(1))
+        origin = self._origin_repo_name()
+        if origin:
+            repos.add(origin)
         for url in self.labelled:
             match = re.match(r"https://github\.com/([\w.-]+/[\w.-]+)/pull/", url)
             if match:
@@ -389,16 +397,26 @@ class Session:
         """The terminal can drop letters from a link (AgentSftware/street-prtner-platform): a repo that is
         a known repo with letters missing is that repo misread, not another repo."""
         match = re.match(r"https://github\.com/([\w.-]+/[\w.-]+)/pull/", url)
-        if not match or match.group(1) in (known := self._known_repos()):
+        if not match:
             return False
-        return any(is_subsequence(match.group(1), repo) for repo in known)
+        repo = match.group(1)
+        if repo in REPO_MERGE_LABELS:
+            return False
+        known = self._known_repos()
+        if repo in known:
+            return False
+        return any(is_subsequence(repo, other) for other in known)
 
     def pr_urls_from_chat(self) -> list[str]:
         """Every distinct PR link the builder printed, in the order it first printed them: a stack prints several."""
+        key = (self.pty.last_output, tuple(self.labelled), self.git_dir)
+        if self._chat_links is not None and self._chat_links[0] == key:
+            return list(self._chat_links[1])
         text = screen_text(self.pty.tail())
         links = [u for u in dict.fromkeys(PR_LINK.findall(text)) if not self._garbled(u)]
-        # A link the terminal wrapped mid-number reads as a prefix of the real one (pull/36 for pull/36269).
-        return drop_truncated(links)
+        result = drop_truncated(links)
+        self._chat_links = (key, result)
+        return list(result)
 
     def pr_urls(self) -> list[str]:
         recorded = PR_LINK.findall(self.progress().pr_url)
