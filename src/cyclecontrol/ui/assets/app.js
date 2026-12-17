@@ -195,6 +195,11 @@
   // Approved here means "in the merge queue": Cycle's own flag, or the PR already carries the merge label.
   const unqueuedOf = (s) => ((s.comments && s.comments.prs) || []).filter((p) => p.open && !p.merged && !p.owner && !p.draft && !/\/street-infra\//.test(p.url || "") && !(p.labels || []).some((l) => MERGE_LABELS.includes(l)));
   const approvedOf = (s) => (!!s.approved || !!(s.comments && s.comments.status && (s.comments.status.labels || []).some((l) => MERGE_LABELS.includes(l)))) && unqueuedOf(s).length === 0;
+  const liveOf = (s) => ((s.comments && s.comments.prs) || []).filter((p) => p.open && !p.merged && !p.owner && !p.draft && !/\/street-infra\//.test(p.url || ""));
+  const waitingInQueueOf = (s) => {
+    const live = liveOf(s);
+    return live.length > 0 && !noQueueOf(s) && live.every((p) => p.approved && (p.labels || []).some((l) => MERGE_LABELS.includes(l)));
+  };
   const partialOf = (s) => !!s.approved && unqueuedOf(s).length > 0;
   const noQueueOf = (s) => !!(s.comments && s.comments.noQueue);
   const isMerged = (s) => !!(s.comments && s.comments.status && s.comments.status.merged);
@@ -722,11 +727,13 @@
       const prUrl = s.prUrl || knownPrUrl(s);
       const busy = approving.has(s.id);
       const plan = planOf(s);
+      if (plan.mode !== "wait") {
       const slackLine = s.slackLink ? ` <a href="${esc(safeUrl(s.slackLink))}" target="_blank" rel="noopener">Slack message</a>.` : "";
       const button = plan.button ? `<div class="actions"><button class="ghost" data-changes="${esc(s.id)}">Request changes</button><button class="send" data-approve="${esc(s.id)}" ${busy ? "disabled" : ""}>${busy ? plan.busy : confirming === s.id ? "Confirm: " + (factoryHolding(s) ? "approve early" : plan.button) : factoryHolding(s) ? "Approve early" : plan.button}</button></div>` : "";
       const holdLine = factoryHolding(s) ? `<p class="okline">${esc(factoryProgress(s))} You can approve early, or wait for it to hand over to you.</p>` : "";
       const done = `<p class="okline">${plan.note}${slackLine}</p>${holdLine}${button}`;
       parts.push(`<div class="ask pr ${plan.mode === "done" ? "approved" : factoryHolding(s) ? "pending" : ""}"><b>${factoryHolding(s) && plan.mode !== "done" ? `<i class="spin"></i>PR open · in the factory&#39;s pre-release checks` : plan.title}</b>${[...new Set([...String(prUrl).split(/\s+/).filter(Boolean), ...stackOf(s).filter((p) => p.open && !p.merged && !p.owner).map((p) => p.url)])].map((u) => `<p>${rich(u)}</p>`).join("")}${done}</div>`);
+      }
     } else if (q || waiting) {
       const raw = q ? q.text : s.latest || "The agent is idle and waiting for your input.";
       const text = q && q.kind === "text" && q.options.length ? raw.split("\n").filter((l) => !/^\s*\d+[.)]\s/.test(l)).join("\n").trim() : raw;
@@ -1074,6 +1081,7 @@
         ? { mode: "done", title: "Posted in Slack, merge it yourself once approved", note: "This repo has no merge queue, so there is no label to add. You posted it in Slack:" }
         : { mode: "slack", title: "PR needs you: review it and post it", note: "This repo has no merge queue. The button only posts the PR links to Slack.", button: "Post to Slack", busy: "Posting to Slack…" };
     }
+    if (queued && waitingInQueueOf(s)) return { mode: "wait", title: "In the merge queue", note: "Every PR is approved and queued. Nothing to do." };
     if (queued && s.slackLink) return { mode: "done", title: "Added to the merge queue by you", note: "mergequeue is on, and it is posted in Slack:" };
     if (queued) return { mode: "slack", title: "In the merge queue, not posted in Slack yet", note: "mergequeue is already on. The button only posts the PR links to Slack; no labels change.", button: "Post to Slack", busy: "Posting to Slack…" };
     const fresh = partialOf(s) ? "New PRs came in after you approved. " : "";
