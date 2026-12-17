@@ -72,6 +72,12 @@ class Runner:
         return subprocess.CompletedProcess(argv, 0, out, "")
 
 
+@pytest.fixture(autouse=True)
+def no_real_processes(monkeypatch):
+    monkeypatch.setattr(webhooks, "process_table", lambda: "")
+    monkeypatch.setattr(server, "install_shutdown_cleanup", lambda supervisor: None)
+
+
 def supervisor(repos=(REPO,), hooks=()):
     spawner, clock, runner = Spawner(), {"now": 1000.0}, Runner(list(hooks))
     sup = WebhookSupervisor(
@@ -422,3 +428,105 @@ def test_stopping_the_app_side_stops_the_forwarders(tmp_path, monkeypatch):
     app.stop_webhooks()
     assert spawner.procs[0].terminated
     assert webhooks.ENDPOINT_PATH == "/api/webhooks/github"
+
+
+TABLE = """
+  100 /opt/homebrew/bin/gh webhook forward --repo=AgentSoftware/street-partner-platform --events=issue_comment --secret=x
+  200 /Users/e/.local/share/gh/extensions/gh-webhook/gh-webhook forward --repo=AgentSoftware/street-partner-platform
+  300 gh webhook forward --repo=AgentSoftware/street-partner-platform-2 --events=a
+  400 gh webhook forward --repo=Other/repo
+  500 vim gh webhook forward --repo=AgentSoftware/street-partner-platform
+  600 claude --repo=AgentSoftware/street-partner-platform
+  700 gh pr view --repo=AgentSoftware/street-partner-platform
+  800 gh webhook forward --repo=AgentSoftware/street-partner-platform
+"""
+
+
+def test_stray_selection_matches_only_forwarders_of_exactly_that_repo():
+    assert webhooks.stray_forwarder_pids(TABLE, REPO, {800}) == [100, 200]
+    assert webhooks.stray_forwarder_pids(TABLE, REPO, set()) == [100, 200, 800]
+    assert webhooks.stray_forwarder_pids("garbage\n\n", REPO, set()) == []
+
+
+def test_strays_get_sigterm_then_sigkill_only_if_still_alive():
+    sent, slept = [], []
+    done = webhooks.terminate_strays(
+        REPO,
+        {800},
+        lister=lambda: TABLE,
+        killer=lambda pid, sig: sent.append((pid, sig)),
+        alive=lambda pid: pid == 200,
+        sleeper=slept.append,
+    )
+    term, kill = webhooks.signal.SIGTERM, webhooks.signal.SIGKILL
+    assert done == [100, 200]
+    assert sent == [(100, term), (200, term), (200, kill)]
+    assert slept == [webhooks.STRAY_WAIT_SECONDS]
+
+
+def test_start_up_stops_strays_but_never_its_own_children():
+    calls = []
+    sup, spawner, _, _ = supervisor()
+    sup._strays = lambda repo, own: calls.append((repo, set(own)))
+    sup.start()
+    assert calls == [(REPO, set())]
+    assert len(spawner.procs) == 1
+
+
+def test_a_failing_stray_cleanup_does_not_block_start_up():
+    sup, spawner, _, _ = supervisor()
+
+    def boom(repo, own):
+        raise OSError("ps broke")
+
+    sup._strays = boom
+    sup.start()
+    assert len(spawner.procs) == 1
+
+
+def test_the_exit_warning_carries_the_code_and_last_stderr_line(caplog):
+    sup, spawner, clock, _ = supervisor()
+    sup.start()
+    proc = spawner.procs[0]
+    proc.stderr_tail = ["connecting", "Error: only one forwarder allowed"]
+    proc.exited = True
+    clock["now"] += 30
+    with caplog.at_level("WARNING"):
+        sup.check()
+    text = caplog.text
+    assert "exited with code 0 after 30s" in text
+    assert "Error: only one forwarder allowed" in text
+
+
+def test_the_exit_warning_without_stderr_says_so(caplog):
+    sup, spawner, _, _ = supervisor()
+    sup.start()
+    spawner.procs[0].exited = True
+    with caplog.at_level("WARNING"):
+        sup.check()
+    assert "no stderr" in caplog.text
+
+
+def test_the_drain_keeps_a_bounded_tail_of_stderr():
+    from collections import deque
+
+    tail = deque(maxlen=3)
+    webhooks._drain([b"a\n", b"\n", b"b\n", b"c\n", b"d\n"], tail)
+    assert list(tail) == ["b", "c", "d"]
+
+
+def test_shutdown_cleanup_stops_at_exit_and_on_sigterm(monkeypatch):
+    registered, handlers = [], {}
+    monkeypatch.setattr(webhooks.atexit, "register", registered.append)
+    monkeypatch.setattr(webhooks.signal, "getsignal", lambda n: webhooks.signal.SIG_DFL)
+    monkeypatch.setattr(webhooks.signal, "signal", lambda n, h: handlers.__setitem__(n, h))
+    killed = []
+    monkeypatch.setattr(webhooks.os, "kill", lambda pid, sig: killed.append(sig))
+    sup, spawner, _, _ = supervisor()
+    sup.start()
+    webhooks.install_shutdown_cleanup(sup)
+    assert registered == [sup.stop]
+    handlers[webhooks.signal.SIGTERM](webhooks.signal.SIGTERM, None)
+    assert spawner.procs[0].terminated
+    assert killed == [webhooks.signal.SIGTERM]
+    assert handlers[webhooks.signal.SIGTERM] == webhooks.signal.SIG_DFL

@@ -6,13 +6,17 @@ safety net, so a dead forwarder costs speed and nothing else.
 
 from __future__ import annotations
 
+import atexit
 import hashlib
 import hmac
 import json
 import logging
+import os
+import signal
 import subprocess
 import threading
 import time
+from collections import deque
 from collections.abc import Callable
 from typing import Any
 from urllib.parse import urlparse
@@ -31,6 +35,8 @@ HEALTHY_AFTER_SECONDS = 20
 FIRST_BACKOFF_SECONDS = 5
 MAX_BACKOFF_SECONDS = 120
 STOP_WAIT_SECONDS = 10
+STRAY_WAIT_SECONDS = 3
+STDERR_TAIL_LINES = 20
 DEBOUNCE_SECONDS = 3
 FORWARDER_HOOK_NAME = "cli"
 FORWARDER_HOST = "webhook-forwarder.github.com"
@@ -116,8 +122,114 @@ def remove_stale_hooks(repo: str, runner: Callable[..., Any] = subprocess.run) -
     return removed
 
 
+def _drain(stream: Any, tail: deque) -> None:
+    try:
+        for line in stream:
+            text = (
+                line.decode(errors="replace").strip()
+                if isinstance(line, bytes)
+                else str(line).strip()
+            )
+            if text:
+                tail.append(text)
+    except (OSError, ValueError):
+        return
+
+
 def spawn_process(argv: list[str]) -> subprocess.Popen:
-    return subprocess.Popen(argv, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    """Launch the forwarder with its stderr drained into a bounded tail kept on `proc.stderr_tail`."""
+    proc = subprocess.Popen(argv, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE)
+    tail: deque = deque(maxlen=STDERR_TAIL_LINES)
+    proc.stderr_tail = tail
+    if proc.stderr is not None:
+        threading.Thread(target=_drain, args=(proc.stderr, tail), daemon=True).start()
+    return proc
+
+
+def stray_forwarder_pids(table: str, repo: str, exclude: set[int]) -> list[int]:
+    """Pids in `ps -axo pid=,command=` output that are `gh webhook forward` for exactly this repo, minus excluded."""
+    pids: list[int] = []
+    wanted = f"--repo={repo}"
+    for line in table.splitlines():
+        parts = line.split()
+        if len(parts) < 4 or not parts[0].isdigit():
+            continue
+        pid = int(parts[0])
+        argv = parts[1:]
+        if pid in exclude:
+            continue
+        head = os.path.basename(argv[0])
+        extension = head == "gh-webhook" and argv[1] == "forward"
+        builtin = head == "gh" and argv[1:3] == ["webhook", "forward"]
+        if (extension or builtin) and wanted in argv:
+            pids.append(pid)
+    return pids
+
+
+def process_table() -> str:
+    try:
+        done = subprocess.run(
+            ["ps", "-axo", "pid=,command="], check=False, capture_output=True, text=True, timeout=15
+        )
+    except (OSError, subprocess.SubprocessError):
+        return ""
+    return done.stdout if done.returncode == 0 else ""
+
+
+def pid_alive(pid: int) -> bool:
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True
+    return True
+
+
+def terminate_strays(
+    repo: str,
+    exclude: set[int],
+    lister: Callable[[], str] | None = None,
+    killer: Callable[[int, int], None] = os.kill,
+    alive: Callable[[int], bool] = pid_alive,
+    sleeper: Callable[[float], None] = time.sleep,
+) -> list[int]:
+    """SIGTERM stray forwarders of this repo, wait briefly, SIGKILL any that remain. Returns the pids targeted."""
+    pids = stray_forwarder_pids((lister or process_table)(), repo, exclude)
+    for pid in pids:
+        try:
+            killer(pid, signal.SIGTERM)
+        except OSError:
+            continue
+    if pids:
+        sleeper(STRAY_WAIT_SECONDS)
+    for pid in pids:
+        if alive(pid):
+            try:
+                killer(pid, signal.SIGKILL)
+            except OSError:
+                continue
+    if pids:
+        logger.warning("Stopped stray webhook forwarders for %s: %s", repo, pids)
+    return pids
+
+
+def install_shutdown_cleanup(supervisor: Any) -> None:
+    """Stop the supervisor's forwarders at interpreter exit and on SIGTERM/SIGHUP so none is orphaned."""
+    atexit.register(supervisor.stop)
+    for number in (signal.SIGTERM, signal.SIGHUP):
+        try:
+            if signal.getsignal(number) is not signal.SIG_DFL:
+                continue
+
+            def handler(received: int, frame: Any, number: int = number) -> None:
+                supervisor.stop()
+                signal.signal(number, signal.SIG_DFL)
+                os.kill(os.getpid(), received)
+
+            signal.signal(number, handler)
+        except (ValueError, OSError):
+            continue
 
 
 class _Forwarder:
@@ -141,6 +253,7 @@ class WebhookSupervisor:
         spawn: Callable[[list[str]], Any] = spawn_process,
         clock: Callable[[], float] = time.time,
         runner: Callable[..., Any] = subprocess.run,
+        strays: Callable[[str, set[int]], Any] | None = None,
     ) -> None:
         self.repos = list(repos)
         self._port = port
@@ -148,6 +261,7 @@ class WebhookSupervisor:
         self._spawn = spawn
         self._clock = clock
         self._runner = runner
+        self._strays = strays or terminate_strays
         self._lock = threading.Lock()
         self._forwarders = {repo: _Forwarder() for repo in self.repos}
         self._running = False
@@ -155,11 +269,23 @@ class WebhookSupervisor:
     def start(self) -> None:
         """Clean up hooks a crashed run left behind, then launch a forwarder per repo."""
         for repo in self.repos:
+            self._stop_strays(repo)
             remove_stale_hooks(repo, self._runner)
         with self._lock:
             self._running = True
             for repo in self.repos:
                 self._launch(repo)
+
+    def _stop_strays(self, repo: str) -> None:
+        own = {
+            f.proc.pid
+            for f in self._forwarders.values()
+            if getattr(f.proc, "pid", None) is not None
+        }
+        try:
+            self._strays(repo, own)
+        except (OSError, RuntimeError, ValueError, subprocess.SubprocessError):
+            logger.warning("Could not stop stray webhook forwarders for %s", repo)
 
     def _launch(self, repo: str) -> None:
         forwarder = self._forwarders[repo]
@@ -189,7 +315,14 @@ class WebhookSupervisor:
                     forwarder.next_start = now + forwarder.backoff
                     forwarder.backoff = min(forwarder.backoff * 2, MAX_BACKOFF_SECONDS)
                     forwarder.proc = None
-                    logger.warning("The webhook forwarder for %s exited", repo)
+                    tail = list(getattr(proc, "stderr_tail", None) or [])
+                    logger.warning(
+                        "The webhook forwarder for %s exited with code %s after %.0fs: %s",
+                        repo,
+                        proc.poll(),
+                        ran,
+                        tail[-1] if tail else "no stderr",
+                    )
                 if forwarder.proc is None and now >= forwarder.next_start:
                     self._launch(repo)
 

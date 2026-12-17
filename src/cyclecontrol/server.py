@@ -74,6 +74,7 @@ from cyclecontrol.webhooks import (
     Debouncer,
     WebhookSupervisor,
     parse_repos,
+    install_shutdown_cleanup,
     pr_of_event,
     signature_valid,
 )
@@ -233,6 +234,7 @@ class App:
                 save_env_value("WEBHOOK_SECRET", settings.webhook_secret)
             self.webhooks = WebhookSupervisor(repos, settings.port, settings.webhook_secret)
             self.comments.webhook_healthy = self.webhooks.healthy
+            install_shutdown_cleanup(self.webhooks)
         if not settings.demo:
             self.comments.find_all_by_issue = find_prs_by_issue
             self.comments.ticket_changed = self._ticket_changed
