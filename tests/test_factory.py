@@ -946,3 +946,183 @@ def test_the_review_round_cap_counts_rounds_of_the_pr_under_review_not_the_whole
     session.pty = FakePty(alive=True, last_output=0)
     write_result(session, "changes", 3000.0, str(findings), "bug again", role="review")
     assert factory.tick()[0].startswith("SLM-1: escalated")
+
+
+STACK = "https://github.com/o/r/pull/"
+
+
+def stack_view(*cis, draft=(), merged=()):
+    prs = [
+        {
+            "url": f"{STACK}{n}",
+            "open": n not in merged,
+            "merged": n in merged,
+            "ci": ci,
+            "head": f"head{n}00000000",
+            "labels": ["size/XS"],
+            "draft": n in draft,
+            "conflicting": False,
+        }
+        for n, ci in enumerate(cis, 1)
+    ]
+    live = [p for p in prs if p["open"]]
+    lead = live[0] if live else prs[0]
+    status = {
+        "open": lead["open"],
+        "ci": lead["ci"],
+        "head": lead["head"],
+        "conflicting": False,
+        "draft": lead["draft"],
+        "labels": lead["labels"],
+    }
+    return {"hasPr": True, "status": status, "prs": prs}
+
+
+def stacked(tmp_path, view):
+    posted = []
+    now = {"t": 1000.0}
+    session = make(tmp_path)
+    sessions = FakeSessions([session])
+    factory = Factory(
+        settings(),
+        sessions,
+        lambda s: view["v"],
+        lambda: now["t"],
+        post_comment=lambda s, url, body: posted.append((url, body)),
+    )
+    return session, sessions, factory, posted, now
+
+
+def check_one_pr(session, factory, now, first_round):
+    now["t"] += 100
+    write_result(session, "pass", now["t"] + 50)
+    assert factory.tick() == ["SLM-1: clean round 1, going again"]
+    assert factory.tick() == [f"SLM-1: review round {first_round + 1} started"]
+    now["t"] += 100
+    write_result(session, "pass", now["t"] + 50)
+    assert factory.tick() == ["SLM-1: security started"]
+    now["t"] += 100
+    write_result(session, "pass", now["t"] + 50, role="security")
+
+
+def test_every_pr_of_a_stack_goes_through_the_checks_one_after_another(tmp_path):
+    view = {"v": stack_view("SUCCESS", "SUCCESS", "SUCCESS")}
+    session, sessions, factory, posted, now = stacked(tmp_path, view)
+    assert factory.tick() == ["SLM-1: review round 1 started"]
+    first = sessions.calls[-1][4]
+    assert f"PR: {STACK}1" in first and f"gh pr diff {STACK}1" in first and "stack" in first
+    check_one_pr(session, factory, now, 1)
+    assert factory.tick() == [f"SLM-1: checks passed on {STACK}1, moving to {STACK}2"]
+    assert session.stage == "build" and factory.view(session)["queued"] is True
+    assert factory.view(session)["prs"] == {"done": 1, "total": 3}
+    assert factory.tick() == ["SLM-1: review round 3 started"]
+    assert f"PR: {STACK}2" in sessions.calls[-1][4] and "head200000" in sessions.calls[-1][4]
+    state = read_state(session.git_dir)
+    assert (state.lead_pr, state.pr_round, state.stage_runs, state.clean) == (
+        f"{STACK}2",
+        1,
+        {},
+        0,
+    )
+    check_one_pr(session, factory, now, 3)
+    assert factory.tick() == [f"SLM-1: checks passed on {STACK}2, moving to {STACK}3"]
+    assert factory.tick() == ["SLM-1: review round 5 started"]
+    check_one_pr(session, factory, now, 5)
+    assert factory.tick() == ["SLM-1: every check passed, ready for human"]
+    assert session.stage == "human" and factory.view(session)["queued"] is False
+    assert [u for u, _ in posted] == [f"{STACK}1", f"{STACK}2", f"{STACK}3"]
+    assert all("Factory checks passed" in b and "Intent skipped" in b for _, b in posted)
+    assert read_state(session.git_dir).prs_done == [f"{STACK}1", f"{STACK}2", f"{STACK}3"]
+    assert factory.tick() == []
+
+
+def test_the_next_pr_waits_for_its_own_ci_and_not_the_first_prs(tmp_path):
+    view = {"v": stack_view("SUCCESS", "PENDING")}
+    session, _sessions, factory, _posted, now = stacked(tmp_path, view)
+    factory.tick()
+    check_one_pr(session, factory, now, 1)
+    factory.tick()
+    assert factory.tick() == []
+    view["v"] = stack_view("SUCCESS", "SUCCESS")
+    assert factory.tick() == ["SLM-1: review round 3 started"]
+
+
+def test_a_draft_pr_in_the_stack_is_left_until_it_is_ready(tmp_path):
+    view = {"v": stack_view("SUCCESS", "SUCCESS", draft=(2,))}
+    session, _sessions, factory, _posted, now = stacked(tmp_path, view)
+    factory.tick()
+    check_one_pr(session, factory, now, 1)
+    assert factory.tick() == ["SLM-1: every check passed, ready for human"]
+    view["v"] = stack_view("SUCCESS", "SUCCESS")
+    assert factory.tick() == ["SLM-1: new PR " + STACK + "2 joined the stack, checking it"]
+    assert session.stage == "build" and read_state(session.git_dir).prs_done == [f"{STACK}1"]
+    assert factory.tick() == ["SLM-1: review round 3 started"]
+
+
+def test_a_merged_first_pr_is_not_checked_again(tmp_path):
+    view = {"v": stack_view("SUCCESS", "SUCCESS", merged=(1,))}
+    _session, sessions, factory, _posted, _now = stacked(tmp_path, view)
+    assert factory.tick() == ["SLM-1: review round 1 started"]
+    assert f"PR: {STACK}2" in sessions.calls[-1][4]
+
+
+def test_a_ticket_that_finished_before_prs_were_tracked_does_not_start_again(tmp_path):
+    view = {"v": stack_view("SUCCESS", "SUCCESS")}
+    session, _sessions, factory, _posted, _now = stacked(tmp_path, view)
+    write_state(session.git_dir, FactoryState(stage="human", lead_pr=f"{STACK}1"))
+    session.stage = "human"
+    assert factory.tick() == []
+    assert read_state(session.git_dir).prs_done == [f"{STACK}1", f"{STACK}2"]
+    assert factory.tick() == [] and session.stage == "human"
+
+
+def test_waiting_on_another_pr_of_the_same_stack_is_not_a_wait(tmp_path):
+    view = {"v": stack_view("SUCCESS", "SUCCESS")}
+    session, _sessions, factory, _posted, _now = stacked(tmp_path, view)
+    factory.tick()
+    notes = tmp_path / "w.md"
+    notes.write_text("waits-on: #2 is the next part of this stack")
+    state = read_state(session.git_dir)
+    result = SimpleNamespace(findings_path=str(notes))
+    assert (
+        factory._wait_numbers(
+            session,
+            result,
+            f"{STACK}1",
+        )
+        == []
+    )
+    notes.write_text("waits-on: #77 other work")
+    assert factory._wait_numbers(session, result, f"{STACK}1") == ["77"]
+    assert state.stage == "review"
+
+
+class TrustPty(FakePty):
+    def __init__(self, text):
+        super().__init__(alive=True, last_output=0)
+        self.text = text
+
+    def tail(self, limit=6000):
+        return self.text.encode()
+
+
+def test_a_stage_stuck_at_the_trust_prompt_is_flagged_once_instead_of_restarted(tmp_path):
+    view = {"v": pr()}
+    session, sessions, factory = build(tmp_path, view)
+    factory.tick()
+    sessions.calls.clear()
+    flagged = []
+    sessions.flag_attention = lambda issue, message: (
+        flagged.append(message),
+        setattr(session, "attention", message),
+    )
+    session.attention = ""
+    session.work_path = "/code/dg-slm-1"
+    session.pty = TrustPty("\x1b[1CYes,\x1b[1CI\x1b[1Ctrust this\r\nfolder")
+    assert "waiting for you to trust /code/dg-slm-1" in factory.tick()[0]
+    assert len(flagged) == 1 and "trust the folder /code/dg-slm-1" in flagged[0]
+    assert factory.tick() == []
+    assert len(flagged) == 1 and not [c for c in sessions.calls if c[0] == "start_stage"]
+    session.pty = TrustPty("working on the review")
+    factory.tick()
+    assert flagged[-1] == "" and session.attention == ""

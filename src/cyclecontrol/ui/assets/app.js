@@ -419,6 +419,7 @@
     const o = outcomeOf(s);
     if (o === "failed" || o === "ended" || o === "finished" || o === "done") return false;
     if (c.needsYou > 0 || c.waiting > 0 || s.attention) return false;
+    if (stage && stage.tone === "wait" && /^Awaiting re-review/.test(stage.headline || "")) return true;
     return !stage || stage.tone === "review" || stage.tone === "work";
   };
 
@@ -457,12 +458,17 @@
   const QUIET_HOLD_STAGE = { headline: "Builder stopped: see its note", tone: "need" };
   const quietOf = (s) => {
     const f = s.factory || {};
-    return f.enabled && f.stage === "build" && !f.awaitingFix && s.comments && s.comments.hasPr ? s.comments.quietSay || "" : "";
+    return f.enabled && f.stage === "build" && !f.awaitingFix && !f.queued && s.comments && s.comments.hasPr ? s.comments.quietSay || "" : "";
+  };
+  const stackSuffix = (f) => {
+    const p = f.prs || {};
+    return p.total > 1 ? ` (PR ${Math.min(p.done + 1, p.total)} of ${p.total})` : "";
   };
   const holdStage = (s) => {
     const f = s.factory || {};
-    if (f.stage !== "build") return HOLD_STAGE;
+    if (f.stage !== "build") return { ...HOLD_STAGE, headline: HOLD_STAGE.headline + stackSuffix(f) };
     if (f.awaitingFix) return BUILD_HOLD_STAGE;
+    if (f.queued) return { headline: `Next PR waits for its CI${stackSuffix(f)}`, tone: "work" };
     return quietOf(s) ? QUIET_HOLD_STAGE : READY_HOLD_STAGE;
   };
   const chiefAskOf = (s) => (((state && state.factory) || {}).questions || []).find((q) => String(q.text || "").trim().startsWith(s.id));
@@ -478,6 +484,10 @@
     if (waitingOf(s)) {
       const prs = (f.waitingOn || []).map((n) => "#" + n).join(", ");
       return { tone: "wait", headline: `Waiting on ${prs} to merge`, next: `${STOP_NAMES[f.waitingRole] || "A check"} says this PR depends on ${prs}. ${String(f.reason || "").slice(0, 200)} Nothing for you to do: the factory carries on when it merges or closes.` };
+    }
+    if (real && /^Awaiting re-review/.test(real.headline || "") && !factoryHolding(s) && !postedOf(s) && !approvedOf(s) && !isMerged(s)) {
+      const who = real.headline.replace(/^Awaiting re-review by /, "");
+      return { tone: "review", headline: "Ready for your approval", next: `The comments are addressed and ${who} still has to re-review. You have not posted it to Slack or queued it, so it needs your approval: approve to add mergequeue and post it. Aviator holds the PR until ${who} approves.` };
     }
     if (escalatedOf(s)) {
       const name = STOP_NAMES[f.stoppedOn] || "Factory";
@@ -1150,7 +1160,7 @@
     const fresh = partialOf(s) ? "New PRs came in after you approved. " : "";
     const holding = !st.approved && (st.blocking || []).length ? (st.blocking || []).map((b) => "@" + b).join(", ") : "";
     if (holding && !postedOf(s)) {
-      return { mode: "both", title: `Waiting for ${holding} to re-review`, note: `Nothing for you to do yet: the comments are addressed. If you approve now, mergequeue is added and the links are posted to Slack, but Aviator holds the PR until ${holding} approves.`, button: "Approve anyway: add mergequeue and post to Slack", busy: "Approving…" };
+      return { mode: "both", title: `Ready for your approval: ${holding} still to re-review`, note: `You have not posted this to Slack or queued it, so it needs your approval. The comments are addressed. Approving adds mergequeue and posts the links to Slack; Aviator holds the PR until ${holding} approves.`, button: "Approve: add mergequeue and post to Slack", busy: "Approving…" };
     }
     if (s.slackLink || st.approved) {
       const why = s.slackLink ? "It is already posted in Slack." : "A reviewer already approved it.";

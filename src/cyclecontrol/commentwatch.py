@@ -130,6 +130,7 @@ def pr_node(record: dict[str, Any] | None) -> dict[str, Any]:
     state = (record or {}).get("state") or {}
     return {
         "ci": state.get("ci") or "",
+        "head": state.get("head") or "",
         "failing": list(state.get("failing") or []),
         "approved": bool(state.get("approved")),
         "conflicting": bool(state.get("conflicting")),

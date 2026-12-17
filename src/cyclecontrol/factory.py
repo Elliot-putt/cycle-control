@@ -66,6 +66,8 @@ SENSITIVE = re.compile(
     r"tenant|^\.env|^config/|^routes/|^composer\.(json|lock)$|^package(-lock)?\.json$|^docker|dockerfile)",
     re.IGNORECASE,
 )
+TRUST_FLAG = "Waiting for you to trust the folder"
+ANSI = re.compile(r"\x1b\[[0-9;?]*[ -/]*[@-~]|\x1b\][^\x07]*\x07")
 COMMENT_TITLES = 3
 COMMENT_TITLE_CHARS = 80
 POSTED_KEPT = 60
@@ -79,7 +81,7 @@ BUILDER_NOTE = (
 
 REVIEWER_PROMPT = (
     "Review {issue_id}: {title}\n{url}\n"
-    "PR: {pr}\nWorktree: {worktree} (branch {branch}, head {head}). This is review round {round}.\n\n"
+    "PR: {pr}\nWorktree: {worktree} (branch {branch}, head {head}). This is review round {round}.\n{stack}\n"
     "You are the read-only reviewer in a software factory. Never edit, commit, push or comment on the PR; the "
     "builder makes every change. Review the diff against {base} the way Elliot's reviewer rules say, and judge "
     "the ticket's code, not style the linters already cover.\n"
@@ -132,7 +134,7 @@ STAGE_MISSIONS = {
 
 STAGE_PROMPT = (
     "{label} for {issue_id}: {title}\n{url}\n"
-    "PR: {pr}\nWorktree: {worktree} (branch {branch}, head {head}).\n"
+    "PR: {pr}\nWorktree: {worktree} (branch {branch}, head {head}).\n{stack}"
     "Ticket description:\n{description}\n\n"
     "{mission}\n\n"
     "You work read-only in a software factory. Never edit, commit, push or comment on the PR; the builder makes "
@@ -188,6 +190,8 @@ class FactoryState:
     advisories: list[str] = field(default_factory=list)
     minor_loops: int = 0
     lead_pr: str = ""
+    prs_done: list[str] = field(default_factory=list)
+    pr_started_at: float = 0.0
     pr_round: int = 0
     waiting_on: list[str] = field(default_factory=list)
     waiting_role: str = ""
@@ -336,10 +340,9 @@ def touches_sensitive(files: list[str] | None) -> bool:
 
 
 def handover_comment(state: FactoryState) -> str:
-    passed = {e.get("event") for e in state.history if e.get("verdict") == "pass"}
-    skipped = {
-        e.get("role"): e.get("reason", "") for e in state.history if e.get("event") == "skipped"
-    }
+    events = [e for e in state.history if float(e.get("at") or 0) >= state.pr_started_at]
+    passed = {e.get("event") for e in events if e.get("verdict") == "pass"}
+    skipped = {e.get("role"): e.get("reason", "") for e in events if e.get("event") == "skipped"}
     parts = [f"Review {state.clean} clean round{'s' if state.clean != 1 else ''}"]
     for role, name in (("intent", "Intent"), ("blast", "Blast radius"), ("security", "Security")):
         if role in skipped and role not in passed:
@@ -362,6 +365,7 @@ def reviewer_prompt(
     previous: str,
     rulings: list[str] | None = None,
     replies: str = "",
+    stack: str = "",
 ) -> str:
     issue = session.issue
     carried = (
@@ -388,6 +392,7 @@ def reviewer_prompt(
         round=rnd,
         base=session.base,
         previous=carried,
+        stack=stack,
     )
 
 
@@ -400,7 +405,7 @@ def fix_prompt(role: str, rnd: int, result: StageResult) -> str:
     )
 
 
-def stage_prompt(role: str, session: Any, pr: str, head: str) -> str:
+def stage_prompt(role: str, session: Any, pr: str, head: str, stack: str = "") -> str:
     issue = session.issue
     return STAGE_PROMPT.format(
         label=HANDOFF_NAMES[role],
@@ -414,12 +419,27 @@ def stage_prompt(role: str, session: Any, pr: str, head: str) -> str:
         head=head[:10],
         description=(getattr(issue, "description", "") or "(none)")[:4000],
         mission=STAGE_MISSIONS[role],
+        stack=stack,
     )
 
 
 def status_of(view: dict[str, Any]) -> dict[str, Any]:
     status = view.get("status") or {}
     return status if view.get("hasPr") and status.get("open") else {}
+
+
+def live_prs(prs: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """The PRs of a ticket's stack that are still open and are this ticket's own to check."""
+    return [p for p in prs if p.get("open", True) and not p.get("merged") and not p.get("owner")]
+
+
+def pick_pr(prs: list[dict[str, Any]], done: list[str]) -> dict[str, Any] | None:
+    """The PR the factory works on now: the first live, ready-for-review PR it has not finished, else the first
+    live one, else the first listed."""
+    live = live_prs(prs)
+    fresh = [p for p in live if p.get("url") not in done and not p.get("draft")]
+    chosen = fresh or live or prs[:1]
+    return chosen[0] if chosen else None
 
 
 class Factory:
@@ -465,12 +485,12 @@ class Factory:
                 acted.append(f"{session.issue.id}: {action}")
         return acted
 
-    def _queue_comment(self, state: FactoryState, key: str, body: str) -> None:
+    def _queue_comment(self, state: FactoryState, key: str, body: str, pr: str = "") -> None:
         if self._post_comment is None:
             return
         if key in state.posted_comments or any(c["key"] == key for c in state.pending_comments):
             return
-        state.pending_comments.append({"key": key, "body": body, "tries": 0})
+        state.pending_comments.append({"key": key, "body": body, "tries": 0, "pr": pr})
 
     def _flush_comments(self, session: Any) -> None:
         """Post queued PR comments. A failure is logged and retried next tick, a few times, then dropped."""
@@ -480,10 +500,11 @@ class Factory:
             state = read_state(session.git_dir)
             if not state.pending_comments:
                 return
-            pr = self._pr_url(session)
+            current = self._pr_url(session, state)
             kept = []
             for item in state.pending_comments:
                 try:
+                    pr = item.get("pr") or current
                     if not pr:
                         raise RuntimeError("no PR url")
                     self._post_comment(session, pr, item["body"])
@@ -514,8 +535,25 @@ class Factory:
                     read_findings(str(entry.get("findings") or "")),
                     builder_replies(state_dirs(session), 900),
                 )
-                self._queue_comment(state, f"fix-{role}-{rnd}-{state.cycles}", body)
+                self._queue_comment(state, f"fix-{role}-{rnd}-{state.cycles}", body, state.lead_pr)
                 return
+
+    def _fresh_urls(self, session: Any, state: FactoryState) -> list[str]:
+        prs = self._pr_view(session).get("prs") or []
+        return [
+            p["url"]
+            for p in live_prs(prs)
+            if p.get("url") not in state.prs_done and not p.get("draft")
+        ]
+
+    def _stack_progress(self, session: Any, state: FactoryState) -> dict[str, Any]:
+        prs = [
+            p
+            for p in (self._pr_view(session).get("prs") or [])
+            if not p.get("owner") and not p.get("draft")
+        ]
+        done = [p for p in prs if p.get("merged") or p.get("url") in state.prs_done]
+        return {"done": len(done), "total": len(prs)}
 
     def view(self, session: Any) -> dict[str, Any]:
         if not session.factory:
@@ -532,6 +570,13 @@ class Factory:
             "awaitingFix": state.awaiting_fix,
             "reason": state.reason,
             "stoppedOn": state.stopped_on,
+            "prs": self._stack_progress(session, state),
+            "queued": bool(
+                (session.stage or state.stage) == "build"
+                and not state.awaiting_fix
+                and state.prs_done
+                and self._fresh_urls(session, state)
+            ),
             "waitingOn": state.waiting_on,
             "waitingRole": state.waiting_role,
             "history": state.history[-8:],
@@ -589,6 +634,8 @@ class Factory:
         state = state or read_state(session.git_dir)
         stage = session.stage or state.stage
         self._reset_for_new_pr(session, state)
+        if stage == "human":
+            return self._pick_up_new_pr(session, state)
         if stage == "waiting":
             return self._resume_if_unblocked(session, state)
         if stage == "build":
@@ -600,10 +647,10 @@ class Factory:
         return ""
 
     def _reset_for_new_pr(self, session: Any, state: FactoryState) -> None:
-        """A ticket can be split into several PRs, one after another. The caps on later checks and minor-only
-        loops belong to the PR under review, so they start again when the lead PR changes."""
-        pr = self._pr_url(session)
-        if not pr or pr == state.lead_pr:
+        """A ticket can be split into several PRs, each checked in turn. The caps on later checks and minor-only
+        loops belong to the PR under review, so they start again when the PR under review changes."""
+        pr = self._pr_url(session, state)
+        if not pr or pr == state.lead_pr or pr in state.prs_done:
             return
         if state.lead_pr:
             state.stage_runs = {}
@@ -611,21 +658,61 @@ class Factory:
             state.advisories = []
             state.pr_round = 0
             state.clean = 0
+            state.cycles = 0
+            state.same_head = 0
+            state.review_head = ""
+            state.awaiting_fix = False
+            state.reviewer_restarts = 0
+            state.cycle_restarts = 0
+            state.pr_started_at = time.time()
             state.log("pr-changed", frm=state.lead_pr, to=pr)
         state.lead_pr = pr
         write_state(session.git_dir, state)
 
-    def _wait_numbers(self, result: StageResult, pr: str) -> list[str]:
+    def _pick_up_new_pr(self, session: Any, state: FactoryState) -> str:
+        """A PR that joins the stack after the checks finished goes through the same checks. A ticket that finished
+        before PRs were tracked one by one is taken to have checked every PR it had."""
+        prs = self._pr_view(session).get("prs") or []
+        if not state.prs_done:
+            state.prs_done = [p["url"] for p in live_prs(prs) if p.get("url")]
+            write_state(session.git_dir, state)
+            return ""
+        fresh = [
+            p for p in live_prs(prs) if p.get("url") not in state.prs_done and not p.get("draft")
+        ]
+        if not fresh:
+            return ""
+        state.stage = "build"
+        session.stage = "build"
+        state.log("new-pr", pr=fresh[0]["url"])
+        write_state(session.git_dir, state)
+        self._sessions.persist_stage(session.issue.id, "build")
+        note(f"{session.issue.id}: a new PR joined the stack", fresh[0]["url"])
+        return f"new PR {fresh[0]['url']} joined the stack, checking it"
+
+    def _stack_note(self, session: Any, pr: str) -> str:
+        urls = [p["url"] for p in live_prs(self._pr_view(session).get("prs") or []) if p.get("url")]
+        if len(urls) < 2:
+            return ""
+        return (
+            f"This PR is one of {len(urls)} in a stack for this ticket ({', '.join(urls)}). The worktree may be "
+            f"checked out on another PR of the stack, so read this PR's own change with `gh pr diff {pr}` and "
+            "review only what it adds; the other PRs are checked separately.\n"
+        )
+
+    def _wait_numbers(self, session: Any, result: StageResult, pr: str) -> list[str]:
         """The other PRs a later check says this one has to wait for: its `waits-on:` findings, and no
         `blocking:` finding the builder could fix instead."""
         lines = finding_lines(read_findings(result.findings_path)) if result.findings_path else []
         if any(line.lower().startswith("blocking:") for line in lines):
             return []
-        own = re.search(r"/pull/(\d+)", pr)
+        own = {m for m in re.findall(r"/pull/(\d+)", pr)}
+        for known in self._pr_view(session).get("prs") or []:
+            own.update(re.findall(r"/pull/(\d+)", str(known.get("url") or "")))
         found: list[str] = []
         for line in lines:
             if line.lower().startswith("waits-on:"):
-                found += [n for n in re.findall(r"#(\d+)", line) if not own or n != own.group(1)]
+                found += [n for n in re.findall(r"#(\d+)", line) if n not in own]
         return list(dict.fromkeys(found))
 
     def _wait_for_prs(
@@ -659,7 +746,7 @@ class Factory:
         if now - state.waiting_checked_at < WAIT_CHECK_SECONDS:
             return ""
         state.waiting_checked_at = now
-        pr = self._pr_url(session)
+        pr = self._pr_url(session, state)
         repo = re.match(r"(https://github\.com/[\w.-]+/[\w.-]+)/pull/", pr)
         if repo is None:
             write_state(session.git_dir, state)
@@ -682,7 +769,7 @@ class Factory:
         CI is not red, so nobody has to remember to run retry. At most MAX_AUTO_RESUMES times per ticket."""
         if state.auto_resumes >= MAX_AUTO_RESUMES or not state.review_head:
             return ""
-        status = status_of(self._pr_view(session))
+        status = self._status(session, state)
         head = status.get("head")
         if (
             not head
@@ -734,7 +821,7 @@ class Factory:
         return now - state.fix_sent_at > self._settings.factory_dispute_wait_seconds
 
     def _from_build(self, session: Any, state: FactoryState) -> str:
-        status = status_of(self._pr_view(session))
+        status = self._status(session, state)
         if not self._ready_head(session, state, status):
             return ""
         state.round += 1
@@ -746,7 +833,7 @@ class Factory:
         if getattr(session, "work_path", "") and Path(session.work_path).is_dir():
             return
         pr = self._pr_url(session)
-        head = status_of(self._pr_view(session)).get("head", "")
+        head = self._status(session).get("head", "")
         if pr and head and self._tried_head.get(session.issue.id) != head:
             self._tried_head[session.issue.id] = head
             self._locate_work_path(session, pr, head)
@@ -779,7 +866,7 @@ class Factory:
         runs = state.stage_runs.get(role, 0)
         if runs >= MAX_STAGE_RUNS:
             return f"it already ran {runs} times on this PR"
-        labels = status_of(self._pr_view(session)).get("labels") or []
+        labels = self._status(session, state).get("labels") or []
         if role in ("intent", "blast") and "size/XS" in labels:
             return "the PR is size/XS"
         files = self._changed_files(pr, head)
@@ -796,7 +883,7 @@ class Factory:
     def _begin(
         self, session: Any, state: FactoryState, role: str, head: str, came_from: str
     ) -> str:
-        pr = self._pr_url(session)
+        pr = self._pr_url(session, state)
         if role in LATER_STAGES:
             reason = self._skip_reason(session, state, role, pr, head)
             if reason:
@@ -814,9 +901,10 @@ class Factory:
                 previous,
                 state.rulings,
                 builder_replies(state_dirs(session)),
+                self._stack_note(session, pr),
             )
         else:
-            prompt = stage_prompt(role, session, pr, head)
+            prompt = stage_prompt(role, session, pr, head, self._stack_note(session, pr))
         self._sessions.start_stage(
             session.issue.id,
             role,
@@ -852,17 +940,21 @@ class Factory:
         return f"{role} started"
 
     def _in_stage(self, session: Any, state: FactoryState, role: str) -> str:
-        status = status_of(self._pr_view(session))
+        status = self._status(session, state)
         if status.get("ci") in FAILED_CI:
             return self._abandon_for_ci(session, state, role)
         if role != "review" and status.get("head") and status["head"] != state.review_head:
             return self._head_moved(session, state, role)
         result = read_result(state_dirs(session), role, state.review_started_at)
         if result is None:
+            if self._on_trust_prompt(session):
+                return self._flag_trust_prompt(session, role)
+            self._clear_trust_flag(session)
             return self._restart_dead(session, state, role)
+        self._clear_trust_flag(session)
         self._sessions.end_stage(session.issue.id)
         if result.verdict == "changes" and role in LATER_STAGES:
-            numbers = self._wait_numbers(result, self._pr_url(session))
+            numbers = self._wait_numbers(session, result, self._pr_url(session, state))
             if numbers:
                 return self._wait_for_prs(session, state, role, result, numbers)
         if result.verdict == "changes" and role in LATER_STAGES and self._minor_only(result):
@@ -880,17 +972,63 @@ class Factory:
         state.log(role, verdict="pass", summary=result.summary)
         return self._advance(session, state, role, status)
 
+    @staticmethod
+    def _on_trust_prompt(session: Any) -> bool:
+        """The stage session is sitting at Claude Code's "trust this folder" question, which no one answers."""
+        tail = getattr(session.pty, "tail", None)
+        if tail is None or not session.pty.is_alive():
+            return False
+        text = re.sub(r"\s+", "", ANSI.sub("", tail().decode("utf-8", errors="replace"))).lower()
+        return "itrustthisfolder" in text
+
+    def _flag_trust_prompt(self, session: Any, role: str) -> str:
+        if str(getattr(session, "attention", "")).startswith(TRUST_FLAG):
+            return ""
+        where = getattr(session, "work_path", "") or session.worktree
+        self._sessions.flag_attention(
+            session.issue.id,
+            f"{TRUST_FLAG} {where}: the {HANDOFF_NAMES[role]} cannot start until you answer it in its "
+            "terminal (arrow down to Yes, then Enter). Claude remembers the answer for that repository.",
+        )
+        note(f"{session.issue.id}: {HANDOFF_NAMES[role]} is waiting on a trust prompt", str(where))
+        return f"{role} is waiting for you to trust {where}"
+
+    def _clear_trust_flag(self, session: Any) -> None:
+        if str(getattr(session, "attention", "")).startswith(TRUST_FLAG):
+            self._sessions.flag_attention(session.issue.id, "")
+
     def _advance(self, session: Any, state: FactoryState, role: str, status: dict[str, Any]) -> str:
         after = PIPELINE.index(role) + 1
         if after < len(PIPELINE):
             return self._begin(session, state, PIPELINE[after], status["head"], role)
-        return self._to_human(session, state, role, "every check passed")
+        return self._finish_pr(session, state, role)
+
+    def _finish_pr(self, session: Any, state: FactoryState, came_from: str) -> str:
+        """Every check passed on this PR: say so on it, then move to the next PR of the stack that has not been
+        checked, or hand the ticket to the human when there is none."""
+        pr = state.lead_pr or self._pr_url(session, state)
+        if pr and pr not in state.prs_done:
+            state.prs_done.append(pr)
+        number = pr.rsplit("/", 1)[-1] if pr else ""
+        self._queue_comment(state, f"handover-{number}", handover_comment(state), pr)
+        prs = self._pr_view(session).get("prs") or []
+        following = pick_pr(prs, state.prs_done)
+        if following is not None and following.get("url") not in state.prs_done:
+            state.stage = "build"
+            session.stage = "build"
+            state.awaiting_fix = False
+            state.review_head = ""
+            state.log("next-pr", frm=pr, to=following["url"])
+            write_state(session.git_dir, state)
+            self._sessions.persist_stage(session.issue.id, "build")
+            note(f"{session.issue.id}: checks passed on {pr}", f"Next: {following['url']}")
+            return f"checks passed on {pr}, moving to {following['url']}"
+        return self._to_human(session, state, came_from, "every check passed")
 
     def _to_human(self, session: Any, state: FactoryState, came_from: str, why: str) -> str:
         state.stage = "human"
         session.stage = "human"
         state.log("handoff", frm=came_from, to="human")
-        self._queue_comment(state, "handover", handover_comment(state))
         write_state(session.git_dir, state)
         self._sessions.persist_stage(session.issue.id, "human")
         note(f"{session.issue.id}: ready for you", why)
@@ -914,7 +1052,7 @@ class Factory:
         state.minor_loops = 0
         state.log("review", round=state.round, verdict="pass", summary=result.summary)
         if state.clean >= self._settings.factory_clean_rounds:
-            status = status_of(self._pr_view(session))
+            status = self._status(session, state)
             return self._advance(session, state, "review", status)
         state.stage = "build"
         session.stage = "build"
@@ -1061,15 +1199,22 @@ class Factory:
             )
         else:
             state.reviewer_restarts += 1
-        status = status_of(self._pr_view(session))
+        status = self._status(session, state)
         head = status.get("head") or state.review_head
-        self._locate_work_path(session, self._pr_url(session), head)
+        pr = self._pr_url(session, state)
+        self._locate_work_path(session, pr, head)
         if role == "review":
             prompt = reviewer_prompt(
-                session, self._pr_url(session), head, state.round, "", state.rulings
+                session,
+                pr,
+                head,
+                state.round,
+                "",
+                state.rulings,
+                stack=self._stack_note(session, pr),
             )
         else:
-            prompt = stage_prompt(role, session, self._pr_url(session), head)
+            prompt = stage_prompt(role, session, pr, head, self._stack_note(session, pr))
         self._sessions.start_stage(
             session.issue.id,
             role,
@@ -1109,11 +1254,29 @@ class Factory:
                 return str(entry["findings"])
         return ""
 
-    def _pr_url(self, session: Any) -> str:
+    def _pr_url(self, session: Any, state: FactoryState | None = None) -> str:
+        prs = self._pr_view(session).get("prs") or []
+        done = (state or read_state(session.git_dir)).prs_done
+        pick = pick_pr(prs, done)
+        return str(pick["url"]) if pick else session.progress().pr_url
+
+    def _status(self, session: Any, state: FactoryState | None = None) -> dict[str, Any]:
+        """The status of the PR being checked: the ticket's lead PR as the view reports it, or the figures the
+        view keeps for each other PR of the stack."""
         view = self._pr_view(session)
         prs = view.get("prs") or []
-        live = [
-            p for p in prs if p.get("open", True) and not p.get("merged") and not p.get("owner")
-        ]
-        pick = live[0] if live else (prs[0] if prs else None)
-        return str(pick["url"]) if pick else session.progress().pr_url
+        entry = pick_pr(prs, (state or read_state(session.git_dir)).prs_done)
+        live = live_prs(prs)
+        if entry is None or not live or entry is live[0]:
+            return status_of(view)
+        if not view.get("hasPr") or not entry.get("open", True):
+            return {}
+        return {
+            "open": True,
+            "head": entry.get("head", ""),
+            "ci": entry.get("ci", ""),
+            "draft": bool(entry.get("draft")),
+            "conflicting": bool(entry.get("conflicting")),
+            "labels": list(entry.get("labels") or []),
+            "approved": bool(entry.get("approved")),
+        }
