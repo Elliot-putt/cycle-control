@@ -1741,6 +1741,16 @@ class CommentWatcher:
                 "headline": f"{view['waiting']} bot comment{'s' if view['waiting'] != 1 else ''} held, not sent to the builder",
                 "next": "Three rounds of bot feedback have been sent already. Open Comments to send it on or dismiss it.",
             }
+        gave_up = any(bool(self._store.notified(f"unacted-told:{k}")) for _, _, k in known)
+        stage = view.get("stage")
+        if gave_up and stage and view.get("waiting") and stage.get("tone") == "work":
+            waiting = view["waiting"]
+            view["stage"] = {
+                **stage,
+                "tone": "need",
+                "headline": f"Builder is not acting on {waiting} review comment{'s' if waiting != 1 else ''}",
+                "next": "It was sent the feedback several times and recorded nothing. Open Comments to dismiss them, or wake the builder.",
+            }
         view.update(
             {
                 "stack": stack if len(stack) > 1 else [],
@@ -1756,7 +1766,7 @@ class CommentWatcher:
                 "checkedAt": (store_pr or {}).get("checked_at", 0),
                 "lastNew": (store_pr or {}).get("last_new", 0),
                 "deliveredAt": max(delivered, default=0),
-                "gaveUp": any(bool(self._store.notified(f"unacted-told:{k}")) for _, _, k in known),
+                "gaveUp": gave_up,
                 "stuck": self._stuck_view(session, known),
                 "roundsPaused": rounds_paused,
                 "conflictStuck": any(

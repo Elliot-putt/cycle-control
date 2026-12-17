@@ -1955,6 +1955,8 @@ def test_feedback_the_builder_never_acted_on_is_sent_again_then_escalated(rig):
     watcher._retry_unacted()
     assert watcher._store.notified(f"unacted-told:{key}") is True
     assert watcher.view(session)["gaveUp"] is True
+    stage = watcher.view(session)["stage"]
+    assert stage["tone"] == "need" and "not acting" in stage["headline"]
     assert len(session.pty.sent) == 4
 
 
