@@ -434,6 +434,12 @@ class ChiefOfStaff:
                 },
             )
 
+    def close_questions_for(self, issue: str, reason: str) -> None:
+        """Close every open question about a ticket that has been shut down."""
+        for question in self.open_questions():
+            if str(question.get("issue")) == issue:
+                self._close_open_question(str(question.get("id")), reason)
+
     def open_questions(self) -> list[dict[str, Any]]:
         asked: dict[str, dict[str, Any]] = {}
         answered: set[str] = set()

@@ -1325,6 +1325,25 @@ class App:
             counts[result["status"]] = counts.get(result["status"], 0) + 1
         return web.json_response({"results": results, "counts": counts})
 
+    async def post_factory_nuke(self, request: web.Request) -> web.Response:
+        """Let the chief of staff shut a ticket down when Elliot asks: builder ended, worktree removed, ticket
+        unassigned. A ticket with an open PR is refused, because nuking would close the PR."""
+        issue = self.nuker.find_issue(request.match_info["issue_id"])
+        if issue is None:
+            return web.json_response({"error": "Unknown issue."}, status=404)
+        preview = await asyncio.to_thread(self.nuker.preview, issue)
+        pr = preview.get("pr")
+        if pr and pr.get("state") == "open":
+            return web.json_response(
+                {"error": f"{issue.id} has an open PR (#{pr['number']}); nuke it from the UI."},
+                status=409,
+            )
+        outcome = await asyncio.to_thread(self.nuker.start, issue, True)
+        if outcome == "running":
+            return web.json_response({"error": f"{issue.id} is already being nuked."}, status=409)
+        self.chief.close_questions_for(issue.id, "ticket nuked at Elliot's request")
+        return web.json_response({"ok": True, "unpushed": preview.get("unpushed", 0)}, status=202)
+
     async def post_factory_message(self, request: web.Request) -> web.Response:
         session = self.sessions.get(request.match_info["issue_id"])
         if session is None or not session.factory:
@@ -1545,6 +1564,7 @@ class App:
                 web.post("/api/factory/start", self.post_factory_start),
                 web.post("/api/factory/{issue_id}/retry", self.post_factory_retry),
                 web.post("/api/factory/{issue_id}/message", self.post_factory_message),
+                web.post("/api/factory/{issue_id}/nuke", self.post_factory_nuke),
                 web.static("/static", ASSETS, follow_symlinks=False),
             ]
         )
