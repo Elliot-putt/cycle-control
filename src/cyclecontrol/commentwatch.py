@@ -1049,6 +1049,43 @@ class CommentWatcher:
             and self._you_approved(session, team, number)
         )
 
+    def _route_stuck(
+        self, session: Session, number: int, key: str, reason: str, found: stuck.Stuck | None
+    ) -> None:
+        """A PR only Elliot can move goes to the chief of staff as one question, once per reason, and a route whose
+        reason no longer holds is closed, so the Waiting for you list and the Chief count stay true."""
+        if self.chief is None or not self._settings.factory:
+            return
+        item_key = ""
+        if found is not None and found.who == stuck.YOU:
+            digest = hashlib.sha1(found.reason.encode()).hexdigest()[:8]
+            item_key = f"stuck:{digest}"
+        for qid, route in self.chief.open_comment_routes().items():
+            item = str(route.get("item", ""))
+            if (
+                route.get("issue") == session.issue.id
+                and route.get("pr") == key
+                and item.startswith("stuck:")
+                and item != item_key
+            ):
+                self.chief.close_comment(qid, "no longer stuck on Elliot")
+        if not item_key:
+            return
+        text = (
+            f"[stuck {item_key}] {session.issue.id} PR #{number} ({key}) is approved but not merging, and only "
+            f"Elliot can move it: {reason}\n"
+            f"Settle it from decisions.md and rules.md if one already covers it; otherwise take it to Elliot "
+            f"with elliot.sh, naming the exact action he has to take and your recommendation."
+        )
+        self.chief.route_comment(
+            session.issue.id,
+            key,
+            item_key,
+            text,
+            str(session.worktree),
+            {"item": item_key, "pr": number},
+        )
+
     def _unstick(self) -> None:
         """An approved PR that is not merging: name why, and send the fix to whoever can do it."""
         for session in list(self._sessions.all()):
@@ -1061,6 +1098,8 @@ class CommentWatcher:
                 if found is not None and found.action == "approve-migrations":
                     self._approve_migrations(session, team, number, key)
                     continue
+                if found is None or found.who != stuck.YOU:
+                    self._route_stuck(session, number, key, "", None)
                 since_flag = f"stuck-since:{key}"
                 if found is None:
                     for flag in (
@@ -1080,6 +1119,8 @@ class CommentWatcher:
                 if found.who == stuck.WAIT or now - since < STUCK_ACT_AFTER_SECONDS:
                     continue
                 if found.who == stuck.YOU or not found.action:
+                    if found.who == stuck.YOU:
+                        self._route_stuck(session, number, key, found.reason, found)
                     if found.who == stuck.YOU and not self._store.notified(f"stuck-told:{key}"):
                         self._store.set_notified(f"stuck-told:{key}", True)
                         self._store.save()

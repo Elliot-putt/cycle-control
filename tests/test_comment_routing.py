@@ -232,3 +232,33 @@ def test_the_chief_settling_a_question_it_put_to_elliot_closes_it(tmp_path):
     assert [q["id"] for q in chief.open_questions()] == ["q-1"]
     chief._deliver_answer({"id": "q-1", "issue": "SLM-1", "text": "Done on all four."})
     assert chief.open_questions() == []
+
+
+def stuck_rig(tmp_path):
+    from cyclecontrol import stuck
+
+    session, chief, _store, watcher = rig(tmp_path)
+    session.issue = SimpleNamespace(id="SLM-1")
+    watcher.chief = chief
+    return session, chief, watcher, stuck
+
+
+def test_a_pr_stuck_on_elliot_becomes_one_chief_question_and_closes_when_it_clears(tmp_path):
+    session, chief, watcher, stuck = stuck_rig(tmp_path)
+    found = stuck.Stuck("migrations need your approval", stuck.YOU)
+    watcher._route_stuck(session, 7, KEY, found.reason, found)
+    watcher._route_stuck(session, 7, KEY, found.reason, found)
+    routes = chief.open_comment_routes()
+    assert len(routes) == 1
+    assert next(iter(routes.values()))["item"].startswith("stuck:")
+    watcher._route_stuck(session, 7, KEY, "", None)
+    assert chief.open_comment_routes() == {}
+
+
+def test_a_changed_reason_replaces_the_old_stuck_question(tmp_path):
+    session, chief, watcher, stuck = stuck_rig(tmp_path)
+    first = stuck.Stuck("migrations need your approval", stuck.YOU)
+    second = stuck.Stuck("ci/lint is failing and needs a person", stuck.YOU)
+    watcher._route_stuck(session, 7, KEY, first.reason, first)
+    watcher._route_stuck(session, 7, KEY, second.reason, second)
+    assert len(chief.open_comment_routes()) == 1
