@@ -76,6 +76,13 @@ def _deliver(
 ) -> dict:
     issue_id = session.issue.id
     try:
+        if session.stage_live:
+            count = pending.add(issue_id, text)
+            return {
+                "ticket": issue_id,
+                "status": "pending",
+                "reason": f"a reviewer stage is running; the builder gets it on its next wake ({count} waiting)",
+            }
         if session.pty.is_alive():
             session.send(text=text)
             return {"ticket": issue_id, "status": "sent"}
@@ -98,6 +105,12 @@ def _deliver(
             return {"ticket": issue_id, "status": "woken"}
         if outcome == "running":
             return {"ticket": issue_id, "status": "sent"}
+        if outcome == "kept":
+            return {
+                "ticket": issue_id,
+                "status": "pending",
+                "reason": "a reviewer stage is running",
+            }
         if outcome in ("queued", "held"):
             return {
                 "ticket": issue_id,

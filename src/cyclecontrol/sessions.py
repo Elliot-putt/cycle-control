@@ -278,6 +278,9 @@ def prefer_recorded(scraped: list[str], recorded: list[str]) -> list[str]:
     return [u for u in scraped if numbers.get(u.rsplit("/", 1)[1], u) == u]
 
 
+STAGE_REVIEWERS = frozenset({"review", "intent", "blast", "security"})
+
+
 @dataclass
 class Session:
     issue: Issue
@@ -353,6 +356,11 @@ class Session:
             return {"feed": [], "question": None}
         waiting = self.health(waiting_after) == "waiting"
         return {"feed": reader.feed(), "question": reader.question(waiting)}
+
+    @property
+    def stage_live(self) -> bool:
+        """A factory reviewer, not the builder, is the live process on this ticket."""
+        return self.factory and self.stage in STAGE_REVIEWERS and self.pty.is_alive()
 
     def send(self, text: str = "", key: str = "") -> None:
         if key:
@@ -997,6 +1005,10 @@ class SessionManager:
         session = self._sessions.get(issue_id)
         if session is None:
             return "unknown"
+        if session.stage_live:
+            if prompt:
+                self.pending.add(issue_id, prompt)
+            return "kept"
         if session.pty.is_alive():
             if prompt:
                 session.send(text=prompt)

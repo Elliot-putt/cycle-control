@@ -14,7 +14,7 @@ class Pty:
         return self.alive
 
 
-def fake(issue_id, alive=True, factory=True, finished=False, delay=0.0):
+def fake(issue_id, alive=True, factory=True, finished=False, delay=0.0, stage_live=False):
     sent = []
 
     def send(text="", key=""):
@@ -26,6 +26,7 @@ def fake(issue_id, alive=True, factory=True, finished=False, delay=0.0):
         pty=Pty(alive),
         factory=factory,
         finished=finished,
+        stage_live=stage_live,
         send=send,
         sent=sent,
     )
@@ -125,3 +126,11 @@ def test_pending_is_delivered_once_with_the_next_prompt(tmp_path):
     assert "- one" in prompt and "- two" in prompt and prompt.endswith("resume now")
     assert with_pending(pending, "A-1", "again") == "again"
     assert PendingMessages(tmp_path / "pending.json").count("A-1") == 0
+
+
+def test_a_ticket_whose_live_process_is_a_reviewer_keeps_the_message_for_the_builder(tmp_path):
+    reviewing = fake("SLM-1", stage_live=True)
+    results, pending = run(Manager([reviewing]), tmp_path)
+    assert reviewing.sent == []
+    assert results["SLM-1"]["status"] == "pending"
+    assert pending.count("SLM-1") == 1

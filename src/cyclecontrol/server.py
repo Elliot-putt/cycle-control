@@ -1269,6 +1269,36 @@ class App:
         )
         return web.json_response({"ok": True, "outcome": outcome})
 
+    async def post_factory_start(self, request: web.Request) -> web.Response:
+        """Start a new factory builder on a ticket for the chief of staff, refreshing the board first so a ticket
+        created a moment ago is found, and assigning it to you when nobody holds it."""
+        body = await request.json()
+        issue_id = str(body.get("issueId", "")).strip()
+        if not issue_id:
+            return web.json_response({"error": "issueId is needed."}, status=400)
+        issue = self.board.find(issue_id) or self.nextup.issue(issue_id)
+        if issue is None:
+            await asyncio.to_thread(self.board.refresh)
+            issue = self.board.find(issue_id) or self.nextup.issue(issue_id)
+        if issue is None:
+            return web.json_response({"error": f"{issue_id} is not on the board."}, status=404)
+        if not issue.is_mine:
+            if issue.assignee:
+                return web.json_response(
+                    {"error": f"{issue.id} is assigned to {issue.assignee}."}, status=409
+                )
+            try:
+                name = await asyncio.to_thread(self._assign_to_me, issue.id)
+            except (LinearError, httpx.HTTPError) as failure:
+                return web.json_response({"error": str(failure)}, status=409)
+            issue = replace(issue, assignee=name, is_mine=True)
+        self.board.adopt(issue)
+        body = {**body, "mode": body.get("mode") or "auto"}
+        response = await self._start_issue(issue, body, flags={"factory": True})
+        if response.status == 200:
+            note(f"{issue.id} started by the chief of staff", "asked by Elliot")
+        return response
+
     async def post_factory_broadcast(self, request: web.Request) -> web.Response:
         body = await request.json()
         text = str(body.get("text", "")).strip()
@@ -1298,6 +1328,14 @@ class App:
         text = str(body.get("text", "")).strip()
         if not text:
             return web.json_response({"error": "Text is needed."}, status=400)
+        if session.stage_live:
+            self.sessions.pending.add(session.issue.id, text)
+            return web.json_response(
+                {
+                    "ok": True,
+                    "kept": "a reviewer stage is running; the builder gets it on its next wake",
+                }
+            )
         if session.pty.is_alive():
             session.send(text=text)
             return web.json_response({"ok": True})
@@ -1494,6 +1532,7 @@ class App:
                 web.post("/api/factory/questions/{question_id}/answer", self.post_question_answer),
                 web.get("/api/factory/sessions", self.get_factory_sessions),
                 web.post("/api/factory/broadcast", self.post_factory_broadcast),
+                web.post("/api/factory/start", self.post_factory_start),
                 web.post("/api/factory/{issue_id}/retry", self.post_factory_retry),
                 web.post("/api/factory/{issue_id}/message", self.post_factory_message),
                 web.static("/static", ASSETS, follow_symlinks=False),

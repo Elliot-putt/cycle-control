@@ -382,7 +382,8 @@
     const noReview = s.selfReview && s.selfReview.status === "missing" ? `<div class="chip held" title="No self-review was recorded for this PR">no self-review</div>` : "";
     const staleBody = s.bodyCheck && s.bodyCheck.status === "stale" ? `<div class="chip held" title="The PR description has not been updated since the latest push">description out of date</div>` : "";
     const poll = (stuck) + noReview + staleBody + (pollLine(c) ? `<div class="chip dim" data-comments="${esc(s.id)}" title="Click for details">${esc(pollLine(c))}</div>` : "");
-    const lane = (c.lane ? `<div class="chip lane k-${esc(c.lane.replace(/[^a-z]+/g, "-"))}" data-comments="${esc(s.id)}">${esc(c.lane)}</div>` : "") + (c.blockedNote ? `<div class="chip dim" data-comments="${esc(s.id)}">${esc(c.blockedNote)}</div>` : "");
+    const laneText = shownLane(s);
+    const lane = (laneText ? `<div class="chip lane k-${esc(laneText.replace(/[^a-z]+/g, "-"))}" data-comments="${esc(s.id)}">${esc(laneText)}</div>` : "") + (c.blockedNote ? `<div class="chip dim" data-comments="${esc(s.id)}">${esc(c.blockedNote)}</div>` : "");
     if (!c.addressed && !c.needsYou && !c.waiting) return lane + poll;
     if (pickup) return `${lane}${pickup}<div class="chip" data-comments="${esc(s.id)}">addressed ${c.addressed} · ${c.waiting} waiting</div>${poll}`;
     const needs = c.needsYou ? ` · <b>${needsText(c)}</b>` : "";
@@ -394,6 +395,7 @@
   const isReviewOnly = (s) => {
     const stage = s.comments && s.comments.stage;
     const c = s.comments || {};
+    if (factoryHolding(s)) return false;
     if (!(s.prUrl || knownPrUrl(s)) || approvedOf(s) || (s.slackLink && !partialOf(s)) || isMerged(s)) return false;
     const o = outcomeOf(s);
     if (o === "failed" || o === "ended" || o === "finished" || o === "done") return false;
@@ -426,11 +428,16 @@
   const SPARK = '<svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 3l1.8 5.2L19 10l-5.2 1.8L12 17l-1.8-5.2L5 10l5.2-1.8z"></path><path d="M19 17l.7 2 2 .7-2 .7-.7 2-.7-2-2-.7 2-.7z"></path></svg>';
   const suggestedMark = (s) => (s.origin === "suggested" ? `<span class="nx-mark" data-tip="Auto-suggested ticket">${SPARK}</span>` : "");
 
+  const HOLD_STAGE = { headline: "Pre-release checks running", tone: "work" };
+  const shownStage = (s) => (factoryHolding(s) ? HOLD_STAGE : s.comments && s.comments.stage);
+  const shownLane = (s) => (factoryHolding(s) ? "" : (s.comments && s.comments.lane) || "");
+
   function agentCard(s) {
     const o = outcomeOf(s);
     const label = (PHASES[phaseIndex(s.phase)] || [s.phase, s.phase === "starting" ? "starting" : s.phase])[1];
     let right = "";
-    if (s.comments && s.comments.stage) right = `<span class="${isReviewOnly(s) ? "review" : s.comments.stage.tone === "need" ? "needs" : ""}">${esc(s.comments.stage.headline.slice(0, 34))}</span>`;
+    const shown = shownStage(s);
+    if (shown) right = `<span class="${isReviewOnly(s) ? "review" : shown.tone === "need" ? "needs" : ""}">${esc(shown.headline.slice(0, 34))}</span>`;
     else if (approvedOf(s)) right = `<span>${noQueueOf(s) ? "you posted it in Slack" : "you added mergequeue"}</span>`;
     else if (s.slackLink) right = "<span>you posted it in Slack</span>";
     else if (o === "waiting") right = '<span class="needs">needs you</span>';
@@ -1256,7 +1263,7 @@
 
   window.cycleInfo = (s) => {
     const c = s.comments || {};
-    const stage = c.stage;
+    const stage = shownStage(s);
     const bucket = isMerged(s) ? "merged" : agentBucket(s);
     const notes = [];
     if (approvedOf(s)) notes.push(noQueueOf(s) ? "You posted it in Slack" : "You added mergequeue");
@@ -1264,7 +1271,7 @@
     if (c.needsYou) notes.push(`${c.needsYou} comment${c.needsYou > 1 ? "s" : ""} need you`);
     if (c.addressed) notes.push(`addressed ${c.addressed}`);
     if (c.waiting) notes.push(`${c.waiting} waiting`);
-    if (c.lane) notes.push(c.lane);
+    if (shownLane(s)) notes.push(shownLane(s));
     if (c.gaveUp) notes.push("builder gave up");
     if (c.conflictStuck) notes.push("conflict stuck");
     if (c.roundsPaused) notes.push("review rounds paused");
