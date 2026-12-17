@@ -433,6 +433,8 @@
   const shownStage = (s) => (factoryHolding(s) ? HOLD_STAGE : s.comments && s.comments.stage);
   const shownLane = (s) => (factoryHolding(s) ? "" : (s.comments && s.comments.lane) || "");
 
+  const slotLimits = (st) => `${st.liveBuilders}/${st.maxLiveBuilders} working and ${st.reviewBuilders}/${st.maxReviewBuilders} review builders are live`;
+
   function agentCard(s) {
     const o = outcomeOf(s);
     const label = (PHASES[phaseIndex(s.phase)] || [s.phase, s.phase === "starting" ? "starting" : s.phase])[1];
@@ -997,7 +999,7 @@
       try {
         state = await api(`/api/sessions/${encodeURIComponent(selected)}/comments/${encodeURIComponent(key)}/answer`, { text });
         delete drafts[key];
-        if (state.woken === "queued") message = `${selected} is queued to wake: ${state.liveBuilders}/${state.maxLiveBuilders} builders are live. It gets your answer when it starts.`;
+        if (state.woken === "queued") message = `${selected} is queued to wake: ${slotLimits(state)}. It gets your answer when it starts.`;
       } catch (e) {
         message = /not found/i.test(e.message) ? "Restart Cycle Control to enable answering the builder." : e.message;
       }
@@ -1104,7 +1106,7 @@
     render();
     try {
       state = await api(`/api/sessions/${encodeURIComponent(id)}/wake`, { force });
-      if ((state.queue || []).some((q) => q.id === id)) message = `${id} is queued: ${state.liveBuilders}/${state.maxLiveBuilders} builders are live. It wakes when a slot frees.`;
+      if ((state.queue || []).some((q) => q.id === id)) message = `${id} is queued: ${slotLimits(state)}. It wakes when a slot frees.`;
     } catch (e) {
       message = /not found/i.test(e.message) ? "Restart Cycle Control to enable Wake." : `Wake ${id}: ${e.message}`;
     } finally {

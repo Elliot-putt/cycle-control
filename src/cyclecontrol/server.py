@@ -522,6 +522,7 @@ class App:
             "liveBuilders": len(self.sessions.live()) - len(self.sessions.reviewing()),
             "reviewBuilders": len(self.sessions.reviewing()),
             "maxLiveBuilders": self.settings.max_live_builders,
+            "maxReviewBuilders": self.settings.max_review_builders,
             "queueErrors": self.sessions.errors,
             "nukes": self.nuker.view(),
             "journal": self.journal.recent(),
@@ -655,7 +656,11 @@ class App:
 
     async def post_settings(self, request: web.Request) -> web.Response:
         body = await request.json()
-        limits = {"maxBuilders": "max_builders", "maxLiveBuilders": "max_live_builders"}
+        limits = {
+            "maxBuilders": "max_builders",
+            "maxLiveBuilders": "max_live_builders",
+            "maxReviewBuilders": "max_review_builders",
+        }
         for field, name in limits.items():
             if field not in body:
                 continue
