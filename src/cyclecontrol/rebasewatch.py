@@ -10,13 +10,14 @@ from cyclecontrol.config import Settings
 from cyclecontrol.github import GithubError, find_pr_any_state
 from cyclecontrol.rebase import RebaseAction, check_rebase, decide
 from cyclecontrol.sessions import Session, SessionManager, notify
+from cyclecontrol.statedirs import write_everywhere
 from cyclecontrol.worktrees import remote_sha
 
 logger = logging.getLogger(__name__)
 
 
 def write_base_file(session: Session) -> None:
-    (session.git_dir / "spp-base").write_text(f"origin/{session.base}\n")
+    write_everywhere(session, "spp-base", f"origin/{session.base}\n")
 
 
 def _fetch(repo: Path, *branches: str) -> None:

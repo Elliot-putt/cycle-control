@@ -67,6 +67,7 @@ from cyclecontrol.journal import note
 from cyclecontrol.locks import BuilderLockedError
 from cyclecontrol.selfassess import SelfAssessor
 from cyclecontrol.sessions import PR_OPEN_PHASES, Session, SessionManager, alert, notify
+from cyclecontrol.statedirs import state_dirs, write_everywhere
 
 logger = logging.getLogger(__name__)
 
@@ -694,7 +695,7 @@ class CommentWatcher:
             state = self._store.state_of(key) or {}
             head = state.get("head", "")
             flag = f"conflict-sent:{key}:{head}"
-            actions = read_actions(session.git_dir)
+            actions = read_actions(state_dirs(session))
             for item_key, item in list(store_pr["items"].items()):
                 if item.get("kind") != "conflict" or store_pr["resolutions"].get(item_key):
                     continue
@@ -787,7 +788,7 @@ class CommentWatcher:
                 continue
             if session.finished:
                 continue
-            actions = read_actions(session.git_dir)
+            actions = read_actions(state_dirs(session))
             for _t, _n, known_key in known:
                 if self._store.drop_settled(known_key, actions):
                     self._store.save()
@@ -960,7 +961,7 @@ class CommentWatcher:
                 head = str(state.get("head") or "")[:8]
                 if not state.get("open") or state.get("ci") != "FAILURE" or not head:
                     continue
-                action = read_actions(session.git_dir).get(f"ci:{head}", {}).get("action")
+                action = read_actions(state_dirs(session)).get(f"ci:{head}", {}).get("action")
                 if action != "needs_you":
                     continue
                 tries_flag, last_flag = f"ci-nudge:{key}:{head}", f"ci-nudge-last:{key}:{head}"
@@ -1049,7 +1050,7 @@ class CommentWatcher:
         for session in list(self._sessions.all()):
             if session.stopped or session.finished:
                 continue
-            actions = read_actions(session.git_dir)
+            actions = read_actions(state_dirs(session))
             for _t, number, k in self._known_prs(session):
                 if self.owner_elsewhere(session, k):
                     continue
@@ -1123,7 +1124,7 @@ class CommentWatcher:
             for _team, number, key in self._known_prs(session):
                 if self.owner_elsewhere(session, key):
                     continue
-                actions = read_actions(session.git_dir)
+                actions = read_actions(state_dirs(session))
                 stale = self._store.unacted(key, actions, self._clock())
                 outstanding = self._store.unacted(key, actions, self._clock(), older_than=-1)
                 count_flag, told_flag = f"redeliveries:{key}", f"unacted-told:{key}"
@@ -1250,7 +1251,7 @@ class CommentWatcher:
         number = key.rpartition("#")[2]
         return stuck.diagnose(
             state,
-            read_requeue(session.git_dir),
+            read_requeue(state_dirs(session)),
             base_state,
             base_has_builder=bool(_owner),
             auto_migrations=self._migrations_approvable(session, team, int(number), state or {}),
@@ -1457,7 +1458,7 @@ class CommentWatcher:
                 continue
             key = self.pr_key(team, number)
             state = self._store.state_of(key)
-            needs = comments_view(self._store.peek(key), read_actions(session.git_dir), None)[
+            needs = comments_view(self._store.peek(key), read_actions(state_dirs(session)), None)[
                 "needsYou"
             ]
             if not is_requeue_candidate(state, needs):
@@ -1481,7 +1482,7 @@ class CommentWatcher:
                 check=False,
                 timeout=180,
             )
-            note = read_requeue(session.git_dir)
+            note = read_requeue(state_dirs(session))
             if result.returncode == 0 and note and note.get("status") == "requeued":
                 label = merge_label_for(key.split("#")[0])
                 labels = [name for name in state.get("labels", []) if name != "blocked"]
@@ -1586,7 +1587,7 @@ class CommentWatcher:
                     continue
                 announced.add(key)
                 self._announce_pr(session, key, number)
-            requeue = read_requeue(session.git_dir)
+            requeue = read_requeue(state_dirs(session))
             flag = f"requeue:{session.issue.id}"
             if (
                 requeue
@@ -1601,7 +1602,7 @@ class CommentWatcher:
     def _announce_pr(self, session: Session, key: str, number: int) -> None:
         view = comments_view(
             self._store.peek(key),
-            read_actions(session.git_dir),
+            read_actions(state_dirs(session)),
             None,
             self._routing(session, [(None, number, key)]),
         )
@@ -1689,7 +1690,7 @@ class CommentWatcher:
         path = session.git_dir / "spp-feedback" / f"{int(self._clock())}.md"
         path.parent.mkdir(parents=True, exist_ok=True)
         self._write_pr_pointer(session, team, number)
-        context = plan_context(session.git_dir, session.issue.url)
+        context = plan_context(state_dirs(session), session.issue.url)
         context = "\n".join(filter(None, [context, self._ticket_note(session)]))
         path.write_text(
             feedback_text(
@@ -1736,8 +1737,8 @@ class CommentWatcher:
     @staticmethod
     def _write_pr_pointer(session: Session, team: TeamConfig, number: int) -> None:
         """Which PR the builder's replies belong to, so comment.sh never guesses from the checked-out branch."""
-        (session.git_dir / "spp-pr.json").write_text(
-            json.dumps({"repo": team.github_repo, "number": number})
+        write_everywhere(
+            session, "spp-pr.json", json.dumps({"repo": team.github_repo, "number": number})
         )
 
     def _revive(self, session: Session, team: TeamConfig, number: int) -> None:
@@ -1819,7 +1820,7 @@ class CommentWatcher:
                     filter(
                         None,
                         [
-                            plan_context(session.git_dir, session.issue.url),
+                            plan_context(state_dirs(session), session.issue.url),
                             self._ticket_note(session),
                         ],
                     )
@@ -1890,8 +1891,8 @@ class CommentWatcher:
         ]
         view = comments_view(
             store_pr,
-            read_actions(session.git_dir),
-            read_requeue(session.git_dir),
+            read_actions(state_dirs(session)),
+            read_requeue(state_dirs(session)),
             self._routing(session, known),
         )
         delivered = [i.get("delivered_at", 0) for i in (store_pr or {}).get("items", {}).values()]
@@ -1992,7 +1993,7 @@ class CommentWatcher:
         body = clean_draft(body)
         if not body:
             raise GithubError("The reply is empty.")
-        original = clean_draft(read_actions(session.git_dir).get(item_key, {}).get("reply", ""))
+        original = clean_draft(read_actions(state_dirs(session)).get(item_key, {}).get("reply", ""))
         unchanged = bool(original) and body == original
         text = f"{body}\n\n{MARKER}"
         repo_url = f"https://github.com/{team.github_repo}"

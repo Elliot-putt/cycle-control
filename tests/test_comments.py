@@ -2170,3 +2170,46 @@ def test_the_migration_label_is_never_added_off_street_or_without_migrations(rig
     watcher._store.numbers["ABC-12"] = 7
     watcher._unstick()
     assert added == []
+
+
+def test_the_builders_own_status_comments_are_not_feedback():
+    marked = (
+        "<!-- builder-self-assessment -->\n## Builder self-assessment\n\n- Passes that ran: none."
+    )
+    plain = "## Builder self-assessment\n\n- Passes that ran: none."
+    round_note = "**Review round 2 (Reviewer): changes requested** — 1 finding (1 minor)."
+    passed = "**Factory checks passed:** Review 2 clean rounds. Ready for human review."
+    _, items = parse_pr(
+        pr(
+            comments=[
+                c(1, "owner", marked),
+                c(2, "owner", plain),
+                c(3, "owner", round_note),
+                c(4, "owner", passed),
+                c(5, "sam", round_note),
+                c(6, "owner", "Pushed the fix, please look again."),
+            ]
+        )
+    )
+    assert keys(items) == ["c:5", "c:6"]
+
+
+def test_a_stored_status_comment_of_the_builder_no_longer_counts_as_waiting(tmp_path):
+    store = CommentStore(tmp_path / "c.json")
+    own = ReviewItem(
+        "c:1",
+        "comment",
+        "owner",
+        True,
+        False,
+        "## Builder self-assessment\n\n- Passes that ran: none.",
+    )
+    other = ReviewItem("c:2", "comment", "sam", False, False, "Please rename this.")
+    store.record("k", [], 900.0)
+    store.record("k", [own, other], 1000.0)
+    store.mark_delivered("k", 1000.0)
+    view = comments_view(store.peek("k"), {}, None)
+    states = {row["key"]: row["state"] for row in view["items"]}
+    assert states == {"c:1": "skipped", "c:2": "delivered"}
+    assert view["waiting"] == 1
+    assert store.unacted("k", {}, 5000.0) == ["c:2"]

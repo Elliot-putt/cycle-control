@@ -444,7 +444,12 @@
 
   const HOLD_STAGE = { headline: "Factory checks running", tone: "work" };
   const BUILD_HOLD_STAGE = { headline: "Builder addressing review comments", tone: "work" };
-  const holdStage = (s) => ((s.factory || {}).stage === "build" ? BUILD_HOLD_STAGE : HOLD_STAGE);
+  const READY_HOLD_STAGE = { headline: "Waiting for the builder to hand over", tone: "work" };
+  const holdStage = (s) => {
+    const f = s.factory || {};
+    if (f.stage !== "build") return HOLD_STAGE;
+    return f.awaitingFix ? BUILD_HOLD_STAGE : READY_HOLD_STAGE;
+  };
   const shownStage = (s) => (factoryHolding(s) ? holdStage(s) : s.comments && s.comments.stage);
   const shownLane = (s) => (factoryHolding(s) ? "" : (s.comments && s.comments.lane) || "");
 
@@ -669,6 +674,7 @@
   const STAGE_LABEL = { build: "The builder is fixing the reviewer's findings", review: "The reviewer is checking it", intent: "The intent reviewer is checking it", blast: "Tripwire is checking blast radius", security: "The security reviewer is checking it" };
   const factoryProgress = (s) => {
     const f = s.factory || {};
+    if (f.stage === "build" && !f.awaitingFix) return "The builder has not marked the PR ready for the factory's checks yet. ";
     const done = f.round ? `Review round ${f.round} done${f.clean ? `, ${f.clean}/${f.cleanNeeded} clean` : ""}. ` : "";
     return `${STAGE_LABEL[f.stage] || "The factory is checking it"}. ${done}`;
   };

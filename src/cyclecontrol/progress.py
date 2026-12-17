@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import re
+from collections.abc import Sequence
 from pathlib import Path
 from typing import Any
 
@@ -14,17 +15,36 @@ PR_LINK = re.compile(r"https://github\.com/[\w.-]+/[\w.-]+/pull/\d+")
 FILES = ("spp-phase.json", "spp-plan.json", "spp-gates.json", "spp-review.json")
 
 
-def progress_stamp(git_dir: Path) -> tuple[tuple[int, int], ...]:
+def _dirs(where: Path | Sequence[Path]) -> list[Path]:
+    return [where] if isinstance(where, Path) else list(where)
+
+
+def progress_stamp(where: Path | Sequence[Path]) -> tuple[tuple[int, int], ...]:
     """Changes whenever one of the progress files does, so a reader can skip re-parsing them."""
     stamp: list[tuple[int, int]] = []
-    for name in FILES:
-        try:
-            info = (git_dir / name).stat()
-        except OSError:
-            stamp.append((0, 0))
-            continue
-        stamp.append((info.st_mtime_ns, info.st_size))
+    for directory in _dirs(where):
+        for name in FILES:
+            try:
+                info = (directory / name).stat()
+            except OSError:
+                stamp.append((0, 0))
+                continue
+            stamp.append((info.st_mtime_ns, info.st_size))
     return tuple(stamp)
+
+
+def _newest(directories: list[Path], name: str) -> dict[str, Any] | None:
+    """The copy of a progress file that was written last, when a builder left one in each of several git dirs."""
+    found: list[tuple[int, dict[str, Any]]] = []
+    for directory in directories:
+        data = _load(directory / name)
+        if data is None:
+            continue
+        try:
+            found.append(((directory / name).stat().st_mtime_ns, data))
+        except OSError:
+            continue
+    return max(found, key=lambda pair: pair[0])[1] if found else None
 
 
 def _load(path: Path) -> dict[str, Any] | None:
@@ -39,11 +59,12 @@ def _strings(value: Any) -> list[str]:
     return [str(v) for v in value] if isinstance(value, list) else []
 
 
-def read_progress(git_dir: Path) -> Progress:
-    phase = _load(git_dir / "spp-phase.json") or {}
-    plan = _load(git_dir / "spp-plan.json") or {}
-    gates = _load(git_dir / "spp-gates.json")
-    review = _load(git_dir / "spp-review.json")
+def read_progress(where: Path | Sequence[Path]) -> Progress:
+    directories = _dirs(where)
+    phase = _newest(directories, "spp-phase.json") or {}
+    plan = _newest(directories, "spp-plan.json") or {}
+    gates = _newest(directories, "spp-gates.json")
+    review = _newest(directories, "spp-review.json")
     note = str(phase.get("note", ""))
     steps = [
         PlanStep(

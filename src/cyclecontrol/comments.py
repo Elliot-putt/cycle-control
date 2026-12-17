@@ -6,6 +6,7 @@ import json
 import logging
 import re
 import time
+from collections.abc import Sequence
 from dataclasses import asdict, dataclass
 from datetime import datetime
 from pathlib import Path
@@ -32,6 +33,10 @@ CODERABBIT_FINDINGS = re.compile(
 CODERABBIT_ACK = re.compile(
     r"^\W*(?:addressed in commits?|confirmed as addressed|this (?:has been|is now) (?:addressed|fixed|resolved)|resolved)\b",
     re.IGNORECASE,
+)
+SELF_ASSESSMENT_MARKER = "<!-- builder-self-assessment -->"
+OWN_STATUS_COMMENT = re.compile(
+    r"^\s*(?:\*\*Review round \d+ \(|\*\*Factory checks passed:\*\*|## Builder self-assessment)"
 )
 SETTLED_ACTIONS = ("fixed", "replied", "skipped")
 MAX_ITEM_LINES = 400
@@ -62,6 +67,23 @@ def points_inline(body: str) -> bool:
     """An approval body that only says its comments are inline asks for nothing itself."""
     text = visible(body)
     return bool(PRAISE_ONLY.match(text) or INLINE_ONLY.match(text))
+
+
+def own_status_comment(body: str, login: str, author: str) -> bool:
+    """A status comment Cycle Control or the builder's script posted on the PR under the builder's own account."""
+    if not author or login != author:
+        return False
+    return SELF_ASSESSMENT_MARKER in body or bool(OWN_STATUS_COMMENT.match(visible(body)))
+
+
+def stored_own_status(item: dict[str, Any]) -> bool:
+    """A stored comment that is one of the builder's own status comments, kept from before they were skipped."""
+    body = str(item.get("body", ""))
+    return bool(
+        item.get("kind") == "comment"
+        and item.get("is_owner")
+        and (SELF_ASSESSMENT_MARKER in body or OWN_STATUS_COMMENT.match(visible(body)))
+    )
 
 
 def noop_body(body: str) -> bool:
@@ -485,7 +507,13 @@ def parse_pr(pr: dict[str, Any]) -> tuple[PrFacts, list[ReviewItem]]:
     for comment in pr["comments"]["nodes"]:
         login = _login(comment)
         body = comment["body"]
-        if MARKER in body or _skip_bot(comment) or not body.strip() or is_coderabbit(login):
+        if (
+            MARKER in body
+            or _skip_bot(comment)
+            or not body.strip()
+            or is_coderabbit(login)
+            or own_status_comment(body, login, author)
+        ):
             continue
         items.append(
             ReviewItem(
@@ -548,12 +576,15 @@ def approval_line(state: dict[str, Any] | None, items: list[ReviewItem]) -> str:
     return f"Approval: not approved ({reason}). After fixing, re-request review from: {names or 'the reviewers who commented'}."
 
 
-def plan_context(git_dir: Path, ticket_url: str = "") -> str:
+def plan_context(where: Path | Sequence[Path], ticket_url: str = "") -> str:
     """What is already written down, so a builder can answer settled pushback itself."""
-    try:
-        plan = json.loads((git_dir / "spp-plan.json").read_text())
-    except (OSError, ValueError):
-        plan = {}
+    plan: Any = {}
+    for directory in _dirs(where):
+        try:
+            plan = json.loads((directory / "spp-plan.json").read_text())
+        except (OSError, ValueError):
+            continue
+        break
     plan = plan if isinstance(plan, dict) else {}
     lines = ["## Already documented (check before you escalate)"]
     if ticket_url:
@@ -736,6 +767,7 @@ class CommentStore:
                 delivered
                 and now - delivered > older_than
                 and item.get("kind") not in BUILDER_KINDS
+                and not stored_own_status(item)
                 and item_key not in actions
                 and not state["resolutions"].get(item_key)
                 and item.get("thread_id") not in resolved
@@ -854,34 +886,50 @@ def _recent(item: ReviewItem, now: float | None) -> bool:
     return (now or time.time()) - created < FIRST_LOOK_FRESH_SECONDS
 
 
-def read_actions(git_dir: Path) -> dict[str, dict[str, str]]:
-    """The last thing the builder recorded for each item, from spp-comments.jsonl."""
-    actions: dict[str, dict[str, str]] = {}
-    try:
-        lines = (git_dir / "spp-comments.jsonl").read_text().splitlines()
-    except OSError:
-        return actions
-    for line in lines:
+def _dirs(where: Path | Sequence[Path]) -> list[Path]:
+    return [where] if isinstance(where, Path) else list(where)
+
+
+def read_actions(where: Path | Sequence[Path]) -> dict[str, dict[str, str]]:
+    """The last thing the builder recorded for each item, from spp-comments.jsonl in one git dir or several."""
+    rows: list[dict[str, Any]] = []
+    for directory in _dirs(where):
         try:
-            row = json.loads(line)
-        except ValueError:
+            lines = (directory / "spp-comments.jsonl").read_text().splitlines()
+        except OSError:
             continue
-        if isinstance(row, dict) and row.get("id"):
-            actions[str(row["id"])] = {
-                "action": str(row.get("action", "")),
-                "reply": str(row.get("reply", "")),
-                "at": str(row.get("at", "")),
-            }
+        for line in lines:
+            try:
+                row = json.loads(line)
+            except ValueError:
+                continue
+            if isinstance(row, dict) and row.get("id"):
+                rows.append(row)
+    if len(_dirs(where)) > 1:
+        rows.sort(key=lambda row: str(row.get("at", "")))
+    actions: dict[str, dict[str, str]] = {}
+    for row in rows:
+        actions[str(row["id"])] = {
+            "action": str(row.get("action", "")),
+            "reply": str(row.get("reply", "")),
+            "at": str(row.get("at", "")),
+        }
     return actions
 
 
-def read_requeue(git_dir: Path) -> dict[str, Any] | None:
-    """What requeue.sh last did: requeued, or refused with its reasons."""
-    try:
-        data = json.loads((git_dir / "spp-requeue.json").read_text())
-    except (OSError, ValueError):
-        return None
-    return data if isinstance(data, dict) else None
+def read_requeue(where: Path | Sequence[Path]) -> dict[str, Any] | None:
+    """What requeue.sh last did: requeued, or refused with its reasons. The newest record across git dirs wins."""
+    found: list[tuple[float, dict[str, Any]]] = []
+    for directory in _dirs(where):
+        path = directory / "spp-requeue.json"
+        try:
+            data = json.loads(path.read_text())
+            stamp = path.stat().st_mtime
+        except (OSError, ValueError):
+            continue
+        if isinstance(data, dict):
+            found.append((stamp, data))
+    return max(found, key=lambda pair: pair[0])[1] if found else None
 
 
 def lane_label(state: dict[str, Any] | None, needs_you: int, requeue: dict[str, Any] | None) -> str:
@@ -1092,6 +1140,8 @@ def comments_view(
             state, reply = "queued", ""
         else:
             state, reply = "seen", ""
+        if state in ("queued", "delivered") and stored_own_status(item):
+            state = "skipped"
         if state in ("queued", "delivered") and item.get("thread_id") in store_pr.get(
             "resolved_threads", []
         ):

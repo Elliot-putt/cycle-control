@@ -40,6 +40,7 @@ from cyclecontrol.sessionlog import (
     stage_session_ids,
     tag_name,
 )
+from cyclecontrol.statedirs import state_dirs, write_everywhere
 from cyclecontrol.worktrees import (
     WorktreeError,
     ensure_worktree,
@@ -451,9 +452,10 @@ class Session:
         return f"{tool} · {span(age)}"[:70]
 
     def progress(self) -> Progress:
-        stamp = progress_stamp(self.git_dir)
+        dirs = state_dirs(self)
+        stamp = progress_stamp(dirs)
         if self._progress is None or self._progress[0] != stamp:
-            self._progress = (stamp, read_progress(self.git_dir))
+            self._progress = (stamp, read_progress(dirs))
         return self._progress[1]
 
     def health(self, waiting_after: float) -> Health:
@@ -631,7 +633,7 @@ class SessionManager:
     @staticmethod
     def _write_base(session: Session) -> None:
         try:
-            (session.git_dir / "spp-base").write_text(f"origin/{session.base}\n")
+            write_everywhere(session, "spp-base", f"origin/{session.base}\n")
         except OSError:
             logger.warning("Could not write the base file for %s", session.issue.id)
 
@@ -1272,7 +1274,10 @@ class SessionManager:
         if entry.get("factory") and entry.get("stage") in ("review", "intent", "blast", "security"):
             return "sleep"
         worktree = self._team(issue).worktree_path(issue.id)
-        phase = read_progress(self._git_dir_or_default(worktree)).phase
+        dirs = [self._git_dir_or_default(worktree)]
+        if entry.get("workPath") and Path(entry["workPath"]) != worktree:
+            dirs.append(self._git_dir_or_default(Path(entry["workPath"])))
+        phase = read_progress(dirs).phase
         return "sleep" if phase == "human" else "resume"
 
     def _resume_saved(self, entry: dict, issue: Issue) -> str:

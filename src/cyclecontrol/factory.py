@@ -10,7 +10,7 @@ import json
 import logging
 import subprocess
 import time
-from collections.abc import Callable
+from collections.abc import Callable, Sequence
 from dataclasses import asdict, dataclass, field
 from pathlib import Path
 from typing import Any
@@ -18,6 +18,7 @@ from typing import Any
 from cyclecontrol import workpath
 from cyclecontrol.journal import note
 from cyclecontrol.overrides import record_override
+from cyclecontrol.statedirs import state_dirs
 
 logger = logging.getLogger(__name__)
 
@@ -170,25 +171,31 @@ def write_state(git_dir: Path, state: FactoryState) -> None:
     temp.replace(path)
 
 
-def read_result(git_dir: Path, role: str, since: float) -> StageResult | None:
-    """The newest result a stage script wrote for `role` after `since`, or None."""
-    try:
-        raw = json.loads((git_dir / RESULT_FILE).read_text())
-    except (OSError, ValueError):
-        return None
-    if not isinstance(raw, dict) or raw.get("role") != role:
-        return None
-    at = float(raw.get("at") or 0)
-    if at <= since or raw.get("verdict") not in VERDICTS:
-        return None
-    return StageResult(
-        role=role,
-        verdict=str(raw["verdict"]),
-        summary=str(raw.get("summary", "")),
-        findings_path=str(raw.get("findings", "")),
-        head=str(raw.get("head", "")),
-        at=at,
-    )
+def read_result(where: Path | Sequence[Path], role: str, since: float) -> StageResult | None:
+    """The newest result a stage script wrote for `role` after `since`, from one git dir or several, or None."""
+    directories = [where] if isinstance(where, Path) else list(where)
+    found: list[StageResult] = []
+    for directory in directories:
+        try:
+            raw = json.loads((directory / RESULT_FILE).read_text())
+        except (OSError, ValueError):
+            continue
+        if not isinstance(raw, dict) or raw.get("role") != role:
+            continue
+        at = float(raw.get("at") or 0)
+        if at <= since or raw.get("verdict") not in VERDICTS:
+            continue
+        found.append(
+            StageResult(
+                role=role,
+                verdict=str(raw["verdict"]),
+                summary=str(raw.get("summary", "")),
+                findings_path=str(raw.get("findings", "")),
+                head=str(raw.get("head", "")),
+                at=at,
+            )
+        )
+    return max(found, key=lambda result: result.at) if found else None
 
 
 def read_findings(path: str, limit: int = 6000) -> str:
@@ -198,11 +205,15 @@ def read_findings(path: str, limit: int = 6000) -> str:
         return ""
 
 
-def builder_replies(git_dir: Path, limit: int = 2500) -> str:
-    try:
-        return (git_dir / HANDOFF_DIR / "notes-builder.md").read_text()[-limit:].strip()
-    except OSError:
-        return ""
+def builder_replies(where: Path | Sequence[Path], limit: int = 2500) -> str:
+    directories = [where] if isinstance(where, Path) else list(where)
+    notes = []
+    for directory in directories:
+        try:
+            notes.append((directory / HANDOFF_DIR / "notes-builder.md").read_text().strip())
+        except OSError:
+            continue
+    return "\n\n".join(note for note in notes if note)[-limit:].strip()
 
 
 def finding_lines(text: str) -> list[str]:
@@ -407,7 +418,7 @@ class Factory:
                     rnd,
                     HANDOFF_NAMES[role],
                     read_findings(str(entry.get("findings") or "")),
-                    builder_replies(session.git_dir, 900),
+                    builder_replies(state_dirs(session), 900),
                 )
                 self._queue_comment(state, f"fix-{role}-{rnd}-{state.cycles}", body)
                 return
@@ -554,7 +565,7 @@ class Factory:
                 state.round,
                 previous,
                 state.rulings,
-                builder_replies(session.git_dir),
+                builder_replies(state_dirs(session)),
             )
         else:
             prompt = stage_prompt(role, session, pr, head)
@@ -595,7 +606,7 @@ class Factory:
             return self._abandon_for_ci(session, state, role)
         if role != "review" and status.get("head") and status["head"] != state.review_head:
             return self._head_moved(session, state, role)
-        result = read_result(session.git_dir, role, state.review_started_at)
+        result = read_result(state_dirs(session), role, state.review_started_at)
         if result is None:
             return self._restart_dead(session, state, role)
         self._sessions.end_stage(session.issue.id)
@@ -666,7 +677,7 @@ class Factory:
         )
         cap = self._settings.factory_max_rounds + state.extra_rounds
         if state.same_head >= 1:
-            replies = builder_replies(session.git_dir, 900)
+            replies = builder_replies(state_dirs(session), 900)
             return self._escalate(
                 session,
                 state,
