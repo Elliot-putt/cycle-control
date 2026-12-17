@@ -222,12 +222,32 @@ class CommentWatcher:
             try:
                 number = self._find_pr(team.github_repo, session.issue.branch).number
             except GithubError:
-                found = self._find_elsewhere(team, session)
+                found = self._find_elsewhere(team, session) or self._find_by_recorded_url(
+                    team, session
+                )
                 if found is None:
                     return None
                 team, number = found
             self._store.numbers[session.issue.id] = number
         return team, number
+
+    def _find_by_recorded_url(
+        self, team: TeamConfig, session: Session
+    ) -> tuple[TeamConfig, int] | None:
+        """A builder whose PR branches are not the ticket's own branch (a stack named slm-2593-with-1) is found by
+        the PR links it recorded when it handed over."""
+        if session.progress().phase not in PR_OPEN_PHASES:
+            return None
+        for url in session.progress().pr_url.split():
+            found = re.match(r"https://github\.com/([\w.-]+/[\w.-]+)/pull/(\d+)\b", url)
+            if found is None:
+                continue
+            number = int(found.group(2))
+            if found.group(1) != team.github_repo:
+                self._store.repos[session.issue.id] = found.group(1)
+                team = replace(team, github_repo=found.group(1))
+            return team, number
+        return None
 
     @staticmethod
     def _names_other_ticket(session: Session, branch: str) -> bool:

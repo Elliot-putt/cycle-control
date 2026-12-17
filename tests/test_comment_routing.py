@@ -356,3 +356,17 @@ def test_red_ci_parked_as_needs_you_goes_back_to_the_builder_a_few_times(tmp_pat
     watcher._nudge_red_ci()
     watcher._nudge_red_ci()
     assert len(woken) == 1 and "ci:042e233f" in woken[0]
+
+
+def test_a_stack_on_branches_not_named_after_the_ticket_is_found_from_the_recorded_links(tmp_path):
+    session, _chief, watcher = blocked_rig(tmp_path, note="PR opened")
+    team = SimpleNamespace(github_repo="o/r")
+    session.progress = lambda: SimpleNamespace(
+        phase="human",
+        note="",
+        pr_url="https://github.com/o/r/pull/2832 https://github.com/o/r/pull/2833",
+    )
+    found = watcher._find_by_recorded_url(team, session)
+    assert found is not None and found[1] == 2832
+    session.progress = lambda: SimpleNamespace(phase="execute", note="", pr_url="")
+    assert watcher._find_by_recorded_url(team, session) is None
