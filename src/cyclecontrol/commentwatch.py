@@ -223,6 +223,12 @@ class CommentWatcher:
             self._store.numbers[session.issue.id] = number
         return team, number
 
+    @staticmethod
+    def _names_other_ticket(session: Session, branch: str) -> bool:
+        """The branch carries another ticket's id (docs/slm-2179-notes on SLM-2230), so it is not this builder's."""
+        mine = session.issue.id.lower()
+        return any(t.lower() != mine for t in re.findall(r"slm-\d+", branch, re.IGNORECASE))
+
     def _stacked(self, session: Session, team: TeamConfig) -> list[int]:
         """The other PRs of a stack: every same-repo PR the builder printed besides the one it is tracked by."""
         primary = self._store.numbers.get(session.issue.id)
@@ -233,6 +239,13 @@ class CommentWatcher:
             n
             for n in known
             if not any(o is not None and o != n and str(o).startswith(str(n)) for o in every)
+        ]
+        known = [
+            n
+            for n in known
+            if not self._names_other_ticket(
+                session, (self._store.state_of(self.pr_key(team, n)) or {}).get("branch", "")
+            )
         ]
         for url in session.pr_urls():
             found = re.match(r"https://github\.com/([\w.-]+/[\w.-]+)/pull/(\d+)", url)
@@ -436,7 +449,8 @@ class CommentWatcher:
         facts, items = parse_pr(raw)
         owner = self._settings.github_login.lower()
         foreign = bool(owner and facts.author and facts.author.lower() != owner)
-        if foreign and number != self._store.numbers.get(session.issue.id):
+        other_ticket = self._names_other_ticket(session, facts.branch)
+        if (foreign or other_ticket) and number != self._store.numbers.get(session.issue.id):
             # A link the builder printed to a teammate's PR (the base it stacks on): not part of this stack.
             self._store.set_notified(f"foreign-pr:{key}", True)
             others = self._store.stacked.get(session.issue.id, [])
