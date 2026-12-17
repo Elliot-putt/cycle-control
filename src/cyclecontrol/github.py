@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import re
 import subprocess
 from dataclasses import dataclass
 
@@ -281,3 +282,25 @@ RESOLVE_THREAD = (
 def resolve_thread(thread_id: str) -> None:
     """Mark a review thread resolved."""
     _gh("api", "graphql", "-f", f"query={RESOLVE_THREAD}", "-F", f"id={thread_id}")
+
+
+def pr_files_by_url(url: str) -> list[str] | None:
+    """The paths a PR changes, or None when they cannot be read."""
+    found = re.match(r"https://github\.com/([\w.-]+/[\w.-]+)/pull/(\d+)", url or "")
+    if found is None:
+        return None
+    try:
+        out = _gh(
+            "pr",
+            "view",
+            found.group(2),
+            "-R",
+            found.group(1),
+            "--json",
+            "files",
+            "--jq",
+            ".files[].path",
+        )
+    except GithubError:
+        return None
+    return [line for line in out.splitlines() if line.strip()] or None

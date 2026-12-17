@@ -1284,3 +1284,63 @@ def test_a_factory_ticket_in_a_review_stage_is_restored_asleep_not_resumed_as_a_
     assert manager._restore_kind(entry, found) == "sleep"
     entry["stage"] = "build"
     assert manager._restore_kind(entry, found) in ("resume", "sleep")
+
+
+def test_a_stage_stopped_by_cycle_resumes_its_own_conversation_when_one_was_recorded(
+    tmp_path, monkeypatch
+):
+    from cyclecontrol import locks, sessions
+    from cyclecontrol.sessionlog import read_sessions
+
+    started: list[list[str]] = []
+
+    class StagePty(Pty):
+        def __init__(self, argv, cwd, env=None):
+            super().__init__(alive=True)
+            started.append(argv)
+
+        def start(self):
+            pass
+
+    monkeypatch.setattr(sessions, "PtySession", StagePty)
+    monkeypatch.setattr(
+        sessions, "newest_transcript", lambda worktree, home=None: tmp_path / "builder.jsonl"
+    )
+    projects = tmp_path / "projects"
+    projects.mkdir()
+    monkeypatch.setattr(sessions, "project_dir", lambda cwd, home=None: projects)
+    for name in ("acquire", "set_pid", "release"):
+        monkeypatch.setattr(locks, name, lambda *a, **k: None)
+    monkeypatch.setattr(locks, "end_own", lambda *a, **k: 0)
+    monkeypatch.setattr(sessions.SessionManager, "_park_stack", lambda self, s: None)
+    manager = SessionManager(settings_for(tmp_path, factory=True))
+    session = add_session(manager, tmp_path, issue("PP-5"), phase="human")
+    session.factory, session.stage = True, "build"
+
+    manager.start_stage("PP-5", "review", "spp-reviewer", "review it", round=2)
+    first = started[0][started[0].index("--session-id") + 1]
+    manager.end_stage("PP-5")
+
+    manager.start_stage(
+        "PP-5", "review", "spp-reviewer", "review it", round=2, resume_note="carry on"
+    )
+    assert "--resume" not in started[1] and "review it" in started[1], (
+        "no transcript: a fresh start"
+    )
+
+    (projects / f"{first}.jsonl").write_text("{}")
+    manager.end_stage("PP-5")
+    manager.start_stage(
+        "PP-5", "review", "spp-reviewer", "review it", round=2, resume_note="carry on"
+    )
+    argv = started[2]
+    assert argv[argv.index("--resume") + 1] == first
+    assert "carry on" in argv and "review it" not in argv and "--session-id" not in argv
+
+    manager.end_stage("PP-5")
+    manager.start_stage(
+        "PP-5", "review", "spp-reviewer", "review it", round=3, resume_note="carry on"
+    )
+    assert "--resume" not in started[3], "another round is a new conversation"
+    kinds = [(e["round"], e["kind"]) for e in read_sessions(manager._settings, "PP-5", "review")]
+    assert kinds == [(2, "start"), (2, "start"), (2, "resume"), (3, "start")]

@@ -38,6 +38,7 @@ from cyclecontrol.github import (
     find_open_pr,
     find_prs_by_issue,
     get_pr,
+    pr_files_by_url,
     viewer_login,
 )
 from cyclecontrol.journal import ISSUE, Journal, install, note
@@ -263,6 +264,7 @@ class App:
             self.comments.view,
             on_escalate=self._escalate_to_chief,
             post_comment=self._post_factory_comment,
+            files_of=pr_files_by_url,
         )
         self.memory = MemoryWatchdog(self.sessions, notify)
         self.auto_pickup = AutoPickup(

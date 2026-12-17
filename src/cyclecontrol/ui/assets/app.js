@@ -1137,6 +1137,10 @@
     if (queued && s.slackLink) return { mode: "done", title: "Added to the merge queue by you", note: "mergequeue is on, and it is posted in Slack:" };
     if (queued) return { mode: "slack", title: "In the merge queue, not posted in Slack yet", note: "mergequeue is already on. The button only posts the PR links to Slack; no labels change.", button: "Post to Slack", busy: "Posting to Slack…" };
     const fresh = partialOf(s) ? "New PRs came in after you approved. " : "";
+    const holding = !st.approved && (st.blocking || []).length ? (st.blocking || []).map((b) => "@" + b).join(", ") : "";
+    if (holding && !postedOf(s)) {
+      return { mode: "both", title: `Waiting for ${holding} to re-review`, note: `Nothing for you to do yet: the comments are addressed. If you approve now, mergequeue is added and the links are posted to Slack, but Aviator holds the PR until ${holding} approves.`, button: "Approve anyway: add mergequeue and post to Slack", busy: "Approving…" };
+    }
     if (s.slackLink || st.approved) {
       const why = s.slackLink ? "It is already posted in Slack." : "A reviewer already approved it.";
       return { mode: "label", title: `${fresh || ""}Add the mergequeue label`, note: `${fresh}${why} The button adds mergequeue to ${prs} and posts nothing to Slack.`, button: "Add mergequeue label", busy: "Adding label…" };

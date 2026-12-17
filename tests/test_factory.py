@@ -6,6 +6,7 @@ from cyclecontrol.factory import (
     EDIT_TOOLS,
     Factory,
     FactoryState,
+    handover_comment,
     read_result,
     read_state,
     write_state,
@@ -26,12 +27,14 @@ class FakeSessions:
     def __init__(self, sessions):
         self._sessions = sessions
         self.calls = []
+        self.resume_notes = []
 
     def all(self):
         return list(self._sessions)
 
-    def start_stage(self, issue_id, role, agent, prompt, disallowed=(), round=0):
+    def start_stage(self, issue_id, role, agent, prompt, disallowed=(), round=0, resume_note=""):
         self.calls.append(("start_stage", role, agent, disallowed, prompt))
+        self.resume_notes.append(resume_note)
         self._sessions[0].pty = FakePty(alive=True, last_output=0)
         self._sessions[0].stage = role
 
@@ -686,3 +689,134 @@ def test_a_stage_that_cycle_put_to_sleep_is_restarted_without_counting_against_t
         assert factory.tick() == ["SLM-1: review restarted"]
     state = read_state(session.git_dir)
     assert state.cycle_restarts == 4 and state.reviewer_restarts == 0
+
+
+def start_later_stage(tmp_path, view, files=None, **kw):
+    session = make(tmp_path)
+    sessions = FakeSessions([session])
+    factory = Factory(settings(**kw), sessions, lambda s: view["v"], lambda: 1000.0, files_of=files)
+    clean_review(session, factory, view)
+    return session, sessions, factory
+
+
+def test_non_runtime_and_sensitive_paths_are_told_apart():
+    from cyclecontrol.factory import non_runtime_only, touches_sensitive
+
+    assert non_runtime_only(
+        ["tests/Unit/FooTest.php", "docs/a.md", ".circleci/config.yml", "justfile"]
+    )
+    assert not non_runtime_only(["tests/Unit/FooTest.php", "app/Services/Foo.php"])
+    assert not non_runtime_only(None) and not non_runtime_only([])
+    assert touches_sensitive(["app/Http/Middleware/Authenticate.php"])
+    assert touches_sensitive(["composer.lock"]) and touches_sensitive(["routes/api.php"])
+    assert not touches_sensitive(["app/Services/InvoiceFormatter.php".replace("Invoice", "Label")])
+
+
+def test_minor_only_findings_from_a_later_stage_are_a_pass_with_a_note_not_a_builder_round(
+    tmp_path,
+):
+    view = {"v": pr()}
+    session, sessions, factory = start_later_stage(tmp_path, view)
+    write_result(session, "pass", 4000.0, role="intent")
+    factory.tick()
+    notes = tmp_path / "b.md"
+    notes.write_text("minor: base image needs ext-gd\nminor: open PR overlaps")
+    write_result(session, "changes", 5000.0, str(notes), "two minor notes", role="blast")
+    assert factory.tick() == ["SLM-1: security started"]
+    assert not [c for c in sessions.calls if c[0] == "wake"]
+    state = read_state(session.git_dir)
+    assert state.advisories == ["Tripwire: two minor notes"] and not state.awaiting_fix
+    write_result(session, "pass", 6000.0, role="security")
+    factory.tick()
+    assert "Not blocking, for you to read:\n- Tripwire: two minor notes" in handover_comment(
+        read_state(session.git_dir)
+    )
+
+
+def test_blocking_findings_still_go_to_the_builder_but_a_second_blocking_run_goes_to_the_chief(
+    tmp_path,
+):
+    view = {"v": pr()}
+    session, _sessions, factory = start_later_stage(tmp_path, view)
+    write_result(session, "pass", 4000.0, role="intent")
+    factory.tick()
+    notes = tmp_path / "b.md"
+    notes.write_text("blocking: breaks the other API consumer")
+    write_result(session, "changes", 5000.0, str(notes), "breaks consumer", role="blast")
+    assert factory.tick()[0].startswith("SLM-1: findings sent to builder from blast")
+    state = read_state(session.git_dir)
+    assert state.stage_runs == {"intent": 1, "blast": 1}
+    state.stage, state.stage_runs["blast"] = "blast", 2
+    write_state(session.git_dir, state)
+    session.stage = "blast"
+    session.pty = FakePty(alive=True, last_output=0)
+    write_result(session, "changes", 6000.0, str(notes), "still breaks it", role="blast")
+    out = factory.tick()
+    assert out[0].startswith("SLM-1: escalated") and "2 runs" in out[0]
+
+
+def test_a_check_that_already_ran_twice_is_skipped_not_run_again(tmp_path):
+    view = {"v": pr()}
+    session, _sessions, factory = start_later_stage(tmp_path, view)
+    state = read_state(session.git_dir)
+    state.stage_runs = {"intent": 2}
+    write_state(session.git_dir, state)
+    write_result(session, "pass", 4000.0, role="intent")
+    assert factory.tick() == ["SLM-1: blast started"]
+
+
+def test_blast_and_security_are_skipped_for_a_tests_docs_and_ci_only_pr(tmp_path):
+    view = {"v": pr()}
+    session, sessions, factory = start_later_stage(
+        tmp_path, view, files=lambda url: ["tests/FooTest.php", ".circleci/config.yml", "docs/a.md"]
+    )
+    write_result(session, "pass", 4000.0, role="intent")
+    assert factory.tick() == ["SLM-1: every check passed, ready for human"]
+    state = read_state(session.git_dir)
+    skipped = {e["role"]: e["reason"] for e in state.history if e["event"] == "skipped"}
+    assert set(skipped) == {"blast", "security"}
+    assert "Blast radius skipped (tests, docs and CI only" in handover_comment(state)
+    assert [c[1] for c in sessions.calls if c[0] == "start_stage"].count("blast") == 0
+
+
+def test_security_only_runs_when_a_sensitive_file_changed(tmp_path):
+    view = {"v": pr()}
+    session, _sessions, factory = start_later_stage(
+        tmp_path, view, files=lambda url: ["app/Services/LabelFormatter.php"]
+    )
+    write_result(session, "pass", 4000.0, role="intent")
+    factory.tick()
+    write_result(session, "pass", 5000.0, role="blast")
+    assert factory.tick() == ["SLM-1: every check passed, ready for human"]
+    (tmp_path / "b").mkdir()
+    view = {"v": pr()}
+    session, _sessions, factory = start_later_stage(
+        tmp_path / "b", view, files=lambda url: ["app/Http/Controllers/UploadController.php"]
+    )
+    write_result(session, "pass", 4000.0, role="intent")
+    factory.tick()
+    write_result(session, "pass", 5000.0, role="blast")
+    assert factory.tick() == ["SLM-1: security started"]
+
+
+def test_intent_and_blast_are_skipped_for_a_size_xs_pr(tmp_path):
+    view = {"v": pr(labels=["size/XS"])}
+    session, _sessions, factory = build(tmp_path, view)
+    assert clean_review(session, factory, view) == ["SLM-1: security started"]
+
+
+def test_review_rounds_that_only_find_minor_things_go_to_the_chief_after_three(tmp_path):
+    view = {"v": pr()}
+    session, _sessions, factory = build(tmp_path, view)
+    factory.tick()
+    nit = tmp_path / "n.md"
+    nit.write_text("minor: rename this variable")
+    outcomes = []
+    for n in range(4):
+        write_result(session, "changes", 2000.0 + n * 1000, str(nit), "nit", role="review")
+        outcomes.append(factory.tick()[0])
+        view["v"] = pr(head=f"fixed{n:05d}")
+        factory.tick()
+    assert outcomes[0].startswith("SLM-1: findings sent to builder from review")
+    assert outcomes[2].startswith("SLM-1: findings sent to builder from review")
+    assert outcomes[3].startswith("SLM-1: escalated") and "only minor" in outcomes[3]

@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import json
 import logging
+import re
 import subprocess
 import time
 from collections.abc import Callable, Sequence
@@ -33,6 +34,37 @@ MAX_REVIEWER_RESTARTS = 2
 MAX_CYCLE_RESTARTS = 8
 MAX_AUTO_RESUMES = 2
 MAX_COMMENT_TRIES = 3
+MAX_STAGE_RUNS = 2
+MAX_MINOR_LOOPS = 3
+LATER_STAGES = ("intent", "blast", "security")
+NON_RUNTIME_PREFIXES = (
+    "tests/",
+    "test/",
+    "docs/",
+    ".circleci/",
+    ".github/",
+    ".claude/",
+    "rector/",
+    "phpstan/",
+    "oxlint/",
+    "scripts/ci/",
+)
+NON_RUNTIME_NAMES = (
+    "justfile",
+    ".gitignore",
+    "comment-ratchet.json",
+    "api-response-ratchet.txt",
+    "knip.json",
+    "eslint.config.ts",
+)
+TEST_FILE = re.compile(r"(Test\.php|\.test\.[jt]sx?|\.spec\.[jt]sx?|\.md|\.txt)$")
+SENSITIVE = re.compile(
+    r"(auth|login|logout|password|passwd|token|secret|credential|permission|polic(y|ies)|gate|middleware|"
+    r"upload|storage|media|attachment|encrypt|crypt|sanctum|passport|oauth|saml|session|cookie|csrf|cors|"
+    r"webhook|signature|payment|invoice|gdpr|consent|exif|gps|certificate|document|contact|person|customer|"
+    r"tenant|^\.env|^config/|^routes/|^composer\.(json|lock)$|^package(-lock)?\.json$|^docker|dockerfile)",
+    re.IGNORECASE,
+)
 COMMENT_TITLES = 3
 COMMENT_TITLE_CHARS = 80
 POSTED_KEPT = 60
@@ -126,6 +158,11 @@ STAGE_WAKE_NOTE = (
     "Carry on with the {name} check from where you were. If you had already decided, record your verdict now with "
     "~/.claude/spp/stage.sh done {role} <pass|changes|escalate> and stop."
 )
+STAGE_RESUME_NOTE = (
+    "Cycle Control restarted and this session was resumed from where it stopped. Nothing else has changed. Carry "
+    "on with the {name} check. If you had already decided, record your verdict now with "
+    "~/.claude/spp/stage.sh done {role} <pass|changes|escalate> and stop."
+)
 BUILD_WAKE_NOTE = (
     "The Mac slept and has just woken, so your last response may have been cut off. Nothing else has changed. "
     "Carry on fixing the findings you were sent: check what you last did (git status, the PR, any half-finished edit) "
@@ -146,6 +183,9 @@ class FactoryState:
     cycle_restarts: int = 0
     auto_resumes: int = 0
     cycles: int = 0
+    stage_runs: dict[str, int] = field(default_factory=dict)
+    advisories: list[str] = field(default_factory=list)
+    minor_loops: int = 0
     same_head: int = 0
     extra_rounds: int = 0
     rulings: list[str] = field(default_factory=list)
@@ -275,12 +315,36 @@ def round_comment(rnd: int, label: str, findings: str, replies: str) -> str:
     return "\n".join(out)
 
 
+def non_runtime_only(files: list[str] | None) -> bool:
+    """Every changed file is a test, doc, CI or lint-config file, so nothing that runs in production changed."""
+    return bool(files) and all(
+        f.startswith(NON_RUNTIME_PREFIXES) or f in NON_RUNTIME_NAMES or bool(TEST_FILE.search(f))
+        for f in files or []
+    )
+
+
+def touches_sensitive(files: list[str] | None) -> bool:
+    """A changed path concerns auth, uploads, personal data, permissions, config, routes or dependencies."""
+    return any(SENSITIVE.search(f) for f in files or [])
+
+
 def handover_comment(state: FactoryState) -> str:
     passed = {e.get("event") for e in state.history if e.get("verdict") == "pass"}
+    skipped = {
+        e.get("role"): e.get("reason", "") for e in state.history if e.get("event") == "skipped"
+    }
     parts = [f"Review {state.clean} clean round{'s' if state.clean != 1 else ''}"]
     for role, name in (("intent", "Intent"), ("blast", "Blast radius"), ("security", "Security")):
-        parts.append(f"{name} ✓" if role in passed else f"{name} -")
-    return f"**Factory checks passed:** {', '.join(parts)}. Ready for human review."
+        if role in skipped and role not in passed:
+            parts.append(f"{name} skipped ({skipped[role]})")
+        else:
+            parts.append(f"{name} ✓" if role in passed else f"{name} -")
+    text = f"**Factory checks passed:** {', '.join(parts)}. Ready for human review."
+    if state.advisories:
+        text += "\n\nNot blocking, for you to read:\n" + "\n".join(
+            f"- {line}" for line in state.advisories[-6:]
+        )
+    return text
 
 
 def reviewer_prompt(
@@ -362,7 +426,10 @@ class Factory:
         clock: Callable[[], float] = time.time,
         on_escalate: Callable[[Any, str], None] | None = None,
         post_comment: Callable[[Any, str, str], None] | None = None,
+        files_of: Callable[[str], list[str] | None] | None = None,
     ) -> None:
+        self._files_of = files_of
+        self._files_cache: dict[tuple[str, str], list[str] | None] = {}
         self._settings = settings
         self._sessions = sessions
         self._pr_view = pr_view
@@ -603,10 +670,42 @@ class Factory:
             )
             self._sessions.save()
 
+    def _changed_files(self, pr: str, head: str) -> list[str] | None:
+        if self._files_of is None or not pr:
+            return None
+        key = (pr, head)
+        if key not in self._files_cache:
+            self._files_cache[key] = self._files_of(pr)
+        return self._files_cache[key]
+
+    def _skip_reason(self, session: Any, state: FactoryState, role: str, pr: str, head: str) -> str:
+        """Why a later check adds nothing for this PR, or "" when it should run."""
+        if state.stage_runs.get(role, 0) >= MAX_STAGE_RUNS:
+            return f"it already ran {state.stage_runs[role]} times on this PR"
+        labels = status_of(self._pr_view(session)).get("labels") or []
+        if role in ("intent", "blast") and "size/XS" in labels:
+            return "the PR is size/XS"
+        files = self._changed_files(pr, head)
+        if role == "blast" and non_runtime_only(files):
+            return "tests, docs and CI only: nothing that runs in production changed"
+        if role == "security" and files and not touches_sensitive(files):
+            return "no auth, upload, personal-data, permission, config, route or dependency file changed"
+        return ""
+
+    def _minor_only(self, result: StageResult) -> bool:
+        lines = finding_lines(read_findings(result.findings_path)) if result.findings_path else []
+        return bool(lines) and not any(l.lower().startswith("blocking:") for l in lines)
+
     def _begin(
         self, session: Any, state: FactoryState, role: str, head: str, came_from: str
     ) -> str:
         pr = self._pr_url(session)
+        if role in LATER_STAGES:
+            reason = self._skip_reason(session, state, role, pr, head)
+            if reason:
+                state.log("skipped", role=role, reason=reason)
+                note(f"{session.issue.id}: {HANDOFF_NAMES[role]} skipped", reason)
+                return self._advance(session, state, role, {"head": head})
         self._locate_work_path(session, pr, head)
         if role == "review":
             previous = read_findings(self._last_findings(state))
@@ -633,6 +732,8 @@ class Factory:
         if came_from == "build" and state.awaiting_fix and not unchanged:
             self._fix_comment(session, state)
         state.same_head = state.same_head + 1 if unchanged else 0
+        if role in LATER_STAGES:
+            state.stage_runs[role] = state.stage_runs.get(role, 0) + 1
         state.stage = role
         session.stage = role
         state.review_head = head
@@ -663,6 +764,10 @@ class Factory:
         if result is None:
             return self._restart_dead(session, state, role)
         self._sessions.end_stage(session.issue.id)
+        if result.verdict == "changes" and role in LATER_STAGES and self._minor_only(result):
+            state.log(role, verdict="pass", summary=result.summary, note="minor findings only")
+            state.advisories.append(f"{HANDOFF_NAMES[role]}: {result.summary}")
+            return self._advance(session, state, role, status)
         if result.verdict == "changes":
             return self._findings_round(session, state, role, result)
         if result.verdict == "escalate":
@@ -705,6 +810,7 @@ class Factory:
 
     def _clean_round(self, session: Any, state: FactoryState, result: StageResult) -> str:
         state.clean += 1
+        state.minor_loops = 0
         state.log("review", round=state.round, verdict="pass", summary=result.summary)
         if state.clean >= self._settings.factory_clean_rounds:
             status = status_of(self._pr_view(session))
@@ -729,6 +835,22 @@ class Factory:
             findings=result.findings_path,
         )
         cap = self._settings.factory_max_rounds + state.extra_rounds
+        if role in LATER_STAGES and state.stage_runs.get(role, 0) >= MAX_STAGE_RUNS:
+            return self._escalate(
+                session,
+                state,
+                f"The {HANDOFF_NAMES[role]} has raised blocking findings on {state.stage_runs[role]} runs "
+                f'of this PR: {result.summary}. Rule on it with factory.sh retry <issue> "<ruling>", or tell '
+                "the builder to change it.",
+            )
+        if role == "review" and self._minor_only(result):
+            state.minor_loops += 1
+            if state.minor_loops > MAX_MINOR_LOOPS:
+                return self._escalate(
+                    session,
+                    state,
+                    f"{state.minor_loops} review rounds in a row found only minor things: {result.summary}",
+                )
         if state.same_head >= 1:
             replies = builder_replies(state_dirs(session), 900)
             return self._escalate(
@@ -853,6 +975,9 @@ class Factory:
             prompt,
             disallowed=EDIT_TOOLS,
             round=state.round,
+            resume_note=STAGE_RESUME_NOTE.format(name=HANDOFF_NAMES[role], role=role)
+            if getattr(session, "asleep", False)
+            else "",
         )
         state.review_started_at = self._clock()
         state.log("stage-restart", role=role, round=state.round)

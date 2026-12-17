@@ -36,6 +36,7 @@ from cyclecontrol.pty import PtySession, SleepingPty, latest_line
 from cyclecontrol.sessionlog import (
     builder_conversation_id,
     new_session_id,
+    read_sessions,
     record_session,
     stage_session_ids,
     tag_name,
@@ -217,17 +218,22 @@ def stage_argv(
     disallowed: tuple[str, ...] = (),
     session_id: str = "",
     name: str = "",
+    resume_id: str = "",
 ) -> list[str]:
-    """The command for a factory stage session: a fresh conversation under `agent`, with `disallowed` tools off."""
+    """The command for a factory stage session: a fresh conversation under `agent`, or the earlier one when
+    `resume_id` is given, with `disallowed` tools off."""
     argv = [settings.claude_bin, "--agent", agent]
     if settings.skip_permissions:
         argv.append("--dangerously-skip-permissions")
     if settings.claude_model:
         argv += ["--model", settings.claude_model]
-    if session_id:
-        argv += ["--session-id", session_id]
-    if name:
-        argv += ["--name", name]
+    if resume_id:
+        argv += ["--resume", resume_id]
+    else:
+        if session_id:
+            argv += ["--session-id", session_id]
+        if name:
+            argv += ["--name", name]
     argv.append(prompt)
     if disallowed:
         argv += ["--disallowedTools", ",".join(disallowed)]
@@ -1126,8 +1132,10 @@ class SessionManager:
         prompt: str,
         disallowed: tuple[str, ...] = (),
         round: int = 0,
+        resume_note: str = "",
     ) -> None:
-        """Replace the ticket's live session with a fresh `agent` session in the same worktree.
+        """Replace the ticket's live session with a fresh `agent` session in the same worktree, or with the
+        stage's earlier conversation when `resume_note` is given and that conversation was recorded and still exists.
 
         The builder's conversation id is kept first, so the builder can be resumed later and not the stage
         session that is newest by then.
@@ -1141,11 +1149,25 @@ class SessionManager:
         else:
             locks.end_own(session.git_dir)
         locks.acquire(session.git_dir, session.worktree, issue_id)
-        conversation = new_session_id()
+        cwd = Path(session.work_path or session.worktree)
+        previous = (
+            self._resumable_stage(issue_id, role, round, cwd, session.transcript_home)
+            if resume_note
+            else ""
+        )
+        conversation = previous or new_session_id()
         label = tag_name(issue_id, role, round)
         pty = PtySession(
-            stage_argv(self._settings, agent, prompt, disallowed, conversation, label),
-            str(session.work_path or session.worktree),
+            stage_argv(
+                self._settings,
+                agent,
+                resume_note if previous else prompt,
+                disallowed,
+                conversation,
+                label,
+                resume_id=previous,
+            ),
+            str(cwd),
             env={"SPP_BASE": f"origin/{session.base}"},
         )
         try:
@@ -1163,6 +1185,7 @@ class SessionManager:
             worktree=session.worktree,
             agent=agent,
             round=round,
+            kind="resume" if previous else "start",
             home=session.transcript_home,
         )
         session.pty = pty
@@ -1171,6 +1194,20 @@ class SessionManager:
         session.stage = role
         session.nudges, session.nudged_at = 0, 0.0
         self._persist()
+
+    def _resumable_stage(
+        self, issue_id: str, role: str, round: int, cwd: Path, home: Path | None
+    ) -> str:
+        """The conversation id of this stage's last session on this round, when its transcript still exists."""
+        for entry in reversed(read_sessions(self._settings, issue_id, role)):
+            found = str(entry.get("sessionId") or "")
+            if (
+                entry.get("round") == round
+                and found
+                and (project_dir(cwd, home) / f"{found}.jsonl").exists()
+            ):
+                return found
+        return ""
 
     def end_stage(self, issue_id: str) -> None:
         """End the live stage session, keeping the row, so the next stage or the builder can start."""
