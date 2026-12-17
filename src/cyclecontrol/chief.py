@@ -246,6 +246,14 @@ class ChiefOfStaff:
             settled.update(str(q.get("id")) for q in lines if q.get("type") == "answered")
         routes = self._routes()
         acted: list[str] = []
+        waiting = self.open_questions()
+        if waiting:
+            ids = ", ".join(f"{q.get('issue') or '?'} {q.get('id')}" for q in waiting)
+            self.tell(
+                f"[factory] New session. {len(waiting)} question(s) are already with Elliot and "
+                f"must not be asked again: {ids}. Run `~/.claude/spp/factory.sh questions` for "
+                f"their text and your recommendations."
+            )
         offset = 0
         while True:
             lines, new = read_lines(self.inbox, offset)

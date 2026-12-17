@@ -108,3 +108,14 @@ def test_server_ensures_chief_on_every_watch_step():
     from cyclecontrol import server
 
     assert "self.chief.ensure_running" in inspect.getsource(server)
+
+
+def test_a_fresh_chief_is_told_which_questions_are_already_with_elliot(tmp_path):
+    chief = build(tmp_path, Clock())
+    append_line(
+        chief.questions,
+        {"type": "question", "id": "q-9", "issue": "SLM-1", "text": "Merge order?"},
+    )
+    chief.ensure_running()
+    chief.tick()
+    assert any("q-9" in line and "already with Elliot" in line for line in sent(chief))
