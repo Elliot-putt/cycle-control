@@ -52,6 +52,7 @@ class Settings(BaseSettings):
     port: int = 8770
     slack_channel_id: str = "C0C7J0A1S3B"
     slack_team_domain: str = "agentsoftware"
+    slack_token: str = ""
     slack_scan_seconds: int = 600
     merge_label: str = "mergequeue"
     state_file: str = "~/.cycle-control/sessions.json"

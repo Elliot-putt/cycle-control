@@ -1,4 +1,8 @@
-"""Posts a PR title as a link to Slack as you, through the Slack connector of your Claude Code."""
+"""Posts PR links to Slack and reads which ones the channel already has.
+
+With SLACK_TOKEN in .env this is the Slack web API: direct calls, no Claude run, and a token that owns the post (a
+user token posts as you). Without a token it falls back to a background `claude -p` run through your Slack connector.
+"""
 
 from __future__ import annotations
 
@@ -6,6 +10,9 @@ import json
 import re
 import subprocess
 import tempfile
+import urllib.error
+import urllib.parse
+import urllib.request
 
 SEND_TOOL = "mcp__claude_ai_Slack__slack_send_message"
 DRAFT_TOOL = "mcp__claude_ai_Slack__slack_send_message_draft"
@@ -22,8 +29,64 @@ def allowed_names(tool: str) -> str:
     return ",".join([tool, *(prefix + short for prefix in PLUGIN_PREFIXES)])
 
 
+API = "https://slack.com/api/"
+API_TIMEOUT_SECONDS = 20
+_token = ""
+
+
 class SlackError(RuntimeError):
     pass
+
+
+def use_token(token: str) -> None:
+    """Set the Slack API token for this process; an empty one keeps the Claude connector fallback."""
+    global _token
+    _token = (token or "").strip()
+
+
+def _call(method: str, payload: dict) -> dict:
+    request = urllib.request.Request(
+        API + method,
+        data=json.dumps(payload).encode(),
+        headers={
+            "Authorization": f"Bearer {_token}",
+            "Content-Type": "application/json; charset=utf-8",
+        },
+    )
+    try:
+        with urllib.request.urlopen(request, timeout=API_TIMEOUT_SECONDS) as response:
+            data = json.loads(response.read().decode())
+    except (OSError, ValueError, urllib.error.URLError) as failure:
+        raise SlackError(f"Slack {method} failed: {failure}") from failure
+    if not isinstance(data, dict) or not data.get("ok"):
+        error = data.get("error", "unknown error") if isinstance(data, dict) else "bad reply"
+        raise SlackError(f"Slack {method} failed: {error}")
+    return data
+
+
+def mrkdwn_link(title: str, url: str) -> str:
+    safe = title.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;").replace("|", "¦")
+    return f"<{url}|{safe}>"
+
+
+def api_post(channel_id: str, lines: list[tuple[str, str]]) -> str:
+    text = "\n".join(mrkdwn_link(t, u) for t, u in lines)
+    sent = _call("chat.postMessage", {"channel": channel_id, "text": text, "unfurl_links": False})
+    link = _call("chat.getPermalink", {"channel": sent["channel"], "message_ts": sent["ts"]})
+    return str(link["permalink"])
+
+
+def posts_from_history(messages: list, team_domain: str, channel_id: str) -> dict[str, str]:
+    """PR URL -> permalink of the newest message that carries it; `messages` arrive newest first."""
+    found: dict[str, str] = {}
+    for message in messages:
+        if not isinstance(message, dict):
+            continue
+        ts = str(message.get("ts", ""))
+        for url in PR_URL.findall(str(message.get("text", ""))):
+            if ts and url not in found:
+                found[url] = permalink(team_domain, channel_id, ts)
+    return found
 
 
 def link_message(title: str, url: str) -> str:
@@ -40,6 +103,15 @@ def prompt_for(channel_id: str, message: str, tool: str) -> str:
     )
 
 
+def _lines_of(message: str) -> list[tuple[str, str]]:
+    pairs = []
+    for line in message.splitlines():
+        match = re.fullmatch(r"\[(.*)\]\((https://[^)]+)\)", line)
+        if match:
+            pairs.append((re.sub(r"\\([\\\[\]])", r"\1", match.group(1)), match.group(2)))
+    return pairs
+
+
 def post_pr_link(
     claude_bin: str, channel_id: str, title: str, url: str, draft: bool = False
 ) -> str:
@@ -54,6 +126,8 @@ def post_pr_links(
 
 
 def _post(claude_bin: str, channel_id: str, message: str, draft: bool) -> str:
+    if _token and not draft:
+        return api_post(channel_id, _lines_of(message))
     tool = DRAFT_TOOL if draft else SEND_TOOL
     argv = [
         claude_bin,
@@ -121,6 +195,9 @@ def posted_pr_links(
     claude_bin: str, channel_id: str, team_domain: str, limit: int = 60
 ) -> dict[str, str]:
     """Every PR link in the channel's recent messages, whoever posted it, with the message it sits in."""
+    if _token:
+        history = _call("conversations.history", {"channel": channel_id, "limit": limit})
+        return posts_from_history(history.get("messages") or [], team_domain, channel_id)
     argv = [
         claude_bin,
         "-p",

@@ -68,7 +68,7 @@ from cyclecontrol.sessions import (
     notify,
     screen_text,
 )
-from cyclecontrol.slack import SlackError, post_pr_link, post_pr_links, posted_pr_links
+from cyclecontrol.slack import SlackError, post_pr_link, post_pr_links, posted_pr_links, use_token
 from cyclecontrol.webhooks import (
     ENDPOINT_PATH,
     Debouncer,
@@ -212,6 +212,7 @@ class App:
             settings.github_login = viewer_login()
         self.board = Board(settings)
         self.awake = KeepAwake(settings.keep_awake and not settings.demo)
+        use_token(settings.slack_token)
         self.sessions = SessionManager(settings)
         self.sessions.status_of = self._status_type_of
         self.sessions.fresh_issue = lambda issue: self.board.find(issue.id) or issue
