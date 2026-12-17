@@ -1113,6 +1113,8 @@ class SessionManager:
                         self._persist()
                 if session.stack:
                     stackctl.stop_stack(session.stack)
+                    if stackctl.is_street_stack(session.stack):
+                        stackctl.park_shared_street()
             except Exception:
                 logger.exception("Could not stop the docker stack for %s", session.issue.id)
 
@@ -1124,6 +1126,8 @@ class SessionManager:
 
         def work() -> None:
             try:
+                if stackctl.is_street_stack(session.stack):
+                    stackctl.revive_shared_street()
                 stackctl.start_stack(session.stack)
             except Exception:
                 logger.exception("Could not start the docker stack for %s", session.issue.id)

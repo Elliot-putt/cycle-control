@@ -14,6 +14,8 @@ def no_real_docker(monkeypatch):
     monkeypatch.setattr(stackctl, "all_stacks", list)
     monkeypatch.setattr(stackctl, "stop_stack", lambda project: 0)
     monkeypatch.setattr(stackctl, "start_stack", lambda project: 0)
+    monkeypatch.setattr(stackctl, "park_shared_street", lambda stacks=None: 0)
+    monkeypatch.setattr(stackctl, "revive_shared_street", lambda: 0)
 
 
 @pytest.fixture(autouse=True)

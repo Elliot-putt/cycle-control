@@ -284,9 +284,11 @@
     const f = (state && state.factory) || {};
     const want = homeVisible() && f.enabled && f.alive;
     if (!want) {
-      if (homeTerm.ws) homeTerm.ws.close();
+      const gone = homeTerm.ws;
+      homeTerm.ws = null;
+      if (gone) gone.close();
       if (homeTerm.xterm) homeTerm.xterm.dispose();
-      homeTerm.ws = homeTerm.xterm = homeTerm.fit = null;
+      homeTerm.xterm = homeTerm.fit = null;
       return;
     }
     if (homeTerm.xterm) { homeTerm.fit && homeTerm.fit.fit(); return; }
@@ -302,10 +304,24 @@
     const proto = location.protocol === "https:" ? "wss" : "ws";
     homeTerm.ws = new WebSocket(`${proto}://${location.host}/ws/chief`);
     homeTerm.ws.binaryType = "arraybuffer";
+    const mine = homeTerm.ws;
+    mine.onclose = () => setTimeout(() => {
+      if (homeTerm.ws !== mine) return;
+      if (homeTerm.xterm) homeTerm.xterm.dispose();
+      homeTerm.ws = homeTerm.xterm = homeTerm.fit = null;
+      homeTerminalSync();
+    }, 1000);
     homeTerm.ws.onopen = () => { homeTerm.fit.fit(); send({ type: "resize", rows: homeTerm.xterm.rows, cols: homeTerm.xterm.cols }); };
     homeTerm.ws.onmessage = (e) => homeTerm.xterm.write(new Uint8Array(e.data));
     homeTerm.xterm.onData((data) => send({ type: "input", data }));
+    homeTerm.xterm.attachCustomKeyEventHandler((e) => {
+      if (e.key !== "Enter" || !e.ctrlKey || e.shiftKey || e.altKey || e.metaKey) return true;
+      if (e.type === "keydown") send({ type: "input", data: "\x1b[13;5u" });
+      return false;
+    });
     homeTerm.xterm.onResize(({ rows, cols }) => send({ type: "resize", rows, cols }));
+    $("home-term").addEventListener("mousedown", () => homeTerm.xterm && homeTerm.xterm.focus());
+    homeTerm.xterm.focus();
   }
 
   function goHome() {

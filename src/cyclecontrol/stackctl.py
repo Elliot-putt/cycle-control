@@ -11,6 +11,7 @@ from __future__ import annotations
 import logging
 import os
 import subprocess
+import threading
 from pathlib import Path
 
 from cyclecontrol.memwatch import ComposeStack, _inside, parse_compose_ls
@@ -81,3 +82,69 @@ def start_stack(project: str) -> int:
         return 0
     logger.info("Started docker stack %s", project)
     return len(container_ids(project, running_only=True))
+
+
+MAIN_STREET = "street"
+SHARED_STREET_SERVICES = ("mysql", "redis")
+MAIN_STACKS = (MAIN_STREET, "street-partner-platform")
+_shared_lock = threading.Lock()
+
+
+def is_street_worktree_stack(stack: ComposeStack) -> bool:
+    """A Street worktree's compose project: `street-<name>` built from a `compose.worktree.yml`, never a main stack."""
+    return (
+        stack.name.startswith("street-")
+        and stack.name not in MAIN_STACKS
+        and any(Path(f).name == "compose.worktree.yml" for f in stack.config_files)
+    )
+
+
+def is_street_stack(project: str) -> bool:
+    return project.startswith("street-") and project not in MAIN_STACKS
+
+
+def shared_street_ids(running_only: bool) -> list[str]:
+    ids: list[str] = []
+    for service in SHARED_STREET_SERVICES:
+        result = _docker(
+            "ps",
+            "-q" if running_only else "-aq",
+            "--filter",
+            f"label=com.docker.compose.project={MAIN_STREET}",
+            "--filter",
+            f"label=com.docker.compose.service={service}",
+        )
+        if result and result.returncode == 0:
+            ids.extend(result.stdout.split())
+    return ids
+
+
+def park_shared_street(stacks: list[ComposeStack] | None = None) -> int:
+    """Stop the main Street stack's mysql and redis once no Street worktree stack has a running container.
+
+    Street worktrees keep their data in the main stack's mysql and redis, so those two stay up while any
+    worktree is up. `docker stop` only. Returns how many containers were stopped.
+    """
+    with _shared_lock:
+        for stack in all_stacks() if stacks is None else stacks:
+            if is_street_worktree_stack(stack) and stack.running:
+                return 0
+        ids = shared_street_ids(running_only=True)
+        for container in ids:
+            _docker("stop", container)
+        if ids:
+            logger.info("Stopped the shared Street mysql and redis (%d containers)", len(ids))
+        return len(ids)
+
+
+def revive_shared_street() -> int:
+    """Start the main Street stack's mysql and redis again before a Street worktree stack starts."""
+    with _shared_lock:
+        stopped = set(shared_street_ids(running_only=False)) - set(
+            shared_street_ids(running_only=True)
+        )
+        for container in stopped:
+            _docker("start", container)
+        if stopped:
+            logger.info("Started the shared Street mysql and redis (%d containers)", len(stopped))
+        return len(stopped)
