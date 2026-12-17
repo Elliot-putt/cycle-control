@@ -911,6 +911,7 @@ def review_stage(
     needs_you: int,
     waiting: int,
     requeue: dict[str, Any] | None,
+    with_chief: int = 0,
 ) -> dict[str, Any] | None:
     """What the PR is doing after review, in one headline and one next step."""
     if not state:
@@ -946,6 +947,12 @@ def review_stage(
             "tone": "wait",
             "headline": "GitHub is still checking for conflicts",
             "next": "It is re-checked within a minute.",
+        }
+    if needs_you and with_chief == needs_you:
+        return {
+            "tone": "need",
+            "headline": f"{needs_you} review comment{'s' if needs_you != 1 else ''}: with the chief",
+            "next": "The chief of staff is deciding from your recorded rules. It comes to you if it cannot settle it.",
         }
     if needs_you:
         return {
@@ -1044,12 +1051,17 @@ def comments_view(
     store_pr: dict[str, Any] | None,
     actions: dict[str, dict[str, str]],
     requeue: dict[str, Any] | None = None,
+    routing: dict[str, str] | None = None,
 ) -> dict[str, Any]:
-    """Counts, the lane tag and one row per item for the lane and the Comments tab."""
+    """Counts, the lane tag and one row per item for the lane and the Comments tab.
+
+    `routing` maps an item key to "chief" or "you" for needs_you comments sent to the chief of staff; a comment
+    with no entry counts as awaiting you."""
     if not store_pr:
         return {
             "addressed": 0,
             "needsYou": 0,
+            "withChief": 0,
             "waiting": 0,
             "heldSince": 0,
             "items": [],
@@ -1093,6 +1105,7 @@ def comments_view(
                     if k in item
                 },
                 "state": state,
+                "routing": (routing or {}).get(key, "you") if state == "needs_you" else "",
                 "foundAt": float(item.get("found_at") or 0),
                 "deliveredAt": float(item.get("delivered_at") or 0),
                 "reply": clean_draft(reply),
@@ -1120,6 +1133,7 @@ def comments_view(
         dict.fromkeys(r["author"] for r in relevant if r["state"] in ("queued", "delivered"))
     )
     needs_you = sum(1 for r in relevant if r["state"] == "needs_you")
+    with_chief = sum(1 for r in relevant if r["state"] == "needs_you" and r["routing"] == "chief")
     state = store_pr.get("state")
     return {
         "authors": authors,
@@ -1130,6 +1144,7 @@ def comments_view(
             needs_you,
             sum(1 for r in relevant if r["state"] in ("queued", "delivered")),
             requeue,
+            with_chief,
         ),
         "requeue": requeue,
         "blockedNote": blocked_note,
@@ -1138,7 +1153,8 @@ def comments_view(
             for r in relevant
             if r["state"] in ("fixed", "replied", "skipped", "posted", "answered")
         ),
-        "needsYou": sum(1 for r in relevant if r["state"] == "needs_you"),
+        "needsYou": needs_you,
+        "withChief": with_chief,
         "stalled": sum(
             1
             for r in relevant

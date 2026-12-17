@@ -9,6 +9,7 @@ question to Elliot with `elliot.sh`, which lands in the questions file and on th
 
 from __future__ import annotations
 
+import hashlib
 import json
 import logging
 import re
@@ -91,6 +92,7 @@ class ChiefOfStaff:
         self.dir = Path(settings.factory_dir).expanduser()
         self.home = self.dir / "chief-of-staff"
         self._offsets = self._load_offsets()
+        self.on_comment_answered: Callable[[dict[str, Any], str], None] | None = None
 
     @property
     def inbox(self) -> Path:
@@ -175,9 +177,11 @@ class ChiefOfStaff:
         threading.Timer(0.2, self.pty.write, args=(b"\r",)).start()
         return True
 
-    def submit(self, issue: str, role: str, kind: str, text: str, worktree: str = "") -> str:
+    def submit(
+        self, issue: str, role: str, kind: str, text: str, worktree: str = "", item_id: str = ""
+    ) -> str:
         """An item for the chief of staff from Cycle Control itself, such as a factory escalation."""
-        item_id = f"q-{int(self._clock())}-{uuid.uuid4().hex[:4]}"
+        item_id = item_id or f"q-{int(self._clock())}-{uuid.uuid4().hex[:4]}"
         append_line(
             self.inbox,
             {
@@ -263,8 +267,99 @@ class ChiefOfStaff:
             return {}
         return raw if isinstance(raw, dict) else {}
 
+    @property
+    def _routes_path(self) -> Path:
+        return self.dir / "comment-routes.json"
+
+    def _routes(self) -> dict[str, Any]:
+        try:
+            raw = json.loads(self._routes_path.read_text())
+        except (OSError, ValueError):
+            return {}
+        return raw if isinstance(raw, dict) else {}
+
+    def _save_routes(self, routes: dict[str, Any]) -> None:
+        self.dir.mkdir(parents=True, exist_ok=True)
+        self._routes_path.write_text(json.dumps(routes))
+
+    @staticmethod
+    def comment_question_id(issue: str, pr_key: str, item_key: str) -> str:
+        digest = hashlib.sha1(f"{issue}|{pr_key}|{item_key}".encode()).hexdigest()[:10]
+        return f"rc-{digest}"
+
+    def route_comment(
+        self,
+        issue: str,
+        pr_key: str,
+        item_key: str,
+        text: str,
+        worktree: str = "",
+        meta: dict[str, Any] | None = None,
+    ) -> str:
+        """Hand one needs_you review comment to the chief, once. Returns the question id, or "" when it was
+        already routed (after a restart, a poll or a re-mark the same comment never produces a second question)."""
+        question_id = self.comment_question_id(issue, pr_key, item_key)
+        with self._lock:
+            routes = self._routes()
+            if question_id in routes:
+                return ""
+            routes[question_id] = {
+                "issue": issue,
+                "pr": pr_key,
+                "item": item_key,
+                "at": self._clock(),
+                "closed": False,
+                "meta": meta or {},
+            }
+            self._save_routes(routes)
+        self.submit(issue, "review-comment", "review-comment", text, worktree, item_id=question_id)
+        return question_id
+
+    def comment_route(self, question_id: str) -> dict[str, Any] | None:
+        route = self._routes().get(question_id)
+        return route if isinstance(route, dict) else None
+
+    def comment_status(self, question_id: str) -> str:
+        """ "you" once the chief escalated it into the open questions, otherwise "chief"."""
+        route = self.comment_route(question_id)
+        if route is None or route.get("closed"):
+            return "you"
+        open_ids = {str(q.get("id")) for q in self.open_questions()}
+        return "you" if question_id in open_ids else "chief"
+
+    def open_comment_routes(self) -> dict[str, dict[str, Any]]:
+        return {
+            k: v for k, v in self._routes().items() if isinstance(v, dict) and not v.get("closed")
+        }
+
+    def close_comment(self, question_id: str, reason: str) -> bool:
+        """The comment is settled elsewhere: close its question so none is left orphaned. False if already closed."""
+        with self._lock:
+            routes = self._routes()
+            route = routes.get(question_id)
+            if not isinstance(route, dict) or route.get("closed"):
+                return False
+            route["closed"] = True
+            self._save_routes(routes)
+        if any(str(q.get("id")) == question_id for q in self.open_questions()):
+            append_line(
+                self.questions,
+                {"type": "answered", "id": question_id, "at": self._clock(), "answer": reason},
+            )
+        if reason != "answered":
+            self.tell(f"[factory] {question_id} is closed: {one_line(reason, 200)}. Drop it.")
+        return True
+
     def _deliver_answer(self, answer: dict[str, Any]) -> str:
         origin = self._sent().get(str(answer.get("id")), {})
+        route = self.comment_route(str(answer.get("id")))
+        if route is not None:
+            origin = origin or {"issue": route.get("issue", "")}
+            if route.get("closed"):
+                return f"answer {answer.get('id')} ignored: the comment is already settled"
+            self.close_comment(str(answer.get("id")), "answered")
+            if self.on_comment_answered is not None:
+                self.on_comment_answered(route, one_line(str(answer.get("text", ""))))
         issue = str(answer.get("issue") or origin.get("issue") or "")
         text = one_line(str(answer.get("text", "")))
         if not issue or not text:
@@ -312,6 +407,13 @@ class ChiefOfStaff:
             self.questions,
             {"type": "answered", "id": question_id, "at": self._clock(), "answer": answer},
         )
+        if self.comment_route(question_id) is not None:
+            self._deliver_answer({"id": question_id, "text": answer})
+            self.tell(
+                f"[factory] Elliot answered {question_id}: {one_line(answer)}. It is already with the builder; "
+                f"only record it in decisions.md (and rules.md if it generalises)."
+            )
+            return True
         self.tell(
             f"[factory] Elliot answered {question_id}: {one_line(answer)}. Relay it to the asker with "
             f"answer.sh, and record it in decisions.md (and rules.md if it generalises)."

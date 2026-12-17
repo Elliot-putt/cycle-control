@@ -1,0 +1,226 @@
+"""A needs_you review comment goes to the chief of staff first and reaches Elliot only if the chief escalates it."""
+
+import json
+from types import SimpleNamespace
+
+from cyclecontrol.chief import ChiefOfStaff, append_line
+from cyclecontrol.comments import CommentStore, ReviewItem, comments_view, read_actions
+from cyclecontrol.commentwatch import CommentWatcher
+from cyclecontrol.config import Settings
+
+KEY = "o/r#7"
+
+
+class Pty:
+    def __init__(self, argv=None, cwd="", env=None):
+        self.written = []
+
+    def start(self):
+        pass
+
+    def is_alive(self):
+        return True
+
+    def write(self, data):
+        self.written.append(data.decode())
+
+    def terminate(self):
+        pass
+
+
+class Session:
+    def __init__(self, tmp_path):
+        self.issue = SimpleNamespace(id="SLM-1")
+        self.worktree = tmp_path / "wt"
+        self.git_dir = tmp_path / "git"
+        self.git_dir.mkdir()
+        self.stopped = False
+        self.finished = False
+        self.sent = []
+        self.pty = SimpleNamespace(is_alive=lambda: True)
+
+    def send(self, text="", key=""):
+        self.sent.append(text)
+
+
+class Sessions:
+    def __init__(self, session):
+        self.session = session
+
+    def get(self, issue_id):
+        return self.session if issue_id == "SLM-1" else None
+
+    def all(self):
+        return [self.session]
+
+    def wake(self, issue_id, prompt="", ignore_cap=False):
+        return "started"
+
+
+def mark(session, item, action, reply="draft"):
+    with (session.git_dir / "spp-comments.jsonl").open("a") as handle:
+        handle.write(
+            json.dumps({"id": item, "action": action, "reply": reply, "at": "2026-01-01"}) + "\n"
+        )
+
+
+def rig(tmp_path, factory=True):
+    session = Session(tmp_path)
+    settings = Settings(
+        linear_api_key="x", factory=factory, factory_dir=str(tmp_path / "factory"), claude_model=""
+    )
+    chief = ChiefOfStaff(settings, Sessions(session), pty_factory=Pty, clock=lambda: 1000.0)
+    chief.ensure_running()
+    store = CommentStore(tmp_path / "comments.json")
+    store.record(
+        KEY,
+        [
+            ReviewItem(
+                "t:1",
+                "thread",
+                "sam",
+                False,
+                False,
+                "Drop the retry?",
+                "app/Send.php",
+                8,
+                "https://x/1",
+                "T1",
+                1,
+            )
+        ],
+        1.0,
+    )
+    store.mark_delivered(KEY, 2.0)
+    watcher = CommentWatcher.__new__(CommentWatcher)
+    watcher._settings = settings
+    watcher._store = store
+    watcher._sessions = Sessions(session)
+    watcher.chief = chief
+    watcher.owner_elsewhere = lambda s, k: None
+    watcher._known_prs = lambda s: [(SimpleNamespace(github_repo="o/r"), 7, KEY)]
+    watcher.last_poll = None
+    chief.on_comment_answered = watcher.chief_answered
+    return session, chief, store, watcher
+
+
+def view(session, store, chief, watcher):
+    routing = watcher._routing(session, watcher._known_prs(session))
+    return comments_view(store.peek(KEY), read_actions(session.git_dir), None, routing)
+
+
+def inbox(chief):
+    return (
+        [json.loads(x) for x in chief.inbox.read_text().splitlines()]
+        if chief.inbox.exists()
+        else []
+    )
+
+
+def test_a_needs_you_comment_becomes_one_question_for_the_chief_however_often_it_is_swept(tmp_path):
+    session, chief, _store, watcher = rig(tmp_path)
+    mark(session, "t:1", "needs_you")
+    watcher._route_to_chief()
+    watcher._route_to_chief()
+    mark(session, "t:1", "needs_you", "re-marked")
+    watcher._route_to_chief()
+    sent = inbox(chief)
+    assert len(sent) == 1
+    assert sent[0]["kind"] == "review-comment" and sent[0]["issue"] == "SLM-1"
+    for part in ("t:1", "@sam", "app/Send.php:8", "Drop the retry?", "draft", "https://x/1"):
+        assert part in sent[0]["text"]
+    fresh = ChiefOfStaff(chief._settings, chief._sessions, pty_factory=Pty)
+    assert fresh.route_comment("SLM-1", KEY, "t:1", "again") == ""
+    assert len(inbox(chief)) == 1
+
+
+def test_status_is_with_the_chief_then_awaiting_you_once_escalated_and_stays_yellow(tmp_path):
+    session, chief, store, watcher = rig(tmp_path)
+    mark(session, "t:1", "needs_you")
+    watcher._route_to_chief()
+    store.set_state(KEY, {"open": True, "ci": "SUCCESS", "labels": []})
+    row = view(session, store, chief, watcher)
+    assert row["needsYou"] == 1 and row["withChief"] == 1
+    assert row["items"][0]["routing"] == "chief"
+    assert row["stage"]["tone"] == "need" and "with the chief" in row["stage"]["headline"]
+    qid = chief.comment_question_id("SLM-1", KEY, "t:1")
+    append_line(
+        chief.questions,
+        {"type": "question", "id": qid, "text": "Drop it?", "recommendation": "Keep"},
+    )
+    row = view(session, store, chief, watcher)
+    assert row["needsYou"] == 1 and row["withChief"] == 0
+    assert row["items"][0]["routing"] == "you"
+    assert row["stage"]["tone"] == "need" and "needs your decision" in row["stage"]["headline"]
+    assert [q["id"] for q in chief.open_questions()] == [qid]
+
+
+def test_the_chief_settling_it_sends_the_decision_to_the_builder_and_clears_the_queue(tmp_path):
+    session, chief, store, watcher = rig(tmp_path)
+    mark(session, "t:1", "needs_you")
+    watcher._route_to_chief()
+    qid = chief.comment_question_id("SLM-1", KEY, "t:1")
+    append_line(chief.outbox, {"id": qid, "at": 1.0, "text": "Keep the retry; rules.md says so."})
+    assert "sent to SLM-1" in chief._deliver_answer(json.loads(chief.outbox.read_text()))
+    assert "Keep the retry" in session.sent[0]
+    row = view(session, store, chief, watcher)
+    assert row["needsYou"] == 0 and row["items"][0]["state"] == "answered"
+    assert chief.open_comment_routes() == {}
+
+
+def test_elliot_answering_an_escalated_question_reaches_the_builder_and_closes_the_comment(
+    tmp_path,
+):
+    session, chief, store, watcher = rig(tmp_path)
+    mark(session, "t:1", "needs_you")
+    watcher._route_to_chief()
+    qid = chief.comment_question_id("SLM-1", KEY, "t:1")
+    append_line(chief.questions, {"type": "question", "id": qid, "text": "Drop it?"})
+    assert chief.answer_question(qid, "Drop the retry") is True
+    assert chief.open_questions() == []
+    assert "Drop the retry" in session.sent[0]
+    assert view(session, store, chief, watcher)["needsYou"] == 0
+    late = chief._deliver_answer({"id": qid, "text": "late"})
+    assert "already settled" in late and len(session.sent) == 1
+
+
+def test_answering_in_the_comments_tab_closes_the_chiefs_question(tmp_path):
+    session, chief, store, watcher = rig(tmp_path)
+    mark(session, "t:1", "needs_you")
+    watcher._route_to_chief()
+    qid = chief.comment_question_id("SLM-1", KEY, "t:1")
+    append_line(chief.questions, {"type": "question", "id": qid, "text": "Drop it?"})
+    store.mark_seen(KEY, ["t:1"])
+    store.resolve(KEY, "t:1", "posted", "Posted reply")
+    watcher._route_to_chief()
+    assert chief.open_questions() == []
+    assert chief.open_comment_routes() == {}
+    assert "answered" in chief.questions.read_text()
+    assert chief._deliver_answer({"id": qid, "text": "too late"}).endswith("already settled")
+    assert session.sent == []
+
+
+def test_a_resolved_or_dismissed_comment_is_never_routed(tmp_path):
+    session, chief, store, watcher = rig(tmp_path)
+    mark(session, "t:1", "needs_you")
+    store.mark_seen(KEY, ["t:1"])
+    store.resolve(KEY, "t:1", "dismissed")
+    watcher._route_to_chief()
+    assert inbox(chief) == []
+    store.record(
+        KEY,
+        [ReviewItem("t:2", "thread", "lee", False, False, "Rename", "a.php", 1, "u", "T2", 2)],
+        3.0,
+    )
+    mark(session, "t:2", "needs_you")
+    store.pr(KEY)["resolved_threads"] = ["T2"]
+    watcher._route_to_chief()
+    assert inbox(chief) == []
+
+
+def test_nothing_is_routed_outside_the_factory(tmp_path):
+    session, chief, store, watcher = rig(tmp_path, factory=False)
+    mark(session, "t:1", "needs_you")
+    watcher._route_to_chief()
+    assert inbox(chief) == []
+    assert view(session, store, chief, watcher)["items"][0]["routing"] == "you"

@@ -251,6 +251,8 @@ class App:
         self._tidying = False
         self._tidied: set[str] = set()
         self.chief = ChiefOfStaff(settings, self.sessions, notifier=notify)
+        self.chief.on_comment_answered = self.comments.chief_answered
+        self.comments.chief = self.chief
         self.factory = Factory(
             settings,
             self.sessions,
@@ -291,10 +293,20 @@ class App:
         if not self.settings.factory:
             return {"enabled": False}
         sent = self.chief._sent()
-        questions = [
-            {**q, "issue": q.get("issue") or (sent.get(str(q.get("id"))) or {}).get("issue", "")}
-            for q in self.chief.open_questions()
-        ]
+        questions = []
+        for q in self.chief.open_questions():
+            route = self.chief.comment_route(str(q.get("id"))) or {}
+            questions.append(
+                {
+                    **q,
+                    "issue": q.get("issue")
+                    or route.get("issue")
+                    or (sent.get(str(q.get("id"))) or {}).get("issue", ""),
+                    "comment": {"key": route.get("item", ""), "pr": route.get("pr", "")}
+                    if route
+                    else None,
+                }
+            )
         tickets = []
         for session in self.sessions.all():
             if not session.factory or session.finished:

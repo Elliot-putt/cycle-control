@@ -266,7 +266,7 @@
     const typing = active && active.dataset && active.dataset.qdraft;
     if (!(typing && !force)) {
       $("home-questions").innerHTML = q.length
-        ? `<div class="hq-h">Waiting for you<span class="n">${q.length}</span></div>` + q.map((x) => `<div class="hq"><div class="hq-t mono">${esc(x.issue || "factory")} · ${esc(x.id)}</div><p>${esc(x.text)}</p>${x.recommendation ? `<p class="hq-rec"><b>Recommends:</b> ${esc(x.recommendation)}</p>` : ""}<textarea rows="2" data-qdraft="${esc(x.id)}" placeholder="Your answer">${esc(homeDrafts[x.id] || "")}</textarea><div class="actions">${x.recommendation ? `<button class="ghost" data-qaccept="${esc(x.id)}">Go with its recommendation</button>` : ""}<button class="send" data-qsend="${esc(x.id)}">Send answer</button></div></div>`).join("")
+        ? `<div class="hq-h">Waiting for you<span class="n">${q.length}</span></div>` + q.map((x) => `<div class="hq"><div class="hq-t mono">${esc(x.issue || "factory")} · ${esc(x.id)}${x.comment ? " · review comment" : ""}</div><p>${esc(x.text)}</p>${x.recommendation ? `<p class="hq-rec"><b>Recommends:</b> ${esc(x.recommendation)}</p>` : ""}<textarea rows="2" data-qdraft="${esc(x.id)}" placeholder="Your answer">${esc(homeDrafts[x.id] || "")}</textarea><div class="actions">${x.recommendation ? `<button class="ghost" data-qaccept="${esc(x.id)}">Go with its recommendation</button>` : ""}<button class="send" data-qsend="${esc(x.id)}">Send answer</button></div></div>`).join("")
         : `<div class="hq-h dim">Waiting for you</div><div class="none">Nothing. The chief of staff is handling it.</div>`;
     }
     const t = f.tickets || [];
@@ -356,6 +356,8 @@
     } catch (err) { message = err.message; render(); }
   });
 
+  const needsText = (c) => (c.withChief && c.withChief === c.needsYou ? `${c.needsYou} with the chief` : c.withChief ? `${c.needsYou} need${c.needsYou === 1 ? "s" : ""} you (${c.withChief} with the chief)` : `${c.needsYou} need${c.needsYou === 1 ? "s" : ""} you`);
+
   function commentChip(s) {
     const c = s.comments;
     if (!c) return "";
@@ -383,7 +385,7 @@
     const lane = (c.lane ? `<div class="chip lane k-${esc(c.lane.replace(/[^a-z]+/g, "-"))}" data-comments="${esc(s.id)}">${esc(c.lane)}</div>` : "") + (c.blockedNote ? `<div class="chip dim" data-comments="${esc(s.id)}">${esc(c.blockedNote)}</div>` : "");
     if (!c.addressed && !c.needsYou && !c.waiting) return lane + poll;
     if (pickup) return `${lane}${pickup}<div class="chip" data-comments="${esc(s.id)}">addressed ${c.addressed} · ${c.waiting} waiting</div>${poll}`;
-    const needs = c.needsYou ? ` · <b>${c.needsYou} needs you</b>` : "";
+    const needs = c.needsYou ? ` · <b>${needsText(c)}</b>` : "";
     const waiting = c.waiting ? ` · ${c.waiting} waiting` : "";
     return `${lane}<div class="chip" data-comments="${esc(s.id)}" title="Show each comment, what was done and the reply">addressed ${c.addressed}${needs}${waiting}</div>${poll}`;
   }
@@ -596,7 +598,7 @@
     renderFactory(s);
     const c = s.comments || { items: [], needsYou: 0 };
     const showComments = c.items.length || c.lane || c.hasPr;
-    const cnt = c.needsYou ? `<span class="cnt">· ${c.needsYou} needs you</span>` : "";
+    const cnt = c.needsYou ? `<span class="cnt">· ${needsText(c)}</span>` : "";
     const tabs = [["activity", "Activity", ""], ...(showComments ? [["comments", `Comments${c.items.length ? " · " + c.items.length : ""}`, cnt]] : []), ["terminal", "Terminal", ""]];
     $("tabs").innerHTML = tabs.map(([key, label, cnt]) => `<button data-tab="${key}" class="${tab === key ? "on" : ""}">${label}${cnt}</button>`).join("");
     const banner = $("m-banner");
@@ -691,7 +693,7 @@
       parts.push(`<div class="ask"><b>${title}</b><div class="md"><p>${why} ${how}</p></div><div class="actions"><button class="send" data-wake="${esc(s.id)}" ${busy ? "disabled" : ""}>${busy ? "Waking…" : "Wake"}</button><button class="ghost danger" title="Start it now even though every builder slot is taken. It uses extra memory until another builder finishes." data-wake="${esc(s.id)}" data-force="1" ${busy ? "disabled" : ""}>Force wake: ignore the slot limit</button></div></div>`);
     }
     if (s.comments && s.comments.needsYou) {
-      parts.push(`<div class="ask"><b>Review comments</b><div class="md"><p>${s.comments.needsYou} comment${s.comments.needsYou === 1 ? "" : "s"} need${s.comments.needsYou === 1 ? "s" : ""} you. The builder drafted a reply for each.</p></div><div class="actions"><button class="send" data-comments="${esc(s.id)}">Open comments</button></div></div>`);
+      parts.push(`<div class="ask"><b>Review comments</b><div class="md"><p>${s.comments.needsYou} comment${s.comments.needsYou === 1 ? "" : "s"}: ${s.comments.withChief === s.comments.needsYou ? "with the chief, which tries first" : `${s.comments.needsYou - s.comments.withChief} awaiting your decision${s.comments.withChief ? `, ${s.comments.withChief} with the chief` : ""}`}. The builder drafted a reply for each.</p></div><div class="actions"><button class="send" data-comments="${esc(s.id)}">Open comments</button></div></div>`);
     }
     if (s.attention) {
       parts.push(`<div class="ask"><b>Rebase conflict</b><div class="md"><p>${esc(s.attention)}</p><p>The builder has not been told. Resolve it yourself in <code>${esc(s.worktree)}</code>, then press the button.</p></div><div class="actions"><button class="send" data-resolved="${esc(s.id)}">I resolved it</button></div></div>`);
@@ -724,7 +726,7 @@
     return `<div class="tl">${parts.join("")}</div>`;
   }
 
-  const STATE_TEXT = { fixed: "fixed", replied: "replied", skipped: "skipped", needs_you: "needs you", posted: "reply posted", answered: "answered to the builder", dismissed: "dismissed", queued: "queued for the builder", delivered: "with the builder" };
+  const STATE_TEXT = { fixed: "fixed", replied: "replied", skipped: "skipped", needs_you: "awaiting your decision", posted: "reply posted", answered: "answered to the builder", dismissed: "dismissed", queued: "queued for the builder", delivered: "with the builder" };
   const BUILDER_KINDS = { ci: "CI failing", conflict: "Merge conflict" };
 
   function builderCard(it, s) {
@@ -758,7 +760,7 @@
       const where = place ? ` · ${it.url ? `<a href="${esc(safeUrl(it.url))}" target="_blank" rel="noopener">${place}</a>` : place}` : "";
       const link = it.url ? `<a class="gh" href="${esc(safeUrl(it.url))}" target="_blank" rel="noopener">GitHub ↗</a>` : "";
       const base = it.state === "posted" && it.resolved ? "reply posted · resolved" : STATE_TEXT[it.state] || it.state;
-      const label = it.githubResolved && it.state !== "needs_you" ? `${base} · resolved on GitHub` : base;
+      const label = it.state === "needs_you" && it.routing === "chief" ? "with the chief" : it.githubResolved && it.state !== "needs_you" ? `${base} · resolved on GitHub` : base;
       const head = `<div class="c-head"><b>@${esc(it.author)}</b><span class="mono muted">${esc(it.kind)}${where}</span>${link}<span class="tag k-${esc(it.state)}">${esc(label)}</span></div>`;
       const body = `<details class="c-body"><summary>${esc(String(it.body).split("\n")[0].slice(0, 110))}</summary><div class="md">${window.renderMarkdown(it.body)}</div></details>`;
       if (it.state === "needs_you" && BUILDER_KINDS[it.kind]) return builderCard(it, s);
@@ -770,7 +772,7 @@
       const reply = it.reply ? `<div class="c-reply"><span class="muted">Reply ${yours}</span><div class="md">${window.renderMarkdown(linkShas(it.reply, c.repoUrl))}</div></div>` : "";
       return `<div class="c-card">${head}${body}${reply}</div>`;
     }).join("");
-    const needs = c.needsYou ? ` · <b class="amber">${c.needsYou} needs you</b>` : "";
+    const needs = c.needsYou ? ` · <b class="amber">${needsText(c)}</b>` : "";
     return `<div class="tl">${head}<div class="c-sum">addressed ${c.addressed}${needs}${c.waiting ? ` · ${c.waiting} waiting` : ""}</div>${rows}</div>`;
   }
 

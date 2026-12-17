@@ -113,6 +113,11 @@ def find_latest_pr(repo: str, branch: str) -> Any:
     return found
 
 
+def _trim(text: Any, limit: int) -> str:
+    flat = " ".join(str(text or "").split())
+    return flat if len(flat) <= limit else flat[: limit - 1] + "…"
+
+
 def pr_node(record: dict[str, Any] | None) -> dict[str, Any]:
     """What the overview canvas draws for one PR: its CI, approval, conflicts and open threads."""
     state = (record or {}).get("state") or {}
@@ -167,6 +172,7 @@ class CommentWatcher:
         self._resumed_at: dict[str, tuple[float, Session]] = {}
         self._revive_tried_at: dict[str, float] = {}
         self.webhook_healthy: Callable[[str], bool] | None = None
+        self.chief: Any = None
         self.selfassess = SelfAssessor(
             lambda: settings.teams, sessions, store, clock=clock, runner=runner
         )
@@ -774,7 +780,79 @@ class CommentWatcher:
         self._auto_dismiss()
         self._nudge_dismiss()
         self._announce()
+        self._route_to_chief()
         return delivered
+
+    def _routing(self, session: Session, known: list[tuple[Any, int, str]]) -> dict[str, str]:
+        """Where each needs_you comment is: with the chief, or awaiting you."""
+        if self.chief is None:
+            return {}
+        out: dict[str, str] = {}
+        for _t, _n, k in known:
+            record = self._store.peek(k) or {}
+            for item_key in record.get("items", {}):
+                qid = self.chief.comment_question_id(session.issue.id, k, item_key)
+                if self.chief.comment_route(qid) is not None:
+                    out[item_key] = self.chief.comment_status(qid)
+        return out
+
+    def _route_to_chief(self) -> None:
+        """Every needs_you review comment becomes one question for the chief of staff, which tries first. A
+        comment settled any other way (posted, dismissed, resolved on GitHub) closes its question."""
+        if self.chief is None or not self._settings.factory:
+            return
+        open_routes = self.chief.open_comment_routes()
+        for session in list(self._sessions.all()):
+            if session.stopped or session.finished:
+                continue
+            actions = read_actions(session.git_dir)
+            for _t, number, k in self._known_prs(session):
+                if self.owner_elsewhere(session, k):
+                    continue
+                record = self._store.peek(k)
+                view = comments_view(record, actions, None)
+                needing = {
+                    r["key"]: r
+                    for r in view["items"]
+                    if r["state"] == "needs_you"
+                    and r["kind"] not in BUILDER_KINDS
+                    and not r["githubResolved"]
+                }
+                for item_key, row in needing.items():
+                    where = f" ({row['path']}:{row['line']})" if row.get("path") else ""
+                    text = (
+                        f"[review-comment {item_key}] {session.issue.id} PR #{number}: "
+                        f"{row.get('url') or k}\n"
+                        f"Reviewer @{row['author']}{where} wrote: {_trim(row['body'], 600)}\n"
+                        f"The builder's drafted reply: {_trim(row['reply'], 800) or 'none'}\n"
+                        f"Settle it from decisions.md and rules.md with answer.sh (the answer goes to the builder "
+                        f"to post or act on), or take it to Elliot with elliot.sh and your recommendation."
+                    )
+                    self.chief.route_comment(
+                        session.issue.id,
+                        k,
+                        item_key,
+                        text,
+                        str(session.worktree),
+                        {"item": item_key, "pr": number},
+                    )
+                for qid, route in open_routes.items():
+                    if (
+                        route.get("issue") == session.issue.id
+                        and route.get("pr") == k
+                        and route.get("item") not in needing
+                    ):
+                        self.chief.close_comment(qid, "settled in the Comments tab")
+
+    def chief_answered(self, route: dict[str, Any], text: str) -> None:
+        """The chief or Elliot answered a routed comment: it leaves the human queue."""
+        key = str(route.get("pr", ""))
+        item_key = str(route.get("item", ""))
+        if not (self._store.peek(key) or {}).get("items", {}).get(item_key):
+            return
+        self._store.mark_seen(key, [item_key])
+        self._store.resolve(key, item_key, "answered", text)
+        self._store.save()
 
     def _silent_too_long(self, session: Session) -> bool:
         """The terminal has printed nothing for a while and nothing heavy runs under it: it is idle, whatever the phase
@@ -1236,7 +1314,12 @@ class CommentWatcher:
                 self._store.save()
 
     def _announce_pr(self, session: Session, key: str, number: int) -> None:
-        view = comments_view(self._store.peek(key), read_actions(session.git_dir), None)
+        view = comments_view(
+            self._store.peek(key),
+            read_actions(session.git_dir),
+            None,
+            self._routing(session, [(None, number, key)]),
+        )
         ready = is_ready_to_merge(self._store.state_of(key), view["needsYou"])
         flag = f"ready:{key}"
         # The flag holds the head the PR was judged ready at, so a new commit is judged afresh and a verdict
@@ -1276,7 +1359,11 @@ class CommentWatcher:
             self._store.save()
         for row in view["items"]:
             flag = f"needs:{key}:{row['key']}"
-            if row["state"] == "needs_you" and not self._store.notified(flag):
+            if (
+                row["state"] == "needs_you"
+                and row["routing"] != "chief"
+                and not self._store.notified(flag)
+            ):
                 first = str(row["body"]).strip().splitlines()[0][:120] if row["body"] else ""
                 self._alert(
                     f"{session.issue.id}: a review comment needs you",
@@ -1516,7 +1603,12 @@ class CommentWatcher:
             }
             for (t, n, _), r, owner in zip(known, raw_records, owners)
         ]
-        view = comments_view(store_pr, read_actions(session.git_dir), read_requeue(session.git_dir))
+        view = comments_view(
+            store_pr,
+            read_actions(session.git_dir),
+            read_requeue(session.git_dir),
+            self._routing(session, known),
+        )
         delivered = [i.get("delivered_at", 0) for i in (store_pr or {}).get("items", {}).values()]
         rounds_paused = any(
             int(self._store.notified(f"rounds:{k}") or 0) >= MAX_REVIEW_ROUNDS
