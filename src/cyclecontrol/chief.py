@@ -89,6 +89,8 @@ class ChiefOfStaff:
         self._clock = clock
         self._lock = threading.Lock()
         self.pty: Any = None
+        self._delivered: set[str] = set()
+        self._replay_pending = False
         self.dir = Path(settings.factory_dir).expanduser()
         self.home = self.dir / "chief-of-staff"
         self._offsets = self._load_offsets()
@@ -144,6 +146,8 @@ class ChiefOfStaff:
             self.items.mkdir(parents=True, exist_ok=True)
             self.pty = self._pty_factory(self._argv(), str(self.home), env={})
             self.pty.start()
+            self._delivered = set()
+            self._replay_pending = True
             logger.info("Started the chief of staff")
             return True
 
@@ -200,6 +204,9 @@ class ChiefOfStaff:
         acted: list[str] = []
         if not self.alive():
             return acted
+        if self._replay_pending:
+            self._replay_pending = False
+            acted.extend(self._replay_outstanding())
         inbox, self._offsets["inbox"] = read_lines(self.inbox, self._offsets.get("inbox", 0))
         for item in inbox:
             acted.append(self._deliver_to_chief(item))
@@ -220,6 +227,41 @@ class ChiefOfStaff:
             self._save_offsets()
         return acted
 
+    def _replay_outstanding(self) -> list[str]:
+        """A fresh chief session has seen nothing: give it every inbox item that is neither answered nor closed."""
+        settled: set[str] = set()
+        offset = 0
+        while True:
+            lines, new = read_lines(self.outbox, offset)
+            if new == offset:
+                break
+            offset = new
+            settled.update(str(a.get("id")) for a in lines)
+        offset = 0
+        while True:
+            lines, new = read_lines(self.questions, offset)
+            if new == offset:
+                break
+            offset = new
+            settled.update(str(q.get("id")) for q in lines if q.get("type") == "answered")
+        routes = self._routes()
+        acted: list[str] = []
+        offset = 0
+        while True:
+            lines, new = read_lines(self.inbox, offset)
+            if new == offset:
+                break
+            offset = new
+            for item in lines:
+                item_id = str(item.get("id"))
+                route = routes.get(item_id)
+                closed = isinstance(route, dict) and route.get("closed")
+                if item_id in settled or closed or item_id in self._delivered:
+                    continue
+                acted.append(self._deliver_to_chief(item))
+        self._offsets["inbox"] = max(self._offsets.get("inbox", 0), offset)
+        return acted
+
     def _session_for(self, item: dict[str, Any]) -> Any:
         issue = str(item.get("issue") or "")
         if issue:
@@ -233,6 +275,9 @@ class ChiefOfStaff:
         return None
 
     def _deliver_to_chief(self, item: dict[str, Any]) -> str:
+        if str(item.get("id")) in self._delivered:
+            return f"{item.get('id')} already given to this chief of staff session"
+        self._delivered.add(str(item.get("id")))
         session = self._session_for(item)
         issue = session.issue.id if session is not None else str(item.get("issue") or "unknown")
         item = {**item, "issue": issue}

@@ -1370,6 +1370,11 @@ class App:
             for session in await asyncio.to_thread(self.sessions.nudge_cut_off):
                 logger.info("Nudged %s after a cut-off response", session.issue.id)
             if self.settings.factory:
+                if not self.settings.demo:
+                    try:
+                        await asyncio.to_thread(self.chief.ensure_running)
+                    except Exception:
+                        logger.exception("Could not start the chief of staff")
                 for line in await asyncio.to_thread(self.factory.tick):
                     logger.info("Factory %s", line)
                 for line in await asyncio.to_thread(self.chief.tick):
