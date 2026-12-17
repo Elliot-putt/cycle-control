@@ -102,6 +102,7 @@ RESUME_GIVE_UP_SECONDS = 600
 REVIVE_RETRY_SECONDS = 60
 IDLE_ROUTE_SECONDS = 900
 IDLE_CHECK_SECONDS = 60
+CLOSED_CHECK_SECONDS = 300
 MAX_CI_NUDGES = 3
 CI_NUDGE_SECONDS = 1200
 STACKS_ON = re.compile(r"Stacks on `?([\w./-]+?)`?[\s.(]")
@@ -155,8 +156,11 @@ class CommentWatcher:
         find_by_issue: Callable[[str, str], tuple[str, int] | None] = find_pr_by_issue,
         circleci: CircleCI | None = None,
         ticket_changed: Callable[[str, float], bool] | None = None,
+        ticket_closed: Callable[[str], bool] | None = None,
     ) -> None:
         self.ticket_changed = ticket_changed
+        self.ticket_closed = ticket_closed
+        self._closed_cache: dict[str, tuple[float, bool]] = {}
         self._circleci = circleci or CircleCI()
         self._settings = settings
         self._resolver = resolver
@@ -824,6 +828,7 @@ class CommentWatcher:
         self._route_to_chief()
         self._route_blocked()
         self._nudge_red_ci()
+        self._finish_closed_idlers()
         self._route_idle()
         return delivered
 
@@ -1002,6 +1007,74 @@ class CommentWatcher:
                         f"{session.issue.id} needs you: red CI the builder is not fixing",
                         f"PR #{number} is still failing {failing} after {MAX_CI_NUDGES} nudges.",
                     )
+
+    def _closed_in_linear(self, issue_id: str) -> bool:
+        """Whether Linear shows the ticket Done or Canceled, asked at most once every few minutes."""
+        check = getattr(self, "ticket_closed", None)
+        if check is None:
+            return False
+        cache = self.__dict__.setdefault("_closed_cache", {})
+        now = self._clock()
+        cached = cache.get(issue_id)
+        if cached and now - cached[0] < CLOSED_CHECK_SECONDS:
+            return cached[1]
+        closed = bool(check(issue_id))
+        cache[issue_id] = (now, closed)
+        return closed
+
+    def _nothing_to_lose(self, session: Session) -> bool:
+        """The checkout has no uncommitted changes and no commits that exist on no remote branch."""
+        cwd = str(session.checkout)
+        try:
+            dirty = self._run(
+                ["git", "-C", cwd, "status", "--porcelain"],
+                capture_output=True,
+                text=True,
+                check=False,
+                timeout=60,
+            )
+            local = self._run(
+                ["git", "-C", cwd, "rev-list", "--count", "HEAD", "--not", "--remotes"],
+                capture_output=True,
+                text=True,
+                check=False,
+                timeout=60,
+            )
+        except (OSError, subprocess.SubprocessError):
+            return False
+        return (
+            dirty.returncode == 0
+            and not dirty.stdout.strip()
+            and local.returncode == 0
+            and local.stdout.strip() == "0"
+        )
+
+    def _finish_closed_idlers(self) -> None:
+        """A builder with no PR of its own that has gone quiet on a ticket Linear shows Done or Canceled, with
+        nothing uncommitted or unpushed, has nothing left to do: finish it rather than route its goodbye to the
+        chief of staff, whose acknowledgement would only make it answer again."""
+        if self.chief is None or not self._settings.factory:
+            return
+        for session in list(self._sessions.all()):
+            if session.stopped or session.finished:
+                continue
+            say, _moved = self._idle_say(session)
+            if not say or not self._closed_in_linear(session.issue.id):
+                continue
+            if not self._nothing_to_lose(session):
+                self._warn_once(
+                    f"closed-dirty:{session.issue.id}",
+                    f"{session.issue.id} is closed in Linear but its checkout has unpushed work; leaving it",
+                )
+                continue
+            for qid, route in self.chief.open_comment_routes().items():
+                if route.get("issue") == session.issue.id and route.get("pr") == "idle":
+                    self.chief.close_comment(qid, "the ticket is closed in Linear")
+            note(
+                f"{session.issue.id} is done",
+                "The ticket is closed in Linear and the builder has nothing left to do; the builder is ended.",
+            )
+            self._sessions.finish(session.issue.id)
 
     def _route_idle(self) -> None:
         """A builder that has gone quiet with no PR of its own, mid-task and not marked blocked, usually stopped

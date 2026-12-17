@@ -371,3 +371,60 @@ def test_a_stack_on_branches_not_named_after_the_ticket_is_found_from_the_record
     assert found is not None and found[1] == 2832
     session.progress = lambda: SimpleNamespace(phase="execute", note="", pr_url="")
     assert watcher._find_by_recorded_url(team, session) is None
+
+
+def closed_rig(tmp_path, monkeypatch, closed=True, dirty="", unpushed="0"):
+    from cyclecontrol import commentwatch
+
+    monkeypatch.setattr(commentwatch, "note", lambda *a, **k: None)
+    tmp_path.mkdir(parents=True, exist_ok=True)
+    session, chief, watcher = blocked_rig(tmp_path, phase="starting", note="")
+    watcher._idle_say = lambda s: ("SLM-1 is Done. Nothing left to do.", 1.0)
+    watcher._clock = lambda: 1000.0
+    watcher._warned = set()
+    watcher.ticket_closed = lambda issue_id: closed
+    finished = []
+    watcher._sessions.finish = finished.append
+
+    def run(argv, **kwargs):
+        out = dirty if "status" in argv else unpushed
+        return SimpleNamespace(returncode=0, stdout=out + "\n")
+
+    watcher._run = run
+    return session, chief, watcher, finished
+
+
+def test_a_quiet_builder_on_a_closed_ticket_with_nothing_to_lose_is_finished_not_sent_to_the_chief(
+    tmp_path, monkeypatch
+):
+    _session, chief, watcher, finished = closed_rig(tmp_path, monkeypatch)
+    watcher._route_idle()
+    assert len(chief.open_comment_routes()) == 1
+    watcher._finish_closed_idlers()
+    assert finished == ["SLM-1"]
+    assert chief.open_comment_routes() == {}
+
+
+def test_a_closed_ticket_with_uncommitted_or_unpushed_work_is_left_alone(tmp_path, monkeypatch):
+    _s, _c, watcher, finished = closed_rig(tmp_path / "a", monkeypatch, dirty=" M app/A.php")
+    watcher._finish_closed_idlers()
+    assert finished == []
+    _s, _c, watcher, finished = closed_rig(tmp_path / "b", monkeypatch, unpushed="2")
+    watcher._finish_closed_idlers()
+    assert finished == []
+
+
+def test_an_open_ticket_or_an_unknown_one_is_not_finished(tmp_path, monkeypatch):
+    _s, _c, watcher, finished = closed_rig(tmp_path, monkeypatch, closed=False)
+    watcher._finish_closed_idlers()
+    assert finished == []
+    watcher.ticket_closed = None
+    watcher._finish_closed_idlers()
+    assert finished == []
+
+
+def test_a_builder_that_is_not_quiet_is_not_finished(tmp_path, monkeypatch):
+    _s, _c, watcher, finished = closed_rig(tmp_path, monkeypatch)
+    watcher._idle_say = lambda s: ("", 0.0)
+    watcher._finish_closed_idlers()
+    assert finished == []

@@ -42,7 +42,7 @@ from cyclecontrol.github import (
 )
 from cyclecontrol.journal import ISSUE, Journal, install, note
 from cyclecontrol.keepawake import KeepAwake
-from cyclecontrol.linear import LinearClient, LinearError, ticket_changed_since
+from cyclecontrol.linear import LinearClient, LinearError, ticket_changed_since, ticket_is_closed
 from cyclecontrol.locks import BuilderLockedError
 from cyclecontrol.memwatch import CHECK_SECONDS as MEMORY_CHECK_SECONDS
 from cyclecontrol.memwatch import MemoryWatchdog
@@ -239,6 +239,7 @@ class App:
         if not settings.demo:
             self.comments.find_all_by_issue = find_prs_by_issue
             self.comments.ticket_changed = self._ticket_changed
+            self.comments.ticket_closed = self._ticket_closed
         self.nextup = NextUp(
             settings.nextup_ttl_seconds,
             self._nextup_pool,
@@ -476,6 +477,12 @@ class App:
             return False
         client = LinearClient(self.settings.linear_api_key, self.settings.linear_team_key)
         return ticket_changed_since(client, issue_id, since)
+
+    def _ticket_closed(self, issue_id: str) -> bool:
+        if not self.settings.linear_api_key:
+            return False
+        client = LinearClient(self.settings.linear_api_key, self.settings.linear_team_key)
+        return ticket_is_closed(client, issue_id)
 
     def state(self) -> dict:
         waiting_after = self.settings.waiting_after_seconds

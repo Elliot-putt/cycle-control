@@ -139,6 +139,12 @@ query Freshness($id: String!) {
 }
 """
 
+STATE_QUERY = """
+query State($id: String!) {
+  issue(id: $id) { state { type } }
+}
+"""
+
 DEPENDENCY_TEXT = re.compile(
     r"\b(?:once|after|wait(?:ing)?\s+for|depends?\s+on|blocked\s+by)\s+([A-Z][A-Z0-9]*-\d+)",
     re.IGNORECASE,
@@ -260,6 +266,15 @@ def ticket_changed_since(client: LinearClient, issue_id: str, since: float) -> b
         return changed_since(client.ticket_activity(issue_id), since)
     except (LinearError, httpx.HTTPError):
         logger.warning("Could not check %s for changes", issue_id)
+        return False
+
+
+def ticket_is_closed(client: LinearClient, issue_id: str) -> bool:
+    """True when Linear shows the ticket Done or Canceled; a failed lookup says False."""
+    try:
+        return client.status_type(issue_id) in ("completed", *DISCARDED)
+    except (LinearError, httpx.HTTPError):
+        logger.warning("Could not read the status of %s", issue_id)
         return False
 
 
@@ -417,6 +432,11 @@ class LinearClient:
         """ISO time of the ticket's last edit or newest comment."""
         node = self._post(FRESHNESS_QUERY, {"id": issue_id}).get("issue") or {}
         return newest_activity(node)
+
+    def status_type(self, issue_id: str) -> str:
+        """The workflow state type of the ticket right now, such as started, completed or canceled."""
+        node = self._post(STATE_QUERY, {"id": issue_id}).get("issue") or {}
+        return str((node.get("state") or {}).get("type") or "")
 
     def mark_in_progress(self, issue_id: str) -> None:
         states = self._post(STARTED_STATES_QUERY, {"team": self._team})["workflowStates"]["nodes"]
