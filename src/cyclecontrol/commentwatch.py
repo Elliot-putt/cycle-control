@@ -19,6 +19,7 @@ from pathlib import Path
 from typing import Any
 
 from cyclecontrol import stuck
+from cyclecontrol.activity import TranscriptReader, builder_transcript
 from cyclecontrol.bodycheck import BodyChecker
 from cyclecontrol.busy import WATCHER
 from cyclecontrol.circleci import CircleCI
@@ -98,6 +99,10 @@ REQUEUE_SCRIPT = Path.home() / ".claude" / "spp" / "requeue.sh"
 RESUME_GRACE_SECONDS = 45
 RESUME_GIVE_UP_SECONDS = 600
 REVIVE_RETRY_SECONDS = 60
+IDLE_ROUTE_SECONDS = 900
+IDLE_CHECK_SECONDS = 60
+MAX_CI_NUDGES = 3
+CI_NUDGE_SECONDS = 1200
 STACKS_ON = re.compile(r"Stacks on `?([\w./-]+?)`?[\s.(]")
 CONFLICT_COOLDOWN_SECONDS = 120
 SAME_PROMPT_SECONDS = 600
@@ -170,6 +175,7 @@ class CommentWatcher:
         self._warned: set[str] = set()
         self.last_poll: float | None = None
         self._resumed_at: dict[str, tuple[float, Session]] = {}
+        self._idle_cache: dict[str, tuple[float, str, float]] = {}
         self._revive_tried_at: dict[str, float] = {}
         self.webhook_healthy: Callable[[str], bool] | None = None
         self.chief: Any = None
@@ -796,6 +802,8 @@ class CommentWatcher:
         self._announce()
         self._route_to_chief()
         self._route_blocked()
+        self._nudge_red_ci()
+        self._route_idle()
         return delivered
 
     def _routing(self, session: Session, known: list[tuple[Any, int, str]]) -> dict[str, str]:
@@ -820,16 +828,62 @@ class CommentWatcher:
             return ""
         return "" if self._known_prs(session) else note
 
+    def _idle_say(self, session: Session) -> tuple[str, float]:
+        """The builder's last message and when its conversation last moved, for a builder that has gone quiet
+        with no PR of its own. Empty when it is not in that state."""
+        if (
+            self.chief is None
+            or not self._settings.factory
+            or session.stopped
+            or session.finished
+            or session.stage_live
+            or self._known_prs(session)
+            or session.progress().phase == "human"
+            or session.issue.id in self._sessions.queued_ids()
+        ):
+            return "", 0.0
+        if session.pty.is_alive() and (
+            session.health(self._settings.waiting_after_seconds) != "waiting"
+        ):
+            return "", 0.0
+        now = self._clock()
+        cached = self._idle_cache.get(session.issue.id)
+        if cached and now - cached[0] < IDLE_CHECK_SECONDS:
+            return cached[1], cached[2]
+        path = builder_transcript(session.worktree, session.transcript_home)
+        if path is None:
+            self._idle_cache[session.issue.id] = (now, "", 0.0)
+            return "", 0.0
+        moved = path.stat().st_mtime
+        last = ""
+        if now - moved >= IDLE_ROUTE_SECONDS:
+            reader = TranscriptReader(path)
+            reader.refresh()
+            for entry in reader.entries:
+                if entry.get("kind") == "say":
+                    last = str(entry.get("text") or last)
+        self._idle_cache[session.issue.id] = (now, last, moved)
+        return last, moved
+
+    def _idle_key(self, say: str) -> str:
+        return f"idle:{hashlib.sha1(say.encode()).hexdigest()[:8]}"
+
     def _blocked_route(self, session: Session) -> str:
         """Where a blocked builder's question stands: "chief" while the chief of staff is on it, "settled" once the
         chief answered it, "you" when it was escalated to Elliot, "" when it is not routed."""
         if self.chief is None:
             return ""
         note = self._blocked_note(session)
-        if not note:
-            return ""
-        item_key = f"blocked:{hashlib.sha1(note.encode()).hexdigest()[:8]}"
-        qid = self.chief.comment_question_id(session.issue.id, "blocked", item_key)
+        if note:
+            item_key = f"blocked:{hashlib.sha1(note.encode()).hexdigest()[:8]}"
+            pr = "blocked"
+        else:
+            say, _ = self._idle_say(session)
+            if not say:
+                return ""
+            item_key = self._idle_key(say)
+            pr = "idle"
+        qid = self.chief.comment_question_id(session.issue.id, pr, item_key)
         route = self.chief.comment_route(qid)
         if route is None:
             return ""
@@ -871,6 +925,99 @@ class CommentWatcher:
                 text,
                 str(session.worktree),
                 {"item": item_key, "pr": "blocked"},
+            )
+
+    def _nudge_red_ci(self) -> None:
+        """CI is still red on a head whose failure was recorded as "needs you" by someone other than the builder
+        (a reviewer stage cannot push), so normal delivery treats it as handled. It goes back to the builder."""
+        for session in list(self._sessions.all()):
+            if session.stopped or session.finished or session.stage_live:
+                continue
+            for _team, number, key in self._known_prs(session):
+                if self.owner_elsewhere(session, key):
+                    continue
+                state = self._store.state_of(key) or {}
+                head = str(state.get("head") or "")[:8]
+                if not state.get("open") or state.get("ci") != "FAILURE" or not head:
+                    continue
+                action = read_actions(session.git_dir).get(f"ci:{head}", {}).get("action")
+                if action != "needs_you":
+                    continue
+                tries_flag, last_flag = f"ci-nudge:{key}:{head}", f"ci-nudge-last:{key}:{head}"
+                tries = int(self._store.notified(tries_flag) or 0)
+                now = self._clock()
+                if tries >= MAX_CI_NUDGES or now - float(self._store.notified(last_flag) or 0) < (
+                    CI_NUDGE_SECONDS
+                ):
+                    continue
+                if session.pty.is_alive() and not (
+                    session.health(self._settings.waiting_after_seconds) == "waiting"
+                    and self._ready_for_input(session)
+                ):
+                    continue
+                failing = ", ".join(state.get("failing") or []) or "a check"
+                prompt = (
+                    f"CI is still red on your PR #{number} ({failing}, head {head}). It was handed to a stage "
+                    f"that cannot push, so it is yours. Read the failing job's log (gh pr checks, or the "
+                    f"circleci MCP), fix it on your branch, run the fast gates, push with --force-with-lease, "
+                    f'then record it with ~/.claude/spp/comment.sh ci:{head} fixed "<what broke and the fix>". '
+                    f"Once CI is green remove the blocked label, and if the PR is approved run "
+                    f"~/.claude/spp/requeue.sh. Never write code comments."
+                )
+                outcome = self._sessions.wake(session.issue.id, prompt)
+                self._store.set_notified(tries_flag, tries + 1)
+                self._store.set_notified(last_flag, now)
+                self._store.save()
+                logger.warning(
+                    "%s: red CI on %s was parked as needs_you; nudged the builder (%d of %d): %s",
+                    session.issue.id,
+                    key,
+                    tries + 1,
+                    MAX_CI_NUDGES,
+                    outcome,
+                )
+                if tries + 1 >= MAX_CI_NUDGES:
+                    self._notify(
+                        f"{session.issue.id} needs you: red CI the builder is not fixing",
+                        f"PR #{number} is still failing {failing} after {MAX_CI_NUDGES} nudges.",
+                    )
+
+    def _route_idle(self) -> None:
+        """A builder that has gone quiet with no PR of its own, mid-task and not marked blocked, usually stopped
+        to ask a question in plain chat. The chief of staff gets its last message: it answers from the rules,
+        takes it to Elliot, or tells the builder to carry on."""
+        if self.chief is None or not self._settings.factory:
+            return
+        open_routes = self.chief.open_comment_routes()
+        for session in list(self._sessions.all()):
+            if session.stopped or session.finished:
+                continue
+            say, _moved = self._idle_say(session)
+            item_key = self._idle_key(say) if say else ""
+            for qid, route in open_routes.items():
+                if (
+                    route.get("issue") == session.issue.id
+                    and route.get("pr") == "idle"
+                    and route.get("item") != item_key
+                ):
+                    self.chief.close_comment(qid, "the builder moved on")
+            if not say:
+                continue
+            phase = session.progress().phase
+            text = (
+                f"[idle {item_key}] {session.issue.id} has gone quiet in phase {phase or 'unknown'} with no PR "
+                f"of its own, and has not marked itself blocked. Its last message:\n\n{_trim(say, 1500)}\n\n"
+                f"If it is waiting on a decision, settle it from decisions.md and rules.md with answer.sh (the "
+                f"answer wakes the builder), or take it to Elliot with elliot.sh and your recommendation. If it "
+                f'only stopped, answer.sh "carry on" to wake it.'
+            )
+            self.chief.route_comment(
+                session.issue.id,
+                "idle",
+                item_key,
+                text,
+                str(session.worktree),
+                {"item": item_key, "pr": "idle"},
             )
 
     def _route_to_chief(self) -> None:
@@ -1757,6 +1904,7 @@ class CommentWatcher:
                 "prs": stack,
                 "hasPr": number is not None,
                 "blockedRoute": self._blocked_route(session),
+                "idleReason": " ".join(self._idle_say(session)[0].split())[:160],
                 # Some repos (consumer-v3) have no merge queue: Approve there only posts to Slack.
                 "noQueue": bool(
                     known

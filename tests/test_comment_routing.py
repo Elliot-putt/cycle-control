@@ -307,3 +307,52 @@ def test_a_blocked_builder_shows_with_the_chief_then_settled_once_the_chief_clos
     qid = next(iter(chief.open_comment_routes()))
     chief.close_comment(qid, "settled")
     assert watcher._blocked_route(session) == "settled"
+
+
+def test_a_builder_gone_quiet_with_no_pr_goes_to_the_chief_with_its_last_message(tmp_path):
+    session, chief, watcher = blocked_rig(tmp_path, phase="execute", note="fast lane")
+    watcher._idle_say = lambda s: ("Which of the three options do you want?", 1.0)
+    watcher._route_idle()
+    watcher._route_idle()
+    routes = chief.open_comment_routes()
+    assert len(routes) == 1
+    route = next(iter(routes.values()))
+    assert route["pr"] == "idle" and route["item"].startswith("idle:")
+    assert watcher._blocked_route(session) == "chief"
+
+
+def test_the_idle_question_closes_when_the_builder_moves_on(tmp_path):
+    _session, chief, watcher = blocked_rig(tmp_path, phase="execute", note="fast lane")
+    watcher._idle_say = lambda s: ("Which option?", 1.0)
+    watcher._route_idle()
+    watcher._idle_say = lambda s: ("", 0.0)
+    watcher._route_idle()
+    assert chief.open_comment_routes() == {}
+
+
+def test_red_ci_parked_as_needs_you_goes_back_to_the_builder_a_few_times(tmp_path, monkeypatch):
+    from cyclecontrol import commentwatch
+
+    session, _chief, watcher = blocked_rig(tmp_path, known=True)
+    woken = []
+    watcher._sessions.wake = lambda issue, prompt="", ignore_cap=False: (
+        woken.append(prompt) or "started"
+    )
+    watcher._store.state_of = lambda key: {
+        "open": True,
+        "ci": "FAILURE",
+        "head": "042e233fabc",
+        "failing": ["lint"],
+    }
+    monkeypatch.setattr(
+        commentwatch, "read_actions", lambda git_dir: {"ci:042e233f": {"action": "needs_you"}}
+    )
+    session.stopped = False
+    session.stage_live = False
+    session.health = lambda *_: "waiting"
+    watcher._clock = lambda: 5000.0
+    watcher._notify = lambda *a, **k: None
+    watcher._ready_for_input = lambda s: True
+    watcher._nudge_red_ci()
+    watcher._nudge_red_ci()
+    assert len(woken) == 1 and "ci:042e233f" in woken[0]

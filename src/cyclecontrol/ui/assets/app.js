@@ -202,6 +202,13 @@
   };
   const partialOf = (s) => !!s.approved && unqueuedOf(s).length > 0;
   const noQueueOf = (s) => !!(s.comments && s.comments.noQueue);
+  const readyToQueue = (s) => {
+    const c = s.comments || {};
+    const st = c.status;
+    if (!st || !st.open || st.merged || !st.approved || st.ci !== "SUCCESS" || st.conflicting) return false;
+    if ((st.labels || []).some((l) => MERGE_LABELS.includes(l)) || noQueueOf(s) || s.slackLink) return false;
+    return !c.needsYou && !c.waiting && !c.gaveUp && !factoryHolding(s);
+  };
   const isMerged = (s) => !!(s.comments && s.comments.status && s.comments.status.merged);
 
   function strip(s) {
@@ -414,6 +421,7 @@
     const c = s.comments || {};
     if (o === "failed" || o === "ended") return "needs";
     if (blockedOnYou(s)) return "needs";
+    if (readyToQueue(s)) return "needs";
     if (c.needsYou > 0 || s.attention || c.gaveUp || (c.roundsPaused && !(s.slackLink && !partialOf(s))) || c.conflictStuck || (c.stuck && c.stuck.who === "you")) return "needs";
     if (isReviewOnly(s)) return "review";
     if (c.waiting > 0 || o === "working") return "working";
@@ -441,7 +449,7 @@
 
   const slotLimits = (st) => `${st.liveBuilders}/${st.maxLiveBuilders} working and ${st.reviewBuilders}/${st.maxReviewBuilders} review builders are live`;
 
-  const blockedReason = (s) => String(s.note || "").replace(/^needs you:?\s*/i, "");
+  const blockedReason = (s) => (idleBlocked(s) ? `went quiet asking: ${s.comments.idleReason}` : String(s.note || "").replace(/^needs you:?\s*/i, ""));
   const blockedChip = (s) => {
     if (blockedWithChief(s)) return `<div class="chip dim" title="${esc(blockedReason(s))}">with the chief: ${esc(blockedReason(s))}</div>`;
     if (blockedSettled(s)) return `<div class="chip dim" title="${esc(blockedReason(s))}">settled by the chief, waiting on the builder: ${esc(blockedReason(s))}</div>`;
@@ -456,6 +464,7 @@
     if (shown) right = `<span class="${isReviewOnly(s) ? "review" : shown.tone === "need" ? "needs" : ""}">${esc(shown.headline.slice(0, 34))}</span>`;
     else if (approvedOf(s)) right = `<span>${noQueueOf(s) ? "you posted it in Slack" : "you added mergequeue"}</span>`;
     else if (s.slackLink) right = "<span>you posted it in Slack</span>";
+    else if (readyToQueue(s)) right = '<span class="needs">ready: add mergequeue</span>';
     else if (blockedOnYou(s)) right = '<span class="needs">blocked: needs you</span>';
     else if (blockedWithChief(s)) right = "<span>with the chief</span>";
     else if (blockedSettled(s)) right = "<span>settled by the chief</span>";
@@ -662,7 +671,8 @@
     const done = f.round ? `Review round ${f.round} done${f.clean ? `, ${f.clean}/${f.cleanNeeded} clean` : ""}. ` : "";
     return `Pre-release checks are still running: ${STAGE_LABEL[f.stage] || "the factory is checking it"}. ${done}`;
   };
-  const blockedBase = (s) => s.phase === "human" && !(s.comments && s.comments.hasPr) && /^needs you/i.test(s.note || "");
+  const idleBlocked = (s) => !!(s.comments && !s.comments.hasPr && s.comments.idleReason);
+  const blockedBase = (s) => idleBlocked(s) || (s.phase === "human" && !(s.comments && s.comments.hasPr) && /^needs you/i.test(s.note || ""));
   const blockedRouteOf = (s) => (s.comments && s.comments.blockedRoute) || "";
   const blockedOnYou = (s) => blockedBase(s) && !["chief", "settled"].includes(blockedRouteOf(s));
   const blockedWithChief = (s) => blockedBase(s) && blockedRouteOf(s) === "chief";
