@@ -376,6 +376,7 @@ def test_factory_flags_persist():
         stage="review",
         builder_session_id="abc",
         work_path="",
+        report={},
     )
     flags = flags_of(session)
     assert (flags["factory"], flags["stage"], flags["builderSessionId"]) == (True, "review", "abc")

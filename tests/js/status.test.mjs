@@ -235,3 +235,56 @@ test("the tag of a ticket waiting on a PR matches the tag of one waiting on the 
   const st = status();
   assert.equal(st.tagClass(waiting), st.tagClass(chief));
 });
+
+const noPr = { hasPr: false, status: null, stage: null, prs: [] };
+
+test("a reported wait on a PR needs no guessing from the note", () => {
+  const s = session({
+    outcome: "waiting",
+    note: "something the builder typed that says nothing useful",
+    report: { kind: "waiting_on_pr", waitingOn: ["#1856"], owner: "nobody", reason: "needs useDataTableNavigation", by: "chief-of-staff" },
+    comments: noPr,
+  });
+  const st = status();
+  assert.equal(st.agentBucket(s), "parked");
+  assert.equal(st.shownStage(s).headline, "Waiting on #1856 to merge");
+  assert.match(st.shownStage(s).next, /reported by chief-of-staff/);
+  assert.equal(st.tagClass(s), "review");
+});
+
+test("a reported PR link shows as its number", () => {
+  const s = session({
+    report: { kind: "waiting_on_pr", waitingOn: ["https://github.com/o/r/pull/12", "#3"], owner: "nobody", reason: "x", by: "builder" },
+    comments: noPr,
+  });
+  assert.equal(status().shownStage(s).headline, "Waiting on #12, #3 to merge");
+});
+
+test("a reported wait on a ticket names the ticket", () => {
+  const s = session({ report: { kind: "waiting_on_ticket", waitingOn: ["SLM-2000"], owner: "nobody", reason: "x", by: "builder" }, comments: noPr });
+  assert.equal(status().shownStage(s).headline, "Waiting on SLM-2000");
+});
+
+test("a decision reported for Elliot needs you, one for the chief is parked", () => {
+  const mine = session({ outcome: "waiting", report: { kind: "needs_decision", owner: "elliot", reason: "which table?", by: "builder" }, comments: noPr });
+  const theirs = session({ outcome: "waiting", report: { kind: "needs_decision", owner: "chief", reason: "which table?", by: "builder" }, comments: noPr });
+  const st = status();
+  assert.equal(st.agentBucket(mine), "needs");
+  assert.equal(st.shownStage(mine).headline, "Needs your decision");
+  assert.equal(st.tagClass(mine), "needs");
+  assert.equal(st.agentBucket(theirs), "parked");
+  assert.equal(st.shownStage(theirs).headline, "With the chief: decision");
+});
+
+test("a report never hides review comments that need you", () => {
+  const s = session({
+    report: { kind: "waiting_on_pr", waitingOn: ["#5"], owner: "nobody", reason: "x", by: "builder" },
+    comments: { needsYou: 2 },
+  });
+  assert.equal(status().agentBucket(s), "needs");
+});
+
+test("a ticket with no report still falls back to what it did before", () => {
+  const s = session({ outcome: "waiting", note: "needs you: SLM-1 blocked by open PR #77", comments: { ...noPr, blockedRoute: "settled" } });
+  assert.equal(status().shownStage(s).headline, "Waiting on #77 to merge");
+});

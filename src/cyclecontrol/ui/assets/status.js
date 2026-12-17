@@ -29,7 +29,7 @@
     const isReviewOnly = (s) => {
       const stage = s.comments && s.comments.stage;
       const c = s.comments || {};
-      if (factoryHolding(s) || blockedBase(s)) return false;
+      if (factoryHolding(s) || blockedBase(s) || reportOf(s)) return false;
       if (!(s.prUrl || knownPrUrl(s)) || approvedOf(s) || postedOf(s) || isMerged(s)) return false;
       const o = outcomeOf(s);
       if (o === "failed" || o === "ended" || o === "finished" || o === "done") return false;
@@ -43,6 +43,9 @@
       const c = s.comments || {};
       if (o === "failed" || o === "ended") return "needs";
       if (chiefAskOf(s) || (factoryHolding(s) && quietOf(s))) return "needs";
+      const rep = reportOf(s);
+      if (rep && rep.kind === "needs_decision" && rep.owner === "elliot") return "needs";
+      if (rep && !(c.needsYou > 0 || s.attention || c.gaveUp)) return "parked";
       if (blockedOnYou(s)) return "needs";
       if (c.needsYou > 0 || s.attention || c.gaveUp || (c.roundsPaused && !postedOf(s)) || c.conflictStuck || (c.stuck && c.stuck.who === "you")) return "needs";
       if (escalatedOf(s) || waitingOf(s)) return "parked";
@@ -82,6 +85,8 @@
       const real = s.comments && s.comments.stage;
       if (real && factoryHolding(s) && (real.tone === "need" || real.code === "merge_conflicts")) return real;
       const f = s.factory || {};
+      const reported = reportStage(s);
+      if (reported) return reported;
       if (waitingOf(s)) {
         const prs = (f.waitingOn || []).map((n) => "#" + n).join(", ");
         return { tone: "wait", headline: `Waiting on ${prs} to merge`, next: `${STOP_NAMES[f.waitingRole] || "A check"} says this PR depends on ${prs}. ${String(f.reason || "").slice(0, 200)} Nothing for you to do: the factory carries on when it merges or closes.` };
@@ -106,6 +111,20 @@
     const idleBlocked = (s) => !!(s.comments && !s.comments.hasPr && s.comments.idleReason);
     const blockedBase = (s) => idleBlocked(s) || (s.phase === "human" && !(s.comments && s.comments.hasPr) && /^needs you/i.test(s.note || ""));
     const blockedRouteOf = (s) => (s.comments && s.comments.blockedRoute) || "";
+    const reportOf = (s) => (s.report && s.report.kind ? s.report : null);
+    const reportRefs = (r) => (r.waitingOn || []).map((x) => (String(x).startsWith("https://") ? "#" + String(x).split("/").pop() : x)).join(", ");
+    const reportStage = (s) => {
+      const r = reportOf(s);
+      if (!r) return null;
+      const by = r.by || "the builder";
+      if (r.kind === "needs_decision") {
+        if (r.owner === "elliot") return { tone: "need", code: "report_needs_you", headline: "Needs your decision", next: `${r.reason} (reported by ${by})` };
+        if (r.owner === "chief") return { tone: "wait", code: "report_with_chief", headline: "With the chief: decision", next: `${r.reason} (reported by ${by}). Nothing for you to do.` };
+        return { tone: "wait", code: "report_waiting", headline: "Needs a decision", next: `${r.reason} (reported by ${by})` };
+      }
+      const what = r.kind === "waiting_on_pr" ? `Waiting on ${reportRefs(r)} to merge` : `Waiting on ${reportRefs(r)}`;
+      return { tone: "wait", code: "report_waiting", headline: what, next: `${r.reason} (reported by ${by}). Nothing for you to do.` };
+    };
     const blockedReason = (s) => (idleBlocked(s) ? `went quiet asking: ${s.comments.idleReason}` : String(s.note || "").replace(/^needs you:?\s*/i, ""));
     const blockedPr = (s) => ((String(s.note || "").match(/blocked by (?:open )?PR #(\d+)/i) || [])[1] || "");
     const blockedOnYou = (s) => blockedBase(s) && !["chief", "settled"].includes(blockedRouteOf(s));
@@ -146,10 +165,10 @@
       const shown = shownStage(s);
       if (isReviewOnly(s)) return "review";
       if (shown && shown.tone === "need") return "needs";
-      if (shown && shown.tone === "wait" && (waitingOf(s) || escalatedOf(s) || blockedSettled(s) || blockedWithChief(s))) return "review";
+      if (shown && shown.tone === "wait" && (reportOf(s) || waitingOf(s) || escalatedOf(s) || blockedSettled(s) || blockedWithChief(s))) return "review";
       return "";
     };
-    return { tagClass, blockedReason, blockedPr, outcomeOf, MERGE_LABELS, unqueuedOf, approvedOf, liveOf, waitingInQueueOf, partialOf, postedOf, noQueueOf, readyToQueue, isMerged, isReviewOnly, agentBucket, HOLD_STAGE, BUILD_HOLD_STAGE, READY_HOLD_STAGE, QUIET_HOLD_STAGE, quietOf, stackSuffix, holdStage, chiefAskOf, escalatedOf, waitingOf, STOP_NAMES, overrideStage, shownStage, shownLane, idleBlocked, blockedBase, blockedRouteOf, blockedOnYou, blockedWithChief, blockedSettled, factoryHolding, knownPrUrl, planOf, labelOnlyOf };
+    return { reportOf, tagClass, blockedReason, blockedPr, outcomeOf, MERGE_LABELS, unqueuedOf, approvedOf, liveOf, waitingInQueueOf, partialOf, postedOf, noQueueOf, readyToQueue, isMerged, isReviewOnly, agentBucket, HOLD_STAGE, BUILD_HOLD_STAGE, READY_HOLD_STAGE, QUIET_HOLD_STAGE, quietOf, stackSuffix, holdStage, chiefAskOf, escalatedOf, waitingOf, STOP_NAMES, overrideStage, shownStage, shownLane, idleBlocked, blockedBase, blockedRouteOf, blockedOnYou, blockedWithChief, blockedSettled, factoryHolding, knownPrUrl, planOf, labelOnlyOf };
   }
 
   root.cycleStatus = create;

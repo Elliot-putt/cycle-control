@@ -21,6 +21,7 @@ from types import SimpleNamespace
 import httpx
 from aiohttp import WSMsgType, web
 
+from cyclecontrol import report as report_module
 from cyclecontrol.autopickup import AutoPickup
 from cyclecontrol.board import DEMO_CANDIDATES, Board
 from cyclecontrol.broadcast import broadcast
@@ -1350,6 +1351,31 @@ class App:
         await asyncio.to_thread(self.sessions.wake, issue_id, message)
         return web.json_response({"ok": True, "granted": True})
 
+    async def get_report(self, request: web.Request) -> web.Response:
+        session = self.sessions.get(request.match_info["issue_id"])
+        if session is None:
+            return web.json_response({"error": "No such ticket."}, status=404)
+        return web.json_response({"report": session.report})
+
+    async def post_report(self, request: web.Request) -> web.Response:
+        """A builder or the chief of staff says where a ticket stands: waiting on PRs or tickets, or needing a decision
+        and from whom. The board shows it as sent; nothing is read out of prose. Kind `clear` removes it."""
+        issue_id = request.match_info["issue_id"]
+        try:
+            body = await request.json()
+            if not isinstance(body, dict):
+                raise report_module.ReportError("the body must be a JSON object")
+            stored = report_module.normalise(body)
+        except (report_module.ReportError, ValueError) as error:
+            return web.json_response({"error": str(error)}, status=400)
+        if not self.sessions.set_report(issue_id, stored):
+            return web.json_response({"error": "No such ticket."}, status=404)
+        note(
+            f"{issue_id}: {stored['kind'] if stored else 'report cleared'}",
+            f"{stored['by']}: {stored['reason']}" if stored else "",
+        )
+        return web.json_response({"ok": True, "report": stored})
+
     async def post_factory_start(self, request: web.Request) -> web.Response:
         """Start a new factory builder on a ticket for the chief of staff, refreshing the board first so a ticket
         created a moment ago is found, and assigning it to you when nobody holds it."""
@@ -1481,6 +1507,8 @@ class App:
                 logger.info("Woke %s to retry after a low-memory kill", session.issue.id)
             for session in stuck:
                 logger.info("%s was killed for memory again; told Elliot", session.issue.id)
+            for issue_id in await asyncio.to_thread(self.sessions.sweep_reports, pr_state_by_url):
+                logger.info("%s: everything it waited on has merged, report cleared", issue_id)
             for session in await asyncio.to_thread(self.sessions.sleep_idle):
                 logger.info("Put idle builder %s to sleep", session.issue.id)
             for issue_id in await asyncio.to_thread(self.sessions.forget_finished):
@@ -1638,6 +1666,8 @@ class App:
                 web.get("/api/factory/sessions", self.get_factory_sessions),
                 web.post("/api/factory/broadcast", self.post_factory_broadcast),
                 web.post("/api/factory/start", self.post_factory_start),
+                web.get("/api/sessions/{issue_id}/report", self.get_report),
+                web.post("/api/sessions/{issue_id}/report", self.post_report),
                 web.post("/api/factory/{issue_id}/retry", self.post_factory_retry),
                 web.post(
                     "/api/factory/{issue_id}/size-exception", self.post_factory_size_exception

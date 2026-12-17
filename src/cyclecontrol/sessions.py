@@ -15,6 +15,7 @@ from dataclasses import asdict, dataclass, field
 from pathlib import Path
 
 from cyclecontrol import journal, locks, stackctl
+from cyclecontrol import report as report_module
 from cyclecontrol.activity import (
     TranscriptReader,
     builder_transcript,
@@ -319,6 +320,7 @@ class Session:
     stage: str = ""
     builder_session_id: str = ""
     work_path: str = ""
+    report: dict = field(default_factory=dict)
     finished: bool = False
     finished_at: float = 0.0
     nudged_at: float = 0.0
@@ -506,6 +508,7 @@ class Session:
             "latest": latest_line(self.pty.tail()),
             "worktree": str(self.worktree),
             "siblingWarning": self.sibling_warning,
+            "report": self.report,
         }
 
 
@@ -544,6 +547,7 @@ def flags_of(session: Session) -> dict:
         "stage": session.stage,
         "builderSessionId": session.builder_session_id,
         "workPath": session.work_path,
+        "report": session.report,
         "memoryKillHandled": session.memory_kill_handled,
         "memoryNudges": session.memory_nudges,
         "memoryNudgePhase": session.memory_nudge_phase,
@@ -969,6 +973,8 @@ class SessionManager:
         session.stage = str(flags.get("stage") or "")
         session.builder_session_id = str(flags.get("builderSessionId") or "")
         session.work_path = str(flags.get("workPath") or "")
+        report = flags.get("report")
+        session.report = dict(report) if isinstance(report, dict) else {}
         session.finished_at = float(flags.get("finishedAt") or 0)
         session.memory_kill_handled = str(flags.get("memoryKillHandled") or "")
         session.memory_nudges = int(flags.get("memoryNudges") or 0)
@@ -1044,6 +1050,9 @@ class SessionManager:
             if prompt:
                 self.pending.add(issue_id, prompt)
             return "kept"
+        if session.report:
+            session.report = {}
+            self._persist()
         if session.pty.is_alive():
             if prompt:
                 session.send(text=prompt)
@@ -1215,6 +1224,34 @@ class SessionManager:
         if session is not None and session.pty.is_alive():
             self._sleep(session)
             self._persist()
+
+    def set_report(self, issue_id: str, report: dict) -> bool:
+        """Record what a ticket says about itself, or clear it with {}. False when the ticket is unknown."""
+        session = self._sessions.get(issue_id)
+        if session is None:
+            return False
+        session.report = report
+        self._persist()
+        return True
+
+    def sweep_reports(
+        self, pr_state_of: Callable[[str], str], now: float | None = None
+    ) -> list[str]:
+        """Drop the report of any ticket whose waiting_on_pr PRs have all merged or closed."""
+        now = time.time() if now is None else now
+        cleared: list[str] = []
+        for session in self.all():
+            if not session.report:
+                continue
+            team = self._settings.team_for(session.issue.team)
+            if report_module.settled(
+                session.report, team.github_repo if team else "", pr_state_of, now
+            ):
+                session.report = {}
+                cleared.append(session.issue.id)
+        if cleared:
+            self._persist()
+        return cleared
 
     def persist_stage(self, issue_id: str, stage: str) -> None:
         session = self._sessions.get(issue_id)
