@@ -30,6 +30,7 @@ from cyclecontrol.linear import dispatch_hold
 from cyclecontrol.models import Health, Issue, Mode, Progress
 from cyclecontrol.progress import progress_stamp, read_progress
 from cyclecontrol.pty import PtySession, SleepingPty, latest_line
+from cyclecontrol.sessionlog import new_session_id, record_session, tag_name
 from cyclecontrol.worktrees import (
     WorktreeError,
     ensure_worktree,
@@ -200,7 +201,12 @@ def builder_prompt(issue: Issue, worktree: Path, mode: Mode, base: str) -> str:
 
 
 def stage_argv(
-    settings: Settings, agent: str, prompt: str, disallowed: tuple[str, ...] = ()
+    settings: Settings,
+    agent: str,
+    prompt: str,
+    disallowed: tuple[str, ...] = (),
+    session_id: str = "",
+    name: str = "",
 ) -> list[str]:
     """The command for a factory stage session: a fresh conversation under `agent`, with `disallowed` tools off."""
     argv = [settings.claude_bin, "--agent", agent]
@@ -208,6 +214,10 @@ def stage_argv(
         argv.append("--dangerously-skip-permissions")
     if settings.claude_model:
         argv += ["--model", settings.claude_model]
+    if session_id:
+        argv += ["--session-id", session_id]
+    if name:
+        argv += ["--name", name]
     argv.append(prompt)
     if disallowed:
         argv += ["--disallowedTools", ",".join(disallowed)]
@@ -221,6 +231,8 @@ def builder_argv(
     resume: bool,
     resume_id: str = "",
     resume_note: str = "",
+    session_id: str = "",
+    name: str = "",
 ) -> list[str]:
     argv = [settings.claude_bin, "--agent", team.agent]
     if settings.skip_permissions:
@@ -232,6 +244,10 @@ def builder_argv(
         if resume_note:
             argv.append(resume_note)
     else:
+        if session_id:
+            argv += ["--session-id", session_id]
+        if name:
+            argv += ["--name", name]
         argv.append(prompt)
     return argv
 
@@ -801,8 +817,19 @@ class SessionManager:
             prompt = LOST_CONVERSATION + prompt
         gitdir = git_dir(worktree)
         locks.acquire(gitdir, worktree, issue.id)
+        conversation = "" if resume else new_session_id()
+        label = tag_name(issue.id, "builder") if factory else ""
         pty = PtySession(
-            builder_argv(self._settings, team, prompt, resume, resume_id, resume_note),
+            builder_argv(
+                self._settings,
+                team,
+                prompt,
+                resume,
+                resume_id,
+                resume_note,
+                conversation if factory else "",
+                label,
+            ),
             str(worktree),
             env={"SPP_BASE": f"origin/{base}", **({"SPP_FACTORY": "1"} if factory else {})},
         )
@@ -812,6 +839,17 @@ class SessionManager:
             locks.release(gitdir)
             raise
         locks.set_pid(gitdir, pty.pid)
+        if factory and (conversation or resume_id):
+            record_session(
+                self._settings,
+                session_id=conversation or resume_id,
+                name=label,
+                role="builder",
+                ticket=issue.id,
+                worktree=worktree,
+                agent=team.agent,
+                kind="resume" if resume else "start",
+            )
         session = Session(
             issue,
             mode,
@@ -823,6 +861,8 @@ class SessionManager:
         )
         self._apply_flags(session, flags)
         session.factory = factory
+        if factory and conversation:
+            session.builder_session_id = conversation
         if existing:
             session.stage = session.stage or existing.stage
         session.stage = session.stage or ("build" if factory else "")
@@ -981,6 +1021,7 @@ class SessionManager:
         agent: str,
         prompt: str,
         disallowed: tuple[str, ...] = (),
+        round: int = 0,
     ) -> None:
         """Replace the ticket's live session with a fresh `agent` session in the same worktree.
 
@@ -996,8 +1037,10 @@ class SessionManager:
         else:
             locks.end_own(session.git_dir)
         locks.acquire(session.git_dir, session.worktree, issue_id)
+        conversation = new_session_id()
+        label = tag_name(issue_id, role, round)
         pty = PtySession(
-            stage_argv(self._settings, agent, prompt, disallowed),
+            stage_argv(self._settings, agent, prompt, disallowed, conversation, label),
             str(session.worktree),
             env={"SPP_BASE": f"origin/{session.base}"},
         )
@@ -1007,6 +1050,17 @@ class SessionManager:
             locks.release(session.git_dir)
             raise
         locks.set_pid(session.git_dir, pty.pid)
+        record_session(
+            self._settings,
+            session_id=conversation,
+            name=label,
+            role=role,
+            ticket=issue_id,
+            worktree=session.worktree,
+            agent=agent,
+            round=round,
+            home=session.transcript_home,
+        )
         session.pty = pty
         session.asleep = False
         session._reader = None

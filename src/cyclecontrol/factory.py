@@ -529,7 +529,12 @@ class Factory:
         else:
             prompt = stage_prompt(role, session, pr, head)
         self._sessions.start_stage(
-            session.issue.id, role, self._agent(role), prompt, disallowed=EDIT_TOOLS
+            session.issue.id,
+            role,
+            self._agent(role),
+            prompt,
+            disallowed=EDIT_TOOLS,
+            round=state.round,
         )
         unchanged = came_from == "build" and state.awaiting_fix and head == state.review_head
         if came_from == "build" and state.awaiting_fix and not unchanged:
@@ -706,7 +711,12 @@ class Factory:
         else:
             prompt = stage_prompt(role, session, self._pr_url(session), head)
         self._sessions.start_stage(
-            session.issue.id, role, self._agent(role), prompt, disallowed=EDIT_TOOLS
+            session.issue.id,
+            role,
+            self._agent(role),
+            prompt,
+            disallowed=EDIT_TOOLS,
+            round=state.round,
         )
         state.review_started_at = self._clock()
         state.log("stage-restart", role=role, round=state.round)

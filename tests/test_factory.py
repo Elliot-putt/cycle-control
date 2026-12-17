@@ -30,7 +30,7 @@ class FakeSessions:
     def all(self):
         return list(self._sessions)
 
-    def start_stage(self, issue_id, role, agent, prompt, disallowed=()):
+    def start_stage(self, issue_id, role, agent, prompt, disallowed=(), round=0):
         self.calls.append(("start_stage", role, agent, disallowed, prompt))
         self._sessions[0].pty = FakePty(alive=True, last_output=0)
         self._sessions[0].stage = role

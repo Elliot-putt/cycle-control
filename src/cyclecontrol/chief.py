@@ -155,7 +155,7 @@ class ChiefOfStaff:
         if any(self.home.glob("*")) and self._has_conversation():
             argv.append("--continue")
         else:
-            argv.append(START_PROMPT)
+            argv += ["--name", "factory:chief-of-staff", START_PROMPT]
         return argv
 
     def _has_conversation(self) -> bool:

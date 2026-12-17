@@ -65,7 +65,9 @@ def make_teams(tmp_path: Path) -> Path:
 
 def settings_for(tmp_path: Path, **extra) -> Settings:
     return Settings(
-        state_file=str(tmp_path / "s.json"), teams_file=str(make_teams(tmp_path)), **extra
+        state_file=str(tmp_path / "s.json"),
+        teams_file=str(make_teams(tmp_path)),
+        **{"factory_dir": str(tmp_path / "factory"), **extra},
     )
 
 
@@ -1160,11 +1162,23 @@ def test_a_stage_session_replaces_the_builder_and_the_builder_resumes_its_own_co
     session = add_session(manager, tmp_path, found, phase="human")
     session.factory, session.stage = True, "build"
 
-    manager.start_stage("PP-5", "review", "spp-reviewer", "review it", disallowed=("Edit", "Write"))
+    manager.start_stage(
+        "PP-5", "review", "spp-reviewer", "review it", disallowed=("Edit", "Write"), round=2
+    )
 
     assert session.stage == "review" and session.builder_session_id == "builder-convo"
     assert started[0][:3] == ["claude", "--agent", "spp-reviewer"]
     assert started[0][-3:] == ["review it", "--disallowedTools", "Edit,Write"]
+    argv = started[0]
+    assert argv[argv.index("--name") + 1] == "factory:PP-5:review:r2"
+    tagged = argv[argv.index("--session-id") + 1]
+    from cyclecontrol.sessionlog import read_sessions
+
+    logged = read_sessions(manager._settings, ticket="PP-5", role="review")
+    assert [(e["sessionId"], e["round"], e["name"], e["agent"]) for e in logged] == [
+        (tagged, 2, "factory:PP-5:review:r2", "spp-reviewer")
+    ]
+    assert logged[0]["transcript"].endswith(f"{tagged}.jsonl")
 
     transcripts.append(tmp_path / "reviewer-convo.jsonl")
     manager.end_stage("PP-5")

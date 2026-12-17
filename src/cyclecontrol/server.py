@@ -59,6 +59,7 @@ from cyclecontrol.nextup import (
 )
 from cyclecontrol.nuke import Nuker
 from cyclecontrol.rebasewatch import RebaseWatcher
+from cyclecontrol.sessionlog import read_sessions
 from cyclecontrol.sessions import (
     CI_GREEN_NOTE,
     NotYoursError,
@@ -1189,6 +1190,16 @@ class App:
             return web.json_response({"error": "That question is not open."}, status=404)
         return web.json_response(self.factory_view())
 
+    async def get_factory_sessions(self, request: web.Request) -> web.Response:
+        """Every tagged factory conversation, optionally for one ticket or role, with where its transcript lives."""
+        entries = await asyncio.to_thread(
+            read_sessions,
+            self.settings,
+            request.query.get("ticket", ""),
+            request.query.get("role", ""),
+        )
+        return web.json_response({"sessions": entries})
+
     async def post_factory_retry(self, request: web.Request) -> web.Response:
         session = self.sessions.get(request.match_info["issue_id"])
         if session is None or not session.factory:
@@ -1404,6 +1415,7 @@ class App:
                 web.post("/api/factory/chief/start", self.post_chief_start),
                 web.post("/api/factory/chief/send", self.post_chief_send),
                 web.post("/api/factory/questions/{question_id}/answer", self.post_question_answer),
+                web.get("/api/factory/sessions", self.get_factory_sessions),
                 web.post("/api/factory/{issue_id}/retry", self.post_factory_retry),
                 web.post("/api/factory/{issue_id}/message", self.post_factory_message),
                 web.static("/static", ASSETS, follow_symlinks=False),
