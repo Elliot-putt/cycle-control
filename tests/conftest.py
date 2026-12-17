@@ -7,6 +7,20 @@ import pytest
 
 
 @pytest.fixture(autouse=True)
+def no_real_slack(monkeypatch):
+    """A test must never reach the Slack API, whatever SLACK_TOKEN the real .env holds."""
+    from cyclecontrol import server, slack
+
+    monkeypatch.setattr(server, "use_token", lambda token: None)
+    monkeypatch.setattr(slack, "_token", "")
+
+    def refuse(method, payload):
+        raise AssertionError(f"A test called the Slack API: {method}")
+
+    monkeypatch.setattr(slack, "_call", refuse)
+
+
+@pytest.fixture(autouse=True)
 def no_real_docker(monkeypatch):
     """Sleeping or waking a builder must never reach the real Docker engine from a test."""
     from cyclecontrol import stackctl
