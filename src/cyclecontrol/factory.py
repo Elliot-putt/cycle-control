@@ -188,6 +188,7 @@ class FactoryState:
     advisories: list[str] = field(default_factory=list)
     minor_loops: int = 0
     lead_pr: str = ""
+    pr_round: int = 0
     waiting_on: list[str] = field(default_factory=list)
     waiting_role: str = ""
     waiting_checked_at: float = 0.0
@@ -608,6 +609,8 @@ class Factory:
             state.stage_runs = {}
             state.minor_loops = 0
             state.advisories = []
+            state.pr_round = 0
+            state.clean = 0
             state.log("pr-changed", frm=state.lead_pr, to=pr)
         state.lead_pr = pr
         write_state(session.git_dir, state)
@@ -735,6 +738,7 @@ class Factory:
         if not self._ready_head(session, state, status):
             return ""
         state.round += 1
+        state.pr_round += 1
         return self._begin(session, state, "review", status["head"], "build")
 
     def _track_work_path(self, session: Any) -> None:
@@ -957,7 +961,7 @@ class Factory:
                 f"raises it: {result.summary}. Builder's reply: {replies or '(none recorded)'}. "
                 f'Rule on it with factory.sh retry <issue> "<ruling>", or tell the builder to change it.',
             )
-        if role == "review" and state.round >= cap:
+        if role == "review" and state.pr_round >= cap:
             return self._escalate(
                 session,
                 state,
@@ -992,6 +996,7 @@ class Factory:
         session.stage = "build"
         if role == "review":
             state.round = max(0, state.round - 1)
+            state.pr_round = max(0, state.pr_round - 1)
         state.clean = 0
         state.awaiting_fix = False
         state.review_head = ""
@@ -1107,4 +1112,8 @@ class Factory:
     def _pr_url(self, session: Any) -> str:
         view = self._pr_view(session)
         prs = view.get("prs") or []
-        return str(prs[0]["url"]) if prs else session.progress().pr_url
+        live = [
+            p for p in prs if p.get("open", True) and not p.get("merged") and not p.get("owner")
+        ]
+        pick = live[0] if live else (prs[0] if prs else None)
+        return str(pick["url"]) if pick else session.progress().pr_url

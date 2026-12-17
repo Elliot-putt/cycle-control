@@ -910,3 +910,39 @@ def test_the_stage_a_ticket_stopped_on_is_remembered(tmp_path):
     write_result(session, "escalate", 5000.0, summary="needs a person", role="blast")
     factory.tick()
     assert factory.view(session)["stoppedOn"] == "blast"
+
+
+def test_the_pr_under_review_is_the_first_one_still_open_not_a_merged_one(tmp_path):
+    view = {
+        "v": {
+            **pr(),
+            "prs": [
+                {"url": "https://github.com/o/r/pull/7", "merged": True, "open": False},
+                {"url": "https://github.com/o/r/pull/8", "merged": False, "open": True},
+            ],
+        }
+    }
+    session, _sessions, factory = build(tmp_path, view)
+    assert factory._pr_url(session).endswith("/pull/8")
+    view["v"]["prs"][1]["owner"] = "SLM-9"
+    assert factory._pr_url(session).endswith("/pull/7")
+
+
+def test_the_review_round_cap_counts_rounds_of_the_pr_under_review_not_the_whole_ticket(tmp_path):
+    view = {"v": pr()}
+    session, _sessions, factory = build(tmp_path, view)
+    factory.tick()
+    state = read_state(session.git_dir)
+    state.round, state.pr_round = 9, 1
+    write_state(session.git_dir, state)
+    findings = tmp_path / "f.md"
+    findings.write_text("blocking: a real bug")
+    write_result(session, "changes", 2000.0, str(findings), "bug", role="review")
+    assert factory.tick()[0].startswith("SLM-1: findings sent to builder from review")
+    state = read_state(session.git_dir)
+    state.pr_round = 5
+    state.stage, session.stage = "review", "review"
+    write_state(session.git_dir, state)
+    session.pty = FakePty(alive=True, last_output=0)
+    write_result(session, "changes", 3000.0, str(findings), "bug again", role="review")
+    assert factory.tick()[0].startswith("SLM-1: escalated")
