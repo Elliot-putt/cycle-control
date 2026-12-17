@@ -442,8 +442,10 @@
   const SPARK = '<svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 3l1.8 5.2L19 10l-5.2 1.8L12 17l-1.8-5.2L5 10l5.2-1.8z"></path><path d="M19 17l.7 2 2 .7-2 .7-.7 2-.7-2-2-.7 2-.7z"></path></svg>';
   const suggestedMark = (s) => (s.origin === "suggested" ? `<span class="nx-mark" data-tip="Auto-suggested ticket">${SPARK}</span>` : "");
 
-  const HOLD_STAGE = { headline: "Pre-release checks running", tone: "work" };
-  const shownStage = (s) => (factoryHolding(s) ? HOLD_STAGE : s.comments && s.comments.stage);
+  const HOLD_STAGE = { headline: "Factory checks running", tone: "work" };
+  const BUILD_HOLD_STAGE = { headline: "Builder addressing review comments", tone: "work" };
+  const holdStage = (s) => ((s.factory || {}).stage === "build" ? BUILD_HOLD_STAGE : HOLD_STAGE);
+  const shownStage = (s) => (factoryHolding(s) ? holdStage(s) : s.comments && s.comments.stage);
   const shownLane = (s) => (factoryHolding(s) ? "" : (s.comments && s.comments.lane) || "");
 
   const slotLimits = (st) => `${st.liveBuilders}/${st.maxLiveBuilders} working and ${st.reviewBuilders}/${st.maxReviewBuilders} review builders are live`;
@@ -650,7 +652,7 @@
       const button = tab !== "comments" && s.comments.items.length ? `<button class="ghost" data-comments="${esc(s.id)}">Open comments</button>` : "";
       const holding = factoryHolding(s);
       banner.className = `banner stage ${holding ? "factory" : stage.tone}`;
-      const lead = holding ? `<i class="spin"></i><b>Pre-release checks running</b><span class="muted">${esc(factoryProgress(s))}</span>` : `${pulse}<b>${esc(stage.headline)}</b><span class="muted">${esc(stage.next)}</span>`;
+      const lead = holding ? `<i class="spin"></i><b>${esc(holdStage(s).headline)}</b><span class="muted">${esc(factoryProgress(s))}</span>` : `${pulse}<b>${esc(stage.headline)}</b><span class="muted">${esc(stage.next)}</span>`;
       banner.innerHTML = `<div class="stage-main">${lead}${button}</div><div class="stage-facts">${esc(facts)}</div>`;
       banner.hidden = false;
     } else if (blockedOnYou(s)) {
@@ -664,11 +666,11 @@
   }
 
   const FACTORY_ROLES = [["build", "Build"], ["ci", "CI"], ["review", "Review"], ["intent", "Intent"], ["blast", "Blast"], ["security", "Security"], ["human", "You"]];
-  const STAGE_LABEL = { build: "the builder is fixing review findings", review: "the reviewer is checking it", intent: "the intent reviewer is checking it", blast: "Tripwire is checking blast radius", security: "the security reviewer is checking it" };
+  const STAGE_LABEL = { build: "The builder is fixing the reviewer's findings", review: "The reviewer is checking it", intent: "The intent reviewer is checking it", blast: "Tripwire is checking blast radius", security: "The security reviewer is checking it" };
   const factoryProgress = (s) => {
     const f = s.factory || {};
     const done = f.round ? `Review round ${f.round} done${f.clean ? `, ${f.clean}/${f.cleanNeeded} clean` : ""}. ` : "";
-    return `Pre-release checks are still running: ${STAGE_LABEL[f.stage] || "the factory is checking it"}. ${done}`;
+    return `${STAGE_LABEL[f.stage] || "The factory is checking it"}. ${done}`;
   };
   const idleBlocked = (s) => !!(s.comments && !s.comments.hasPr && s.comments.idleReason);
   const blockedBase = (s) => idleBlocked(s) || (s.phase === "human" && !(s.comments && s.comments.hasPr) && /^needs you/i.test(s.note || ""));

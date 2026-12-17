@@ -1207,6 +1207,7 @@ def test_a_suggested_origin_survives_the_registry_round_trip():
             factory=False,
             stage="",
             builder_session_id="",
+            work_path="",
         )
 
     flags = flags_of(stub("suggested"))

@@ -8,12 +8,14 @@ from __future__ import annotations
 
 import json
 import logging
+import subprocess
 import time
 from collections.abc import Callable
 from dataclasses import asdict, dataclass, field
 from pathlib import Path
 from typing import Any
 
+from cyclecontrol import workpath
 from cyclecontrol.journal import note
 from cyclecontrol.overrides import record_override
 
@@ -282,7 +284,7 @@ def reviewer_prompt(
         title=issue.title,
         url=issue.url,
         pr=pr,
-        worktree=session.worktree,
+        worktree=getattr(session, "work_path", "") or session.worktree,
         branch=issue.branch,
         head=head[:10],
         round=rnd,
@@ -309,7 +311,7 @@ def stage_prompt(role: str, session: Any, pr: str, head: str) -> str:
         title=issue.title,
         url=issue.url,
         pr=pr,
-        worktree=session.worktree,
+        worktree=getattr(session, "work_path", "") or session.worktree,
         branch=issue.branch,
         head=head[:10],
         description=(getattr(issue, "description", "") or "(none)")[:4000],
@@ -340,6 +342,7 @@ class Factory:
         self._clock = clock
         self._on_escalate = on_escalate
         self._post_comment = post_comment
+        self._tried_head: dict[str, str] = {}
 
     def tick(self) -> list[str]:
         acted: list[str] = []
@@ -347,6 +350,7 @@ class Factory:
             if not session.factory or session.finished or session.stopped:
                 continue
             try:
+                self._track_work_path(session)
                 action = self._step(session)
             except Exception:
                 logger.exception("Factory step failed for %s", session.issue.id)
@@ -511,10 +515,36 @@ class Factory:
         state.round += 1
         return self._begin(session, state, "review", status["head"], "build")
 
+    def _track_work_path(self, session: Any) -> None:
+        """Look for the checkout once per PR head while it is unknown, so builders get it before any stage runs."""
+        if getattr(session, "work_path", "") and Path(session.work_path).is_dir():
+            return
+        pr = self._pr_url(session)
+        head = status_of(self._pr_view(session)).get("head", "")
+        if pr and head and self._tried_head.get(session.issue.id) != head:
+            self._tried_head[session.issue.id] = head
+            self._locate_work_path(session, pr, head)
+
+    def _locate_work_path(self, session: Any, pr: str, head: str) -> None:
+        """Remember the checkout the PR is really on, so reviewers are sent there and not to the team's path."""
+        current = getattr(session, "work_path", "")
+        if current and Path(current).is_dir():
+            return
+        teams = getattr(self._settings, "teams", None) or {}
+        parents = [session.worktree.parent, *(t.repo_path.parent for t in teams.values())]
+        found = workpath.locate(subprocess.run, parents, pr, head, session.issue.branch)
+        session.work_path = str(found) if found and found != session.worktree else ""
+        if session.work_path:
+            logger.info(
+                "%s works in %s, not %s", session.issue.id, session.work_path, session.worktree
+            )
+            self._sessions.save()
+
     def _begin(
         self, session: Any, state: FactoryState, role: str, head: str, came_from: str
     ) -> str:
         pr = self._pr_url(session)
+        self._locate_work_path(session, pr, head)
         if role == "review":
             previous = read_findings(self._last_findings(state))
             prompt = reviewer_prompt(
@@ -704,6 +734,7 @@ class Factory:
         state.reviewer_restarts += 1
         status = status_of(self._pr_view(session))
         head = status.get("head") or state.review_head
+        self._locate_work_path(session, self._pr_url(session), head)
         if role == "review":
             prompt = reviewer_prompt(
                 session, self._pr_url(session), head, state.round, "", state.rulings

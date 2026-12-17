@@ -32,6 +32,7 @@ class Session:
     def __init__(self, tmp_path):
         self.issue = SimpleNamespace(id="SLM-1")
         self.worktree = tmp_path / "wt"
+        self.checkout = self.worktree
         self.git_dir = tmp_path / "git"
         self.git_dir.mkdir()
         self.stopped = False

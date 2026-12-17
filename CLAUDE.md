@@ -1,0 +1,1 @@
+Read AGENTS.md in this directory before doing anything. It holds the hard rules (no code comments, never push, never merge or approve), how to run, test and restart the app, the code map, the factory, the SPP agent kit and the HTTP API.

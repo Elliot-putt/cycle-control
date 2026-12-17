@@ -12,16 +12,19 @@ def reset_token():
 
 
 def fake_api(monkeypatch, replies):
-    calls = []
+    calls = type("Calls", (list,), {})()
+    queries = {}
 
-    def call(method, payload):
+    def call(method, payload, query=False):
         calls.append((method, payload))
+        queries[method] = query
         reply = replies[method]
         if isinstance(reply, Exception):
             raise reply
         return reply
 
     monkeypatch.setattr(slack, "_call", call)
+    calls.queries = queries
     return calls
 
 
@@ -110,3 +113,17 @@ def test_without_a_token_the_claude_connector_is_still_used(monkeypatch):
     monkeypatch.setattr(slack.subprocess, "run", lambda *a, **k: Done())
     link = slack.post_pr_link("claude", "C1", "T", "https://github.com/o/r/pull/1")
     assert link.startswith("https://x.slack.com") and called == []
+
+
+def test_the_permalink_is_asked_for_in_the_query_string(monkeypatch):
+    slack.use_token("xoxp-1")
+    calls = fake_api(
+        monkeypatch,
+        {
+            "chat.postMessage": {"ok": True, "channel": "C1", "ts": "1.2"},
+            "chat.getPermalink": {"ok": True, "permalink": "https://x.slack.com/archives/C1/p12"},
+        },
+    )
+    slack.post_pr_link("claude", "C1", "a", "https://github.com/o/r/pull/1")
+    assert calls.queries["chat.getPermalink"] is True
+    assert calls.queries["chat.postMessage"] is False

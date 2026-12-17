@@ -1,0 +1,111 @@
+# Working on Cycle Control (read this first)
+
+Cycle Control is Elliot's desktop dashboard and "software factory" for Linear tickets. It runs on his Mac at http://127.0.0.1:8770, starts one Claude Code builder per ticket in its own git worktree, and pipes each PR through Build, CI, Review, Intent, Tripwire, Security and finally Elliot. Python (aiohttp) backend, vanilla JS front end, no build step. Elliot approves and merges every PR himself.
+
+You may be a different AI from the one that built this, with none of its memory. Everything you need is here. When something here disagrees with the code, the code wins; fix this file.
+
+## Hard rules
+
+1. Never write code comments of any kind. Docblocks (a docstring directly under a `def` or `class`) are the only allowed prose. CI rejects comments.
+2. Never push this repo unless Elliot says so. If he does, push only to `Elliot-putt/cycle-control` with his personal GitHub account.
+3. Never merge a PR, approve one, force push, add the `mergequeue` label, or skip a security stage on Elliot's behalf.
+4. Never touch the `spectre_insights` database.
+5. Tests must never write to `~/.cycle-control` or call Slack. Use `tmp_path` and fakes.
+6. Never print, commit or paste the Slack token or the Linear key (both live in `.env`, mode 600). If you see one in a transcript, tell Elliot to rotate it.
+7. Commit only when asked. Stage by explicit path, never `git add -A`. End commit messages with the co-author line your own harness requires, if any.
+8. On macOS `sed -i` needs `-i ''`. A failed `sed && python3` silently skips the python, so run them separately.
+
+## Run, test, restart
+
+```bash
+cd ~/code/cycle-control
+uv run pytest -q                       # all tests, about a minute
+uv run ruff format -q src tests        # then:
+uv run ruff check src tests -q         # both must be clean before a commit
+launchctl kickstart -k gui/$(id -u)/com.cyclecontrol.app    # restart the real app
+```
+
+- The real app is a launchd service, `com.cyclecontrol.app`. Restart it only with the `launchctl kickstart -k` line above. Never `kill` it, never run a second copy on port 8770.
+- A restart ends every builder terminal. Builders resume themselves from their saved conversation ids. Restarting is fine when you changed Python; wait about 8 seconds, then `curl -s -o /dev/null -w "%{http_code}" localhost:8770/` should print 200.
+- JS, CSS and HTML under `src/cyclecontrol/ui/assets/` are served live: reload the window, no restart.
+- Logs: `~/.cycle-control/cycle-control.log`. State: `~/.cycle-control/sessions.json` (one entry per ticket, includes `builderSessionId` and `workPath`), `comments.json`, `journal.jsonl`, `factory/` (chief inbox, outbox, questions).
+- Config: `.env` (see `.env.example`) and `teams.json` (Linear team key to repo, GitHub repo, agent, base branch, worktree prefix). SLM tickets map to `~/code/slm-<number>` in `street-partner-platform`; Street (CRM) tickets are really worked in `~/code/street-*` or `~/code/street/.claude/worktrees/...`. See "Two repos" below.
+
+## Map of the code (`src/cyclecontrol/`)
+
+| File | Job |
+| --- | --- |
+| `server.py` | All HTTP routes (the list is at the bottom of `build_app`), approve and Slack post, nuke |
+| `sessions.py` | `Session` and the session manager: start, resume, sleep, wake, stage start, saved state |
+| `factory.py` | The pipeline state machine and the reviewer prompts. `tick()` runs on a timer |
+| `commentwatch.py` | Polls PR review threads and CI, nudges builders, routes things to the chief, requeue and dismiss scripts |
+| `chief.py` | The chief-of-staff session, its inbox, outbox and questions |
+| `comments.py` | Review comment store and the view the UI shows |
+| `github.py`, `linear.py`, `slack.py`, `circleci.py` | External APIs. `slack.py` uses the Web API when a token is set |
+| `activity.py`, `sessionlog.py` | Reading Claude transcripts. `builder_transcript` finds the builder's conversation |
+| `workpath.py` | Finds the checkout a PR really lives in (see below) |
+| `nuke.py`, `stackctl.py`, `memwatch.py`, `locks.py` | Tearing a ticket down, Docker stacks per worktree, memory pressure, one builder per worktree |
+| `nextup.py`, `autopickup.py` | The Next up drawer and (disabled) auto-start |
+| `ui/assets/app.js` | The whole front end. Buckets: Needs you, Ready for review, Working, Parked |
+
+Tests are in `tests/`, one file per area, using small fakes. Copy the nearest existing test when you add one. When you add a field to `Session`, add it to the fake sessions in the tests that serialise sessions.
+
+## The factory in one paragraph
+
+With `FACTORY=true`, a builder (`spp-builder`) opens a PR and gets CI green. The app then ends the builder and starts a read-only reviewer session in the same worktree. Findings go back to the builder, which is resumed in its own conversation, fixes and waits for CI; two clean review rounds in a row finish review (five rounds stops the ticket). Then Intent, Tripwire (blast radius) and Security run. A single long-lived chief-of-staff session (`spp-chief-of-staff`) answers questions from `~/.claude/spp/chief-of-staff/{rules,decisions,notes}.md` and only brings Elliot what it cannot settle. A PR approved and queued by a human before the factory finishes is normal; the banner then says the builder is addressing review comments.
+
+## The SPP agent kit (outside this repo)
+
+Agents, skills and shell helpers live in `~/code/spp-agent-kit` (no remote) and are symlinked into `~/.claude/agents`, `~/.claude/skills` and `~/.claude/spp`. Edit the kit file, not the symlink target copy. Agents: `spp-builder`, `spp-reviewer`, `spp-intent-reviewer`, `spp-tripwire`, `spp-security-reviewer`, `spp-chief-of-staff`, `spp-product-manager`. The kit has uncommitted work from several people; stage only files you changed.
+
+Helper scripts in `~/.claude/spp/` that builders and the chief call:
+- `stage.sh done <role> <pass|changes|escalate> "<summary>"` records a reviewer verdict; `stage.sh note builder "<text>"` disputes a finding.
+- `ask.sh "<question>"` asks the chief; `answer.sh <id> "<answer>"` answers a stage; `elliot.sh <id> "<question>" "<recommendation>"` raises something with Elliot.
+- `phase.sh`, `gates.sh`, `requeue.sh`, `dismiss.sh`, `comment.sh` drive builder progress, gates and PR comment handling.
+- `factory.sh` is the control surface (next section).
+
+## Driving builders without the UI (the API)
+
+Everything the UI does is plain HTTP on `http://127.0.0.1:8770`, JSON bodies. No auth, localhost only. `~/.claude/spp/factory.sh` wraps the factory calls:
+
+```bash
+~/.claude/spp/factory.sh state                          # tickets, stages, questions waiting for Elliot
+~/.claude/spp/factory.sh questions                      # only the questions waiting for Elliot
+~/.claude/spp/factory.sh start SLM-1234 [base-branch]   # start a builder in the factory
+~/.claude/spp/factory.sh retry SLM-1234 "<binding ruling>"   # put a stopped ticket back to review
+~/.claude/spp/factory.sh message SLM-1234 "<text>"      # message the live session
+~/.claude/spp/factory.sh broadcast "<text>" [--tickets A,B] [--live-only] [--wake]
+~/.claude/spp/factory.sh nuke SLM-1234                  # remove a ticket's worktree, stack and session (409 if a PR is open)
+```
+
+Raw routes you will use most (`curl -s -X POST -H 'Content-Type: application/json' -d '{...}' URL`):
+
+| Route | Body | Does |
+| --- | --- | --- |
+| `GET /api/state` | | Everything the UI shows |
+| `GET /api/factory` | | Factory state and open questions |
+| `POST /api/start` | `{"issueId":"SLM-1","mode":"plan"\|"auto"}` | Start a builder |
+| `POST /api/sessions/{id}/send` | `{"text":"...","key":""}` | Type into a builder's terminal |
+| `POST /api/sessions/{id}/wake` | `{"force":false}` | Wake a sleeping builder |
+| `POST /api/sessions/{id}/stop` | | Stop it |
+| `POST /api/sessions/{id}/approve` | `{"labelOnly":false}` | Posts the stack to Slack and labels. Elliot's action; do not press it for him |
+| `POST /api/factory/{id}/retry` | `{"ruling":"..."}` | Same as `factory.sh retry` |
+| `POST /api/factory/{id}/message` | `{"text":"..."}` | Message a stage |
+| `POST /api/factory/questions/{qid}/answer` | `{"answer":"..."}` | Answer a chief question as Elliot; only with his words |
+| `POST /api/factory/chief/send` | `{"text":"..."}` | Talk to the chief |
+| `GET /api/sessions/{id}/activity`, `/screen` | | A builder's recent activity or terminal text |
+
+Before sending anything to a live builder, read `/screen` or `/activity` so you do not interrupt it mid-edit. Prefer `message` or `retry` with a specific, binding instruction over typing raw text into a terminal.
+
+## Two repos: the worktree trap
+
+`teams.json` gives each ticket a worktree path like `~/code/slm-1981` in Partner Platform. Street tickets are actually built in the Street repo elsewhere. `workpath.py` finds the real checkout from the PR's repo and branch (Linear branch names are `feature/slm-<n>`), and the factory stores it as `workPath` on the session next to `builderSessionId`. Use `session.checkout` (not `session.worktree`) whenever you run git, gh or a script about the PR, or tell a reviewer where the code is. `session.worktree` is still right for the builder's own lock, git dir and transcript lookup, because the builder conversation was opened there.
+
+## Making a change safely
+
+1. Read the neighbouring code and its test first. Match the existing style; no comments.
+2. Write or extend a test, run `uv run pytest -q`, format and lint.
+3. Python change: restart with launchctl and check the log for errors. JS change: reload.
+4. For a visual change, try it against fake data on another port with its own state files, so the real sessions are untouched:
+   `PORT=8771 STATE_FILE=/tmp/cc-demo/sessions.json COMMENTS_FILE=/tmp/cc-demo/comments.json JOURNAL_FILE=/tmp/cc-demo/journal.jsonl LOG_FILE=/tmp/cc-demo/log FACTORY_DIR=/tmp/cc-demo/factory uv run main.py --demo --no-window` then open http://127.0.0.1:8771/. Without the state-file overrides, demo mode shares `~/.cycle-control` with the live app.
+5. Tell Elliot what changed and what you could not verify. Do not commit unless asked.

@@ -943,7 +943,7 @@ class CommentWatcher:
                 "blocked",
                 item_key,
                 text,
-                str(session.worktree),
+                str(session.checkout),
                 {"item": item_key, "pr": "blocked"},
             )
 
@@ -1036,7 +1036,7 @@ class CommentWatcher:
                 "idle",
                 item_key,
                 text,
-                str(session.worktree),
+                str(session.checkout),
                 {"item": item_key, "pr": "idle"},
             )
 
@@ -1077,7 +1077,7 @@ class CommentWatcher:
                         k,
                         item_key,
                         text,
-                        str(session.worktree),
+                        str(session.checkout),
                         {"item": item_key, "pr": number},
                     )
                 for qid, route in open_routes.items():
@@ -1312,7 +1312,7 @@ class CommentWatcher:
             key,
             item_key,
             text,
-            str(session.worktree),
+            str(session.checkout),
             {"item": item_key, "pr": number},
         )
 
@@ -1424,7 +1424,7 @@ class CommentWatcher:
         base = state.get("base", "")
         if not base or base in stuck.DEFAULT_BASES:
             return False
-        cwd = str(session.worktree)
+        cwd = str(session.checkout)
         try:
             self._run(
                 ["git", "fetch", "origin", base],
@@ -1475,7 +1475,7 @@ class CommentWatcher:
             self._store.save()
             result = self._run(
                 ["bash", str(REQUEUE_SCRIPT), str(number)],
-                cwd=str(session.worktree),
+                cwd=str(session.checkout),
                 capture_output=True,
                 text=True,
                 check=False,
@@ -1520,7 +1520,7 @@ class CommentWatcher:
             try:
                 result = self._run(
                     ["bash", str(DISMISS_SCRIPT), str(number)],
-                    cwd=str(session.worktree),
+                    cwd=str(session.checkout),
                     capture_output=True,
                     text=True,
                     check=False,

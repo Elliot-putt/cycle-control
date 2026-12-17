@@ -311,6 +311,7 @@ class Session:
     factory: bool = False
     stage: str = ""
     builder_session_id: str = ""
+    work_path: str = ""
     finished: bool = False
     finished_at: float = 0.0
     nudged_at: float = 0.0
@@ -329,6 +330,11 @@ class Session:
     sibling_warning: str = ""
     _reader: TranscriptReader | None = None
     _progress: tuple[tuple, Progress] | None = None
+
+    @property
+    def checkout(self) -> Path:
+        """Where the PR's code really is: the located checkout, else the team's worktree path."""
+        return Path(self.work_path) if self.work_path else self.worktree
 
     def reader(self) -> TranscriptReader | None:
         path = newest_transcript(self.worktree, self.transcript_home)
@@ -529,6 +535,7 @@ def flags_of(session: Session) -> dict:
         "factory": session.factory,
         "stage": session.stage,
         "builderSessionId": session.builder_session_id,
+        "workPath": session.work_path,
         "memoryKillHandled": session.memory_kill_handled,
         "memoryNudges": session.memory_nudges,
         "memoryNudgePhase": session.memory_nudge_phase,
@@ -953,6 +960,7 @@ class SessionManager:
         session.factory = bool(flags.get("factory"))
         session.stage = str(flags.get("stage") or "")
         session.builder_session_id = str(flags.get("builderSessionId") or "")
+        session.work_path = str(flags.get("workPath") or "")
         session.finished_at = float(flags.get("finishedAt") or 0)
         session.memory_kill_handled = str(flags.get("memoryKillHandled") or "")
         session.memory_nudges = int(flags.get("memoryNudges") or 0)
@@ -1134,7 +1142,7 @@ class SessionManager:
         label = tag_name(issue_id, role, round)
         pty = PtySession(
             stage_argv(self._settings, agent, prompt, disallowed, conversation, label),
-            str(session.worktree),
+            str(session.work_path or session.worktree),
             env={"SPP_BASE": f"origin/{session.base}"},
         )
         try:

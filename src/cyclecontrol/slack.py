@@ -44,15 +44,18 @@ def use_token(token: str) -> None:
     _token = (token or "").strip()
 
 
-def _call(method: str, payload: dict) -> dict:
-    request = urllib.request.Request(
-        API + method,
-        data=json.dumps(payload).encode(),
-        headers={
-            "Authorization": f"Bearer {_token}",
-            "Content-Type": "application/json; charset=utf-8",
-        },
-    )
+def _call(method: str, payload: dict, query: bool = False) -> dict:
+    """Call a Slack method. Read methods such as chat.getPermalink reject a JSON body, so they take a query string."""
+    headers = {"Authorization": f"Bearer {_token}"}
+    if query:
+        request = urllib.request.Request(
+            f"{API}{method}?{urllib.parse.urlencode(payload)}", headers=headers
+        )
+    else:
+        headers["Content-Type"] = "application/json; charset=utf-8"
+        request = urllib.request.Request(
+            API + method, data=json.dumps(payload).encode(), headers=headers
+        )
     try:
         with urllib.request.urlopen(request, timeout=API_TIMEOUT_SECONDS) as response:
             data = json.loads(response.read().decode())
@@ -72,7 +75,9 @@ def mrkdwn_link(title: str, url: str) -> str:
 def api_post(channel_id: str, lines: list[tuple[str, str]]) -> str:
     text = "\n".join(mrkdwn_link(t, u) for t, u in lines)
     sent = _call("chat.postMessage", {"channel": channel_id, "text": text, "unfurl_links": False})
-    link = _call("chat.getPermalink", {"channel": sent["channel"], "message_ts": sent["ts"]})
+    link = _call(
+        "chat.getPermalink", {"channel": sent["channel"], "message_ts": sent["ts"]}, query=True
+    )
     return str(link["permalink"])
 
 
