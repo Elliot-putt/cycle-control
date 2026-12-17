@@ -1134,6 +1134,11 @@ class App:
             session.labelled = [session.pr_url_from_chat()]
         if session.slack_link and not session.slack_links:
             session.slack_links = {session.pr_url_from_chat(): session.slack_link}
+        already_queued = {
+            pr.url
+            for repo, pr in prs
+            if (label := merge_label_for(repo, settings.merge_label)) and label in pr.labels
+        }
         for repo, pr in prs:
             merge_label = merge_label_for(repo, settings.merge_label)
             if merge_label and merge_label not in pr.labels:
@@ -1143,7 +1148,11 @@ class App:
                 session.labelled.append(pr.url)
             session.label_done = True
             self.sessions.save()
-        unposted = [pr for _, pr in prs if pr.url not in session.slack_links]
+        unposted = [
+            pr
+            for _, pr in prs
+            if pr.url not in session.slack_links and pr.url not in already_queued
+        ]
         if not unposted or not post_slack:
             return
         if len(unposted) == 1:

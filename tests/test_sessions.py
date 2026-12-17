@@ -1065,6 +1065,45 @@ def test_approving_a_stack_posts_every_pr_in_one_slack_message(tmp_path, monkeyp
     assert set(session.slack_links.values()) == {"https://x.slack.com/s"}
 
 
+def test_approving_a_stack_leaves_prs_already_in_the_merge_queue_out_of_the_slack_post(
+    tmp_path, monkeypatch
+):
+    import asyncio
+    from types import SimpleNamespace
+
+    from cyclecontrol import server
+    from cyclecontrol.github import PullRequest
+
+    settings = settings_for(tmp_path, comments_file=str(tmp_path / "c.json"))
+    app = server.App(settings)
+    session = add_session(app.sessions, tmp_path, issue("SLM-1904", "ABC"), phase="human")
+    session.pty = ChattyPty("https://github.com/o/abc/pull/30\n")
+    monkeypatch.setattr(
+        app.comments,
+        "open_stack_urls",
+        lambda s: [f"https://github.com/o/abc/pull/{n}" for n in (10, 20)],
+    )
+    queued = {10: [settings.merge_label]}
+    monkeypatch.setattr(
+        server,
+        "get_pr",
+        lambda repo, n: PullRequest(
+            n, f"PR {n}", f"https://github.com/{repo}/pull/{n}", False, queued.get(n, [])
+        ),
+    )
+    monkeypatch.setattr(server, "find_open_pr", lambda *a: (_ for _ in ()).throw(AssertionError))
+    labelled, single, many = [], [], []
+    monkeypatch.setattr(server, "add_label", lambda repo, n, label: labelled.append(n))
+    monkeypatch.setattr(server, "post_pr_link", lambda *a: single.append(a[2]) or "x")
+    monkeypatch.setattr(server, "post_pr_links", lambda b, c, prs: many.append(prs) or "y")
+    request = SimpleNamespace(match_info={"issue_id": "SLM-1904"})
+    assert asyncio.run(app.post_approve(request)).status == 200
+    assert sorted(labelled) == [20, 30], "the queued one is not labelled again"
+    assert single == []
+    assert len(many) == 1 and sorted(t for t, _ in many[0]) == ["PR 20", "PR 30"]
+    assert "https://github.com/o/abc/pull/10" not in session.slack_links
+
+
 def test_the_overview_node_carries_each_prs_ci_approval_and_conflicts():
     from cyclecontrol.commentwatch import pr_node
 
