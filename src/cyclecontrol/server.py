@@ -253,6 +253,7 @@ class App:
         self._tidied: set[str] = set()
         self.chief = ChiefOfStaff(settings, self.sessions, notifier=notify)
         self.chief.on_comment_answered = self.comments.chief_answered
+        self.chief.on_escalation_answered = self._resume_after_answer
         self.comments.chief = self.chief
         self.factory = Factory(
             settings,
@@ -283,6 +284,11 @@ class App:
         if match is None:
             raise ValueError(f"not a PR url: {pr_url}")
         comment_on_pr(match.group(1), int(match.group(2)), body)
+
+    def _resume_after_answer(self, issue_id: str, answer: str) -> None:
+        session = self.sessions.get(issue_id)
+        if session is not None and session.factory:
+            self.factory.resume_after_answer(session, answer)
 
     def _escalate_to_chief(self, session, reason: str) -> None:
         if self.chief.alive():
@@ -435,8 +441,14 @@ class App:
         minutes = int(away // 60)
         note(f"Back after {minutes} min asleep", "Checking every PR now and again in 30 s.")
         logger.info("Clock jumped %s s: the Mac slept. Polling every PR now.", int(away))
-        for session in await asyncio.to_thread(self.sessions.nudge_cut_off):
+        cut_off = await asyncio.to_thread(self.sessions.nudge_cut_off)
+        for session in cut_off:
             logger.info("Nudged %s after a cut-off response, on waking", session.issue.id)
+        if self.settings.factory:
+            for line in await asyncio.to_thread(
+                self.factory.wake_stages, {s.issue.id for s in cut_off}
+            ):
+                logger.info("Nudged %s on waking", line)
         if self.webhooks is not None:
             await asyncio.to_thread(self.webhooks.restart_all)
         if not self.settings.auto_comments or self.settings.demo:

@@ -602,3 +602,87 @@ def test_a_pr_with_no_checks_at_all_starts_review_once_the_builder_has_handed_ov
     assert factory.tick() == [] and sessions.calls == []
     session.progress = lambda: SimpleNamespace(phase="human", pr_url="")
     assert factory.tick() == ["SLM-1: review round 1 started"]
+
+
+def escalate(tmp_path, view):
+    session = make(tmp_path)
+    sessions = FakeSessions([session])
+    factory = Factory(settings(), sessions, lambda s: view["v"], lambda: 1000.0)
+    factory.tick()
+    write_result(session, "escalate", 2000.0, summary="needs a decision")
+    factory.tick()
+    assert session.stage == "escalated"
+    return session, sessions, factory
+
+
+def test_a_stopped_ticket_resumes_itself_once_the_builder_pushes_a_new_commit(tmp_path):
+    view = {"v": pr()}
+    session, _sessions, factory = escalate(tmp_path, view)
+    assert factory.tick() == []
+    view["v"] = pr(head="def7654321", ci="FAILURE")
+    assert factory.tick() == []
+    view["v"] = pr(head="def7654321")
+    assert factory.tick() == ["SLM-1: resumed after a new commit"]
+    state = read_state(session.git_dir)
+    assert state.stage == "build" and state.auto_resumes == 1
+    assert factory.tick() == ["SLM-1: review round 2 started"]
+
+
+def test_a_stopped_ticket_does_not_resume_by_itself_more_than_twice(tmp_path):
+    view = {"v": pr()}
+    session, _sessions, factory = escalate(tmp_path, view)
+    state = read_state(session.git_dir)
+    state.auto_resumes = 2
+    write_state(session.git_dir, state)
+    view["v"] = pr(head="def7654321")
+    assert factory.tick() == []
+    assert session.stage == "escalated"
+
+
+def test_the_chiefs_answer_puts_a_stopped_ticket_back_at_review_and_only_then(tmp_path):
+    view = {"v": pr()}
+    session, _sessions, factory = escalate(tmp_path, view)
+    assert factory.resume_after_answer(session, "Backfill ran on every environment.") is True
+    assert read_state(session.git_dir).stage == "build"
+    assert factory.resume_after_answer(session, "again") is False
+
+
+def test_waking_the_mac_nudges_a_live_stage_with_no_verdict_and_a_builder_fixing_findings(
+    tmp_path,
+):
+    view = {"v": pr()}
+    session = make(tmp_path)
+    sessions = FakeSessions([session])
+    factory = Factory(settings(), sessions, lambda s: view["v"], lambda: 1000.0)
+    sent = []
+    session.send = lambda text="", key="": sent.append(text)
+    factory.tick()
+    session.pty = FakePty(alive=True, last_output=0)
+    session.stage_live = True
+    assert factory.wake_stages() == ["SLM-1 (review)"]
+    assert "stage.sh done review" in sent[0]
+    assert factory.wake_stages({"SLM-1"}) == []
+    write_result(session, "pass", 5000.0)
+    assert factory.wake_stages() == []
+    state = read_state(session.git_dir)
+    state.stage, state.awaiting_fix = "build", True
+    write_state(session.git_dir, state)
+    session.stage, session.stage_live = "build", False
+    assert factory.wake_stages() == ["SLM-1 (build)"]
+    assert "findings" in sent[-1]
+    session.pty = FakePty(alive=False)
+    assert factory.wake_stages() == []
+
+
+def test_a_stage_that_cycle_put_to_sleep_is_restarted_without_counting_against_the_reviewer(
+    tmp_path,
+):
+    view = {"v": pr()}
+    session, _sessions, factory = build(tmp_path, view)
+    factory.tick()
+    for _ in range(4):
+        session.pty = FakePty(alive=False)
+        session.asleep = True
+        assert factory.tick() == ["SLM-1: review restarted"]
+    state = read_state(session.git_dir)
+    assert state.cycle_restarts == 4 and state.reviewer_restarts == 0

@@ -30,6 +30,8 @@ FAILED_CI = ("FAILURE", "ERROR")
 VERDICTS = ("pass", "changes", "escalate")
 HISTORY_KEPT = 40
 MAX_REVIEWER_RESTARTS = 2
+MAX_CYCLE_RESTARTS = 8
+MAX_AUTO_RESUMES = 2
 MAX_COMMENT_TRIES = 3
 COMMENT_TITLES = 3
 COMMENT_TITLE_CHARS = 80
@@ -119,6 +121,18 @@ FIX_PROMPT = (
 )
 
 
+STAGE_WAKE_NOTE = (
+    "The Mac slept and has just woken, so your last response may have been cut off. Nothing else has changed. "
+    "Carry on with the {name} check from where you were. If you had already decided, record your verdict now with "
+    "~/.claude/spp/stage.sh done {role} <pass|changes|escalate> and stop."
+)
+BUILD_WAKE_NOTE = (
+    "The Mac slept and has just woken, so your last response may have been cut off. Nothing else has changed. "
+    "Carry on fixing the findings you were sent: check what you last did (git status, the PR, any half-finished edit) "
+    "and finish it. If you had already finished, mark the phase `human` again."
+)
+
+
 @dataclass
 class FactoryState:
     stage: str = "build"
@@ -129,6 +143,8 @@ class FactoryState:
     fix_sent_at: float = 0.0
     awaiting_fix: bool = False
     reviewer_restarts: int = 0
+    cycle_restarts: int = 0
+    auto_resumes: int = 0
     cycles: int = 0
     same_head: int = 0
     extra_rounds: int = 0
@@ -451,6 +467,7 @@ class Factory:
         state.awaiting_fix = False
         state.review_head = ""
         state.reviewer_restarts = 0
+        state.cycle_restarts = 0
         state.same_head = 0
         state.extra_rounds += self._settings.factory_max_rounds
         state.reason = ""
@@ -494,7 +511,39 @@ class Factory:
             return self._from_build(session, state)
         if stage in PIPELINE:
             return self._in_stage(session, state, stage)
+        if stage == "escalated":
+            return self._resume_if_cleared(session, state)
         return ""
+
+    def _resume_if_cleared(self, session: Any, state: FactoryState) -> str:
+        """A stopped ticket goes back to review by itself once the builder has pushed a new commit since the stop and
+        CI is not red, so nobody has to remember to run retry. At most MAX_AUTO_RESUMES times per ticket."""
+        if state.auto_resumes >= MAX_AUTO_RESUMES or not state.review_head:
+            return ""
+        status = status_of(self._pr_view(session))
+        head = status.get("head")
+        if (
+            not head
+            or head == state.review_head
+            or status.get("draft")
+            or status.get("conflicting")
+        ):
+            return ""
+        if status.get("ci") in FAILED_CI:
+            return ""
+        state.auto_resumes += 1
+        write_state(session.git_dir, state)
+        self.retry(session, reason="a new commit landed after the factory stopped")
+        return "resumed after a new commit"
+
+    def resume_after_answer(self, session: Any, answer: str) -> bool:
+        """The chief of staff answered a factory escalation: put the ticket back at review. It only starts review
+        again once the builder has handed over with CI settled, so resuming early costs nothing."""
+        state = read_state(session.git_dir)
+        if (session.stage or state.stage) != "escalated":
+            return False
+        self.retry(session, reason=f"the chief of staff answered: {answer[:300]}")
+        return True
 
     def _agent(self, role: str) -> str:
         return {
@@ -590,6 +639,7 @@ class Factory:
         state.review_started_at = self._clock()
         state.awaiting_fix = False
         state.reviewer_restarts = 0
+        state.cycle_restarts = 0
         state.reason = ""
         state.log("handoff", frm=came_from, to=role, round=state.round, head=head[:10])
         write_state(session.git_dir, state)
@@ -736,16 +786,57 @@ class Factory:
         )
         return f"CI red, {role} dropped"
 
+    def wake_stages(self, skip: set[str] | None = None) -> list[str]:
+        """The Mac woke: tell every live stage session that has not recorded a verdict, and every builder fixing
+        findings, to carry on. Which stage each ticket is on is already saved in Cycle, so nothing is lost."""
+        skip = skip or set()
+        nudged: list[str] = []
+        for session in self._sessions.all():
+            issue_id = session.issue.id
+            if (
+                not session.factory
+                or session.finished
+                or session.stopped
+                or issue_id in skip
+                or not session.pty.is_alive()
+            ):
+                continue
+            state = read_state(session.git_dir)
+            role = session.stage or state.stage
+            if role in PIPELINE:
+                if (
+                    read_result(state_dirs(session), role, state.review_started_at) is not None
+                    or not session.stage_live
+                ):
+                    continue
+                session.send(text=STAGE_WAKE_NOTE.format(name=HANDOFF_NAMES[role], role=role))
+            elif role == "build" and state.awaiting_fix:
+                session.send(text=BUILD_WAKE_NOTE)
+            else:
+                continue
+            nudged.append(f"{issue_id} ({role})")
+            note(f"{issue_id} nudged after the Mac woke", f"It was on the {role} stage.")
+        return nudged
+
     def _restart_dead(self, session: Any, state: FactoryState, role: str) -> str:
         if session.pty.is_alive():
             return ""
-        if state.reviewer_restarts >= MAX_REVIEWER_RESTARTS:
+        if getattr(session, "asleep", False):
+            if state.cycle_restarts >= MAX_CYCLE_RESTARTS:
+                return self._escalate(
+                    session,
+                    state,
+                    f"the {HANDOFF_NAMES[role]} session was stopped by Cycle {state.cycle_restarts} times",
+                )
+            state.cycle_restarts += 1
+        elif state.reviewer_restarts >= MAX_REVIEWER_RESTARTS:
             return self._escalate(
                 session,
                 state,
                 f"the {HANDOFF_NAMES[role]} session ended twice without a verdict",
             )
-        state.reviewer_restarts += 1
+        else:
+            state.reviewer_restarts += 1
         status = status_of(self._pr_view(session))
         head = status.get("head") or state.review_head
         self._locate_work_path(session, self._pr_url(session), head)

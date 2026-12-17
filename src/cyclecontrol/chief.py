@@ -95,6 +95,7 @@ class ChiefOfStaff:
         self.home = self.dir / "chief-of-staff"
         self._offsets = self._load_offsets()
         self.on_comment_answered: Callable[[dict[str, Any], str], None] | None = None
+        self.on_escalation_answered: Callable[[str, str], None] | None = None
 
     @property
     def inbox(self) -> Path:
@@ -308,7 +309,11 @@ class ChiefOfStaff:
 
     def _remember(self, item: dict[str, Any]) -> None:
         sent = self._sent()
-        sent[item["id"]] = {"issue": item["issue"], "role": item.get("role", "")}
+        sent[item["id"]] = {
+            "issue": item["issue"],
+            "role": item.get("role", ""),
+            "kind": item.get("kind", ""),
+        }
         for key in list(sent)[:-SENT_KEPT]:
             del sent[key]
         (self.dir / "sent.json").write_text(json.dumps(sent))
@@ -427,6 +432,8 @@ class ChiefOfStaff:
         else:
             self._sessions.wake(issue, message, ignore_cap=True)
         note(f"{issue}: the chief of staff answered", text[:200])
+        if origin.get("kind") == "escalate" and self.on_escalation_answered is not None:
+            self.on_escalation_answered(issue, text)
         return f"answer {answer.get('id')} sent to {issue}"
 
     def _close_open_question(self, question_id: str, answer: str) -> None:

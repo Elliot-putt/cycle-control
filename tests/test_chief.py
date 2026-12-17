@@ -202,3 +202,32 @@ def test_answering_a_question_logs_an_override(tmp_path):
         1000.0,
     )
     assert "Accept?" in entry["stage_said"]
+
+
+def test_an_answer_to_a_factory_escalation_tells_the_factory_to_resume_but_a_plain_answer_does_not(
+    tmp_path,
+):
+    session = Session("SLM-1", "/w/spp-1")
+    bot, _ = make(tmp_path, session)
+    bot.ensure_running()
+    resumed = []
+    bot.on_escalation_answered = lambda issue, text: resumed.append((issue, text))
+    append_line(
+        bot.inbox,
+        {
+            "id": "q-1",
+            "kind": "escalate",
+            "role": "factory",
+            "issue": "SLM-1",
+            "worktree": "/w/spp-1",
+            "text": "stopped",
+        },
+    )
+    append_line(bot.inbox, {"id": "q-2", "kind": "ask", "worktree": "/w/spp-1", "text": "Use X?"})
+    bot.tick()
+    append_line(bot.outbox, {"id": "q-2", "text": "Use X."})
+    bot.tick()
+    assert resumed == []
+    append_line(bot.outbox, {"id": "q-1", "text": "Backfill ran. Clear to go."})
+    bot.tick()
+    assert resumed == [("SLM-1", "Backfill ran. Clear to go.")]

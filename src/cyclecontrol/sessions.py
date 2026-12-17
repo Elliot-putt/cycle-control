@@ -1043,6 +1043,7 @@ class SessionManager:
                 session.send(text=prompt)
             return "running"
         prompt = with_pending(self.pending, issue_id, prompt)
+        session.nudges, session.nudged_at = 0, 0.0
         killed = locks.end_own(session.git_dir)
         if killed:
             logger.warning(
@@ -1168,6 +1169,7 @@ class SessionManager:
         session.asleep = False
         session._reader = None
         session.stage = role
+        session.nudges, session.nudged_at = 0, 0.0
         self._persist()
 
     def end_stage(self, issue_id: str) -> None:
