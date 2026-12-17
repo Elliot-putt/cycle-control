@@ -2277,6 +2277,16 @@ def test_a_pr_failing_real_checks_names_them():
 def test_a_pr_waiting_for_a_reviewer_to_look_again_says_so():
     stage = stage_of(approved=False, blocking=["EMChadwick"], approvers=[])
     assert stage["headline"] == "Awaiting re-review by @EMChadwick"
+    assert (stage["code"], stage["reviewers"]) == ("awaiting_re_review", ["EMChadwick"])
+
+
+def test_a_reviewer_who_requested_changes_after_an_approval_has_its_own_code():
+    stage = stage_of(approved=False, blocking=["EMChadwick"], approvers=["Other"])
+    assert stage["code"] == "changes_requested" and stage["reviewers"] == ["EMChadwick"]
+
+
+def test_a_conflicting_pr_has_the_merge_conflicts_code():
+    assert stage_of(conflicting=True, base="develop")["code"] == "merge_conflicts"
 
 
 def test_a_ready_pr_that_is_behind_develop_says_it_is_not_queued_and_may_need_a_rebase():

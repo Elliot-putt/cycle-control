@@ -47,7 +47,7 @@ test("a re-review wait you have not posted needs your approval", () => {
   const s = session({
     comments: {
       status: { open: true, merged: false, approved: false, ci: "SUCCESS", labels: [], blocking: ["EMChadwick"] },
-      stage: { tone: "wait", headline: "Awaiting re-review by @EMChadwick", next: "" },
+      stage: { tone: "wait", code: "awaiting_re_review", reviewers: ["EMChadwick"], headline: "Awaiting re-review by @EMChadwick", next: "" },
     },
   });
   const st = status();
@@ -65,7 +65,7 @@ test("the same re-review wait is parked once you have posted it", () => {
     slackLinks: { [PR]: "https://slack/x" },
     comments: {
       status: { open: true, merged: false, approved: false, ci: "SUCCESS", labels: [], blocking: ["EMChadwick"] },
-      stage: { tone: "wait", headline: "Awaiting re-review by @EMChadwick", next: "" },
+      stage: { tone: "wait", code: "awaiting_re_review", reviewers: ["EMChadwick"], headline: "Awaiting re-review by @EMChadwick", next: "" },
     },
   });
   const st = status();
@@ -185,4 +185,34 @@ test("a builder blocked on someone else's PR is not ready for review, even if it
   const st = status();
   assert.equal(st.agentBucket(s), "parked");
   assert.equal(st.blockedSettled(s), true);
+});
+
+test("a re-review wait is recognised by its code, not by its wording", () => {
+  const s = session({
+    comments: {
+      status: { open: true, merged: false, approved: false, ci: "SUCCESS", labels: [], blocking: ["A", "B"] },
+      stage: { tone: "wait", code: "awaiting_re_review", reviewers: ["A", "B"], headline: "Something else entirely", next: "" },
+    },
+  });
+  const st = status();
+  assert.equal(st.agentBucket(s), "review");
+  assert.match(st.shownStage(s).next, /@A, @B still has to re-review/);
+});
+
+test("changes requested by a reviewer after an approval is not treated as a re-review wait", () => {
+  const s = session({
+    comments: {
+      stage: { tone: "wait", code: "changes_requested", reviewers: ["A"], headline: "Awaiting re-review by @A", next: "" },
+    },
+  });
+  assert.equal(status().shownStage(s).headline, "Awaiting re-review by @A");
+});
+
+test("merge conflicts on a PR under factory checks show the conflict, not the checks", () => {
+  const s = session({
+    outcome: "waiting",
+    factory: { enabled: true, stage: "review" },
+    comments: { stage: { tone: "work", code: "merge_conflicts", headline: "Anything", next: "" } },
+  });
+  assert.equal(status().shownStage(s).code, "merge_conflicts");
 });

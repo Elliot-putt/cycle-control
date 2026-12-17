@@ -995,6 +995,7 @@ def review_stage(
         base = state.get("base") or "the base branch"
         return {
             "tone": "work",
+            "code": "merge_conflicts",
             "headline": f"Merge conflicts with {base}",
             "next": "Aviator cannot merge it until they are resolved. The builder resolves them and re-queues the PR.",
         }
@@ -1030,6 +1031,8 @@ def review_stage(
         # reviewer, not a job for you.
         return {
             "tone": "wait",
+            "code": "changes_requested" if approvers else "awaiting_re_review",
+            "reviewers": list(blocking),
             "headline": f"Awaiting re-review by {who}"
             if not approvers
             else f"Changes requested by {who}",

@@ -120,7 +120,7 @@ Before sending anything to a live builder, read `/screen` or `/activity` so you 
 
 ## Changing what a ticket shows
 
-Status rules live only in `ui/assets/status.js`. Do not add bucket or headline logic to `app.js`. Add a case to `tests/js/status.test.mjs` (a `session()` fixture plus an assertion on `agentBucket`, `shownStage` or `planOf`) and run `node --test tests/js/status.test.mjs`. To see what the real board would show without a browser:
+Status rules live only in `ui/assets/status.js`, and it decides from stable `code` fields on the comment stage (`awaiting_re_review`, `changes_requested`, `merge_conflicts`, set in `comments.review_stage`), never by matching headline wording. When a rule needs to recognise a stage, give that stage a `code` in Python and test on it. Do not add bucket or headline logic to `app.js`. Add a case to `tests/js/status.test.mjs` (a `session()` fixture plus an assertion on `agentBucket`, `shownStage` or `planOf`) and run `node --test tests/js/status.test.mjs`. To see what the real board would show without a browser:
 
 ```bash
 curl -s localhost:8770/api/state > /tmp/state.json

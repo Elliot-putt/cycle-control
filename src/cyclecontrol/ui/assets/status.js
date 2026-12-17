@@ -34,7 +34,7 @@
       const o = outcomeOf(s);
       if (o === "failed" || o === "ended" || o === "finished" || o === "done") return false;
       if (c.needsYou > 0 || c.waiting > 0 || s.attention) return false;
-      if (stage && stage.tone === "wait" && /^Awaiting re-review/.test(stage.headline || "")) return true;
+      if (stage && stage.code === "awaiting_re_review") return true;
       return !stage || stage.tone === "review" || stage.tone === "work";
     };
 
@@ -80,14 +80,14 @@
       const ask = chiefAskOf(s);
       if (ask) return { tone: "need", headline: "Waiting for your answer in Chief", next: String(ask.text).slice(0, 260) };
       const real = s.comments && s.comments.stage;
-      if (real && factoryHolding(s) && (real.tone === "need" || /^Merge conflicts/.test(real.headline))) return real;
+      if (real && factoryHolding(s) && (real.tone === "need" || real.code === "merge_conflicts")) return real;
       const f = s.factory || {};
       if (waitingOf(s)) {
         const prs = (f.waitingOn || []).map((n) => "#" + n).join(", ");
         return { tone: "wait", headline: `Waiting on ${prs} to merge`, next: `${STOP_NAMES[f.waitingRole] || "A check"} says this PR depends on ${prs}. ${String(f.reason || "").slice(0, 200)} Nothing for you to do: the factory carries on when it merges or closes.` };
       }
-      if (real && /^Awaiting re-review/.test(real.headline || "") && !factoryHolding(s) && !postedOf(s) && !approvedOf(s) && !isMerged(s)) {
-        const who = real.headline.replace(/^Awaiting re-review by /, "");
+      if (real && real.code === "awaiting_re_review" && !factoryHolding(s) && !postedOf(s) && !approvedOf(s) && !isMerged(s)) {
+        const who = (real.reviewers || []).map((r) => "@" + r).join(", ");
         return { tone: "review", headline: "Ready for your approval", next: `The comments are addressed and ${who} still has to re-review. You have not posted it to Slack or queued it, so it needs your approval: approve to add mergequeue and post it. Aviator holds the PR until ${who} approves.` };
       }
       if (escalatedOf(s)) {
