@@ -10,8 +10,10 @@ from cyclecontrol.comments import (
     ReviewItem,
     comments_view,
     feedback_text,
+    merged_store_pr,
     parse_pr,
     read_actions,
+    review_stage,
 )
 from cyclecontrol.commentwatch import CommentWatcher
 from cyclecontrol.github import GithubError
@@ -2213,3 +2215,98 @@ def test_a_stored_status_comment_of_the_builder_no_longer_counts_as_waiting(tmp_
     assert states == {"c:1": "skipped", "c:2": "delivered"}
     assert view["waiting"] == 1
     assert store.unacted("k", {}, 5000.0) == ["c:2"]
+
+
+def test_a_sleeping_builder_has_ignored_feedback_put_back_so_that_it_wakes(rig):
+    watcher, _, session, fake, clock, _ = rig
+    feedback_found(watcher, fake)
+    key = "o/abc#7"
+    session.pty.last_output = 0.0
+    assert watcher.tick() == ["ABC-12"]
+    session.pty.alive = False
+    clock["now"] += 400
+    watcher._retry_unacted()
+    assert watcher._store.notified(f"redeliveries:{key}") == 1
+    assert len(watcher._store.pending_items(key)) == 1
+
+
+def test_gave_up_flags_from_before_the_state_dir_fix_are_cleared_once(rig):
+    watcher, _, _, _, _, _ = rig
+    watcher._store.set_notified("unacted-told:o/abc#7", True)
+    watcher._store.set_notified("redeliveries:o/abc#7", 3)
+    watcher._retry_unacted()
+    assert watcher._store.notified("unacted-told:o/abc#7") is None
+    assert watcher._store.notified("redeliveries:o/abc#7") is None
+    watcher._store.set_notified("unacted-told:o/abc#7", True)
+    watcher._retry_unacted()
+    assert watcher._store.notified("unacted-told:o/abc#7") is True
+
+
+def test_a_pr_number_that_does_not_exist_is_dropped_from_the_stack(rig):
+    watcher, _, session, fake, _, _ = rig
+    watcher.poll()
+    watcher._store.stacked["ABC-12"] = [389112]
+    fake.raw = GithubError("GraphQL: Could not resolve to a PullRequest with the number of 389112.")
+    team = watcher._team_of(session)
+    watcher._poll_pr(session, team, 389112, False)
+    assert watcher._store.stacked["ABC-12"] == []
+    assert watcher._store.notified("foreign-pr:o/abc#389112") is True
+
+
+def stage_of(**state):
+    base = {"open": True, "approved": True, "ci": "SUCCESS", "labels": [], "unresolved": 0}
+    return review_stage({**base, **state}, 0, 0, None)
+
+
+def test_a_pr_failing_only_the_migration_check_is_waiting_for_you_not_for_the_builder():
+    stage = stage_of(ci="FAILURE", failing=["check-migrations-approved"])
+    assert stage["tone"] == "need" and "migration" in stage["headline"].lower()
+    assert "nothing to fix" in stage["next"]
+
+
+def test_a_pr_failing_only_the_up_to_date_check_is_waiting_for_a_rebase():
+    stage = stage_of(ci="FAILURE", failing=["branch-up-to-date"])
+    assert "rebase" in stage["headline"].lower()
+
+
+def test_a_pr_failing_real_checks_names_them():
+    stage = stage_of(ci="FAILURE", failing=["jest", "phpstan"])
+    assert stage["headline"] == "CI is failing" and "jest, phpstan" in stage["next"]
+
+
+def test_a_pr_waiting_for_a_reviewer_to_look_again_says_so():
+    stage = stage_of(approved=False, blocking=["EMChadwick"], approvers=[])
+    assert stage["headline"] == "Awaiting re-review by @EMChadwick"
+
+
+def test_a_ready_pr_that_is_behind_develop_says_it_is_not_queued_and_may_need_a_rebase():
+    stage = stage_of(mergeState="BEHIND")
+    assert stage["headline"] == "Ready for your approval"
+    assert "not in the merge queue" in stage["next"] and "behind develop" in stage["next"]
+    assert "behind" not in stage_of()["next"]
+
+
+def test_reviews_of_a_closed_pr_and_by_an_approver_stop_counting_as_waiting(tmp_path):
+    store = CommentStore(tmp_path / "c.json")
+    store.record("o/r#1", [], 900.0)
+    items = [
+        ReviewItem("r:1", "review", "EMChadwick", False, False, "Please fix the test names."),
+        ReviewItem("r:2", "review", "sam", False, False, "Change this before merge."),
+    ]
+    store.record("o/r#1", items, 1000.0)
+    store.mark_delivered("o/r#1", 1000.0)
+    store.set_state("o/r#1", {"open": True, "approved": True, "approvers": ["EMChadwick"]})
+    view = comments_view(store.peek("o/r#1"), {}, None)
+    states = {row["key"]: row["state"] for row in view["items"]}
+    assert states == {"r:1": "skipped", "r:2": "delivered"}
+    assert store.unacted("o/r#1", {}, 5000.0) == ["r:2"]
+
+    store.record("o/r#2", [], 900.0)
+    store.record(
+        "o/r#2", [ReviewItem("r:9", "review", "sam", False, False, "Old stack review.")], 1000.0
+    )
+    store.mark_delivered("o/r#2", 1000.0)
+    store.set_state("o/r#2", {"open": False, "merged": True})
+    stack = merged_store_pr(store.peek("o/r#1"), [store.peek("o/r#2")])
+    rows = {row["key"]: row["state"] for row in comments_view(stack, {}, None)["items"]}
+    assert rows["r:9"] == "skipped" and rows["r:2"] == "delivered"

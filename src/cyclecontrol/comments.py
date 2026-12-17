@@ -76,6 +76,11 @@ def own_status_comment(body: str, login: str, author: str) -> bool:
     return SELF_ASSESSMENT_MARKER in body or bool(OWN_STATUS_COMMENT.match(visible(body)))
 
 
+def stored_approver_review(item: dict[str, Any], approvers: list[str]) -> bool:
+    """A review by someone who has since approved the PR: advice the builder was handed once, not a blocker."""
+    return item.get("kind") == "review" and str(item.get("author", "")) in approvers
+
+
 def stored_own_status(item: dict[str, Any]) -> bool:
     """A stored comment that is one of the builder's own status comments, kept from before they were skipped."""
     body = str(item.get("body", ""))
@@ -326,6 +331,7 @@ def pr_state(pr: dict[str, Any]) -> dict[str, Any]:
         "draft": bool(pr.get("isDraft")),
         "conflicting": pr.get("mergeable") == "CONFLICTING" or aviator_conflict(pr),
         "mergeable": pr.get("mergeable") or "",
+        "mergeState": pr.get("mergeStateStatus") or "",
         "base": pr.get("baseRefName", ""),
         "branch": pr.get("headRefName", ""),
         "approved": approval.approved,
@@ -768,6 +774,9 @@ class CommentStore:
                 and now - delivered > older_than
                 and item.get("kind") not in BUILDER_KINDS
                 and not stored_own_status(item)
+                and not stored_approver_review(
+                    item, list((state.get("state") or {}).get("approvers") or [])
+                )
                 and item_key not in actions
                 and not state["resolutions"].get(item_key)
                 and item.get("thread_id") not in resolved
@@ -1021,7 +1030,9 @@ def review_stage(
         # reviewer, not a job for you.
         return {
             "tone": "wait",
-            "headline": f"Changes requested by {who}",
+            "headline": f"Awaiting re-review by {who}"
+            if not approvers
+            else f"Changes requested by {who}",
             "next": (
                 f"{', '.join('@' + a for a in approvers)} approved. The comments are addressed; the builder "
                 f"dismisses {who}'s request so the approval can merge. Nothing for you to do."
@@ -1037,12 +1048,29 @@ def review_stage(
         }
     reruns = int(state.get("ciReruns") or 0)
     if ci == "failure":
+        failing = list(state.get("failing") or [])
+        migrations = [n for n in failing if n == "check-migrations-approved"]
+        behind = [n for n in failing if "up-to-date" in n.lower()]
+        if failing and len(migrations) == len(failing):
+            return {
+                "tone": "need",
+                "headline": "Waiting for you: approve the DB migration",
+                "next": "Only check-migrations-approved is red. Approve the PR here and Cycle adds the Approved Migrations label. The builder has nothing to fix.",
+            }
+        if failing and len(behind) == len(failing):
+            return {
+                "tone": "work",
+                "headline": "Behind develop: waiting for a rebase",
+                "next": "Only the branch-up-to-date check is red. The builder rebases it onto develop.",
+            }
         return {
             "tone": "work",
             "headline": "CI is failing",
             "next": (
                 f"Re-run {reruns} time{'s' if reruns != 1 else ''} after an infrastructure failure. The builder looks at it now."
                 if reruns
+                else f"Failing: {', '.join(failing[:3])}. The builder looks at it."
+                if failing
                 else "The builder looks at the failing checks."
             ),
         }
@@ -1057,6 +1085,10 @@ def review_stage(
             ),
         }
     in_queue = queued(labels)
+    behind = state.get("mergeState") == "BEHIND"
+    behind_text = (
+        " It is behind develop, so it may need a rebase before it can queue." if behind else ""
+    )
     if not state.get("approved"):
         if in_queue:
             return {
@@ -1067,7 +1099,8 @@ def review_stage(
         return {
             "tone": "review",
             "headline": "Ready for your review",
-            "next": "Approve to add it to the merge queue, or request changes.",
+            "next": "Nobody has reviewed it yet. Approve to add it to the merge queue, or request changes."
+            + behind_text,
         }
     if in_queue and "blocked" not in labels:
         return {
@@ -1091,7 +1124,8 @@ def review_stage(
     return {
         "tone": "review",
         "headline": "Ready for your approval",
-        "next": "A reviewer already approved it. Approve here to add mergequeue; nothing else is left.",
+        "next": "A reviewer already approved it and the checks pass. Approve here to add mergequeue; it is not in the merge queue yet."
+        + behind_text,
     }
 
 
@@ -1141,6 +1175,13 @@ def comments_view(
         else:
             state, reply = "seen", ""
         if state in ("queued", "delivered") and stored_own_status(item):
+            state = "skipped"
+        if state == "delivered" and item.get("closed_pr"):
+            state = "skipped"
+        if state == "delivered" and stored_approver_review(
+            item,
+            item.get("pr_approvers") or list((store_pr.get("state") or {}).get("approvers") or []),
+        ):
             state = "skipped"
         if state in ("queued", "delivered") and item.get("thread_id") in store_pr.get(
             "resolved_threads", []
@@ -1236,7 +1277,20 @@ def merged_store_pr(
     for field_name in ("items", "resolutions"):
         merged[field_name] = {**primary.get(field_name, {})}
         for other in extra:
-            merged[field_name].update(other.get(field_name, {}))
+            if field_name == "items":
+                other_state = other.get("state") or {}
+                merged[field_name].update(
+                    {
+                        key: {
+                            **item,
+                            "closed_pr": other_state.get("open") is False,
+                            "pr_approvers": list(other_state.get("approvers") or []),
+                        }
+                        for key, item in other.get(field_name, {}).items()
+                    }
+                )
+            else:
+                merged[field_name].update(other.get(field_name, {}))
     for field_name in ("pending", "resolved_threads"):
         merged[field_name] = list(primary.get(field_name, []))
         for other in extra:

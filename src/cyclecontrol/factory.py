@@ -505,7 +505,10 @@ class Factory:
         }[role]
 
     def _ready_head(self, session: Any, state: FactoryState, status: dict[str, Any]) -> bool:
-        if not status or status.get("ci") != "SUCCESS" or status.get("conflicting"):
+        if not status or status.get("conflicting"):
+            return False
+        ci = status.get("ci")
+        if ci != "SUCCESS" and not (ci == "" and session.progress().phase == "human"):
             return False
         if status.get("draft") or not status.get("head"):
             return False

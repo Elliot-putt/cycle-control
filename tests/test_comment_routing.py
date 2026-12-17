@@ -428,3 +428,62 @@ def test_a_builder_that_is_not_quiet_is_not_finished(tmp_path, monkeypatch):
     watcher._idle_say = lambda s: ("", 0.0)
     watcher._finish_closed_idlers()
     assert finished == []
+
+
+def test_a_sleeping_builder_blocked_on_a_pr_is_woken_once_that_pr_has_merged(tmp_path, monkeypatch):
+    from cyclecontrol import commentwatch
+
+    monkeypatch.setattr(commentwatch, "note", lambda *a, **k: None)
+    session, _chief, watcher = blocked_rig(
+        tmp_path, phase="human", note="blocked: SLM-2629 PR 2849 not merged"
+    )
+    session.pty = SimpleNamespace(is_alive=lambda: False)
+    watcher._clock = lambda: 1000.0
+    watcher._team_of = lambda s: SimpleNamespace(github_repo="o/r")
+    states = {"2849": "OPEN"}
+    woken = []
+    watcher._sessions.wake = lambda issue_id, prompt="", ignore_cap=False: woken.append(
+        (issue_id, prompt)
+    )
+    watcher._run = lambda argv, **kw: SimpleNamespace(returncode=0, stdout=states[argv[3]] + "\n")
+    watcher._wake_unblocked()
+    assert woken == []
+    watcher._clock = lambda: 2000.0
+    states["2849"] = "MERGED"
+    watcher._wake_unblocked()
+    assert len(woken) == 1 and woken[0][0] == "SLM-1" and "#2849" in woken[0][1]
+    watcher._clock = lambda: 3000.0
+    watcher._wake_unblocked()
+    assert len(woken) == 1
+
+
+def test_a_builder_that_is_awake_or_not_blocked_is_not_woken(tmp_path):
+    session, _chief, watcher = blocked_rig(tmp_path, phase="execute", note="fast lane")
+    session.pty = SimpleNamespace(is_alive=lambda: False)
+    watcher._clock = lambda: 1000.0
+    watcher._team_of = lambda s: SimpleNamespace(github_repo="o/r")
+    woken = []
+    watcher._sessions.wake = lambda *a, **k: woken.append(a)
+    watcher._run = lambda argv, **kw: SimpleNamespace(returncode=0, stdout="MERGED\n")
+    watcher._wake_unblocked()
+    session.progress = lambda: SimpleNamespace(phase="human", note="blocked on PR #99")
+    session.pty = SimpleNamespace(is_alive=lambda: True)
+    watcher._wake_unblocked()
+    assert woken == []
+
+
+def test_a_builder_with_a_pr_that_stopped_mid_task_shows_what_it_said_last(tmp_path):
+    session, _chief, watcher = blocked_rig(tmp_path, phase="execute", note="", known=True)
+    session.pty = SimpleNamespace(is_alive=lambda: False)
+    session.stage_live = False
+    watcher._last_say = lambda s: ("Still waiting on you to merge PR 30.", 1.0)
+    assert watcher._quiet_say(session) == "Still waiting on you to merge PR 30."
+    session.progress = lambda: SimpleNamespace(phase="human", note="")
+    assert watcher._quiet_say(session) == ""
+    session.progress = lambda: SimpleNamespace(phase="ci", note="")
+    assert watcher._quiet_say(session) == ""
+    session.progress = lambda: SimpleNamespace(phase="execute", note="")
+    session.pty = SimpleNamespace(is_alive=lambda: True)
+    session.health = lambda waiting_after: "working"
+    watcher._settings.waiting_after_seconds = 20
+    assert watcher._quiet_say(session) == ""

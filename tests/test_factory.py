@@ -593,3 +593,12 @@ def test_approving_while_a_stage_is_open_is_logged_and_approving_after_hand_off_
     write_state(session.git_dir, state)
     assert factory.note_early_approval(session) is False
     assert len(overrides_in(tmp_path)) == 1
+
+
+def test_a_pr_with_no_checks_at_all_starts_review_once_the_builder_has_handed_over(tmp_path):
+    view = {"v": pr(ci="")}
+    session, sessions, factory = build(tmp_path, view)
+    session.progress = lambda: SimpleNamespace(phase="execute", pr_url="")
+    assert factory.tick() == [] and sessions.calls == []
+    session.progress = lambda: SimpleNamespace(phase="human", pr_url="")
+    assert factory.tick() == ["SLM-1: review round 1 started"]

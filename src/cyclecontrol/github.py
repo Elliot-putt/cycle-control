@@ -211,7 +211,7 @@ PR_FEEDBACK_QUERY = """
 query($owner: String!, $repo: String!, $number: Int!) {
   repository(owner: $owner, name: $repo) {
     pullRequest(number: $number) {
-      number state createdAt mergedAt closedAt mergeable baseRefName isDraft headRefName headRefOid lastEditedAt additions deletions changedFiles reviewDecision body author { login }
+      number state createdAt mergedAt closedAt mergeable mergeStateStatus baseRefName isDraft headRefName headRefOid lastEditedAt additions deletions changedFiles reviewDecision body author { login }
       labels(first: 30) { nodes { name } }
       commits(last: 1) { nodes { commit { oid statusCheckRollup { state contexts(first: 100) { nodes {
         __typename

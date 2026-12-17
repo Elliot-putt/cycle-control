@@ -201,12 +201,19 @@
     return live.length > 0 && !noQueueOf(s) && live.every((p) => p.approved && (p.labels || []).some((l) => MERGE_LABELS.includes(l)));
   };
   const partialOf = (s) => !!s.approved && unqueuedOf(s).length > 0;
+  const postedOf = (s) => {
+    if (!s.slackLink) return false;
+    const live = liveOf(s);
+    const links = s.slackLinks || {};
+    if (live.length && Object.keys(links).length) return live.every((p) => links[p.url]);
+    return !partialOf(s);
+  };
   const noQueueOf = (s) => !!(s.comments && s.comments.noQueue);
   const readyToQueue = (s) => {
     const c = s.comments || {};
     const st = c.status;
     if (!st || !st.open || st.merged || !st.approved || st.ci !== "SUCCESS" || st.conflicting) return false;
-    if ((st.labels || []).some((l) => MERGE_LABELS.includes(l)) || noQueueOf(s) || s.slackLink) return false;
+    if ((st.labels || []).some((l) => MERGE_LABELS.includes(l)) || noQueueOf(s) || postedOf(s)) return false;
     return !c.needsYou && !c.waiting && !c.gaveUp && !factoryHolding(s);
   };
   const isMerged = (s) => !!(s.comments && s.comments.status && s.comments.status.merged);
@@ -408,7 +415,7 @@
     const stage = s.comments && s.comments.stage;
     const c = s.comments || {};
     if (factoryHolding(s)) return false;
-    if (!(s.prUrl || knownPrUrl(s)) || approvedOf(s) || (s.slackLink && !partialOf(s)) || isMerged(s)) return false;
+    if (!(s.prUrl || knownPrUrl(s)) || approvedOf(s) || postedOf(s) || isMerged(s)) return false;
     const o = outcomeOf(s);
     if (o === "failed" || o === "ended" || o === "finished" || o === "done") return false;
     if (c.needsYou > 0 || c.waiting > 0 || s.attention) return false;
@@ -420,12 +427,13 @@
     const o = outcomeOf(s);
     const c = s.comments || {};
     if (o === "failed" || o === "ended") return "needs";
+    if (chiefAskOf(s) || escalatedOf(s) || (factoryHolding(s) && quietOf(s))) return "needs";
     if (blockedOnYou(s)) return "needs";
-    if (c.needsYou > 0 || s.attention || c.gaveUp || (c.roundsPaused && !(s.slackLink && !partialOf(s))) || c.conflictStuck || (c.stuck && c.stuck.who === "you")) return "needs";
+    if (c.needsYou > 0 || s.attention || c.gaveUp || (c.roundsPaused && !postedOf(s)) || c.conflictStuck || (c.stuck && c.stuck.who === "you")) return "needs";
     if (isReviewOnly(s) || readyToQueue(s)) return "review";
     if (c.waiting > 0 || o === "working") return "working";
     if (factoryHolding(s) && !approvedOf(s) && !isMerged(s)) return "working";
-    if (approvedOf(s) || (s.slackLink && !partialOf(s)) || isMerged(s) || o === "sleeping" || s.phase === "human") return "parked";
+    if (approvedOf(s) || postedOf(s) || isMerged(s) || o === "sleeping" || s.phase === "human") return "parked";
     return "working";
   }
 
@@ -445,12 +453,28 @@
   const HOLD_STAGE = { headline: "Factory checks running", tone: "work" };
   const BUILD_HOLD_STAGE = { headline: "Builder addressing review comments", tone: "work" };
   const READY_HOLD_STAGE = { headline: "Waiting for the builder to hand over", tone: "work" };
+  const QUIET_HOLD_STAGE = { headline: "Builder stopped: see its note", tone: "need" };
+  const quietOf = (s) => {
+    const f = s.factory || {};
+    return f.enabled && f.stage === "build" && !f.awaitingFix && s.comments && s.comments.hasPr ? s.comments.quietSay || "" : "";
+  };
   const holdStage = (s) => {
     const f = s.factory || {};
     if (f.stage !== "build") return HOLD_STAGE;
-    return f.awaitingFix ? BUILD_HOLD_STAGE : READY_HOLD_STAGE;
+    if (f.awaitingFix) return BUILD_HOLD_STAGE;
+    return quietOf(s) ? QUIET_HOLD_STAGE : READY_HOLD_STAGE;
   };
-  const shownStage = (s) => (factoryHolding(s) ? holdStage(s) : s.comments && s.comments.stage);
+  const chiefAskOf = (s) => (((state && state.factory) || {}).questions || []).find((q) => String(q.text || "").trim().startsWith(s.id));
+  const escalatedOf = (s) => !!(s.factory && s.factory.enabled && s.factory.stage === "escalated" && s.comments && s.comments.hasPr && !isMerged(s) && !approvedOf(s));
+  const overrideStage = (s) => {
+    const ask = chiefAskOf(s);
+    if (ask) return { tone: "need", headline: "Waiting for your answer in Chief", next: String(ask.text).slice(0, 260) };
+    const real = s.comments && s.comments.stage;
+    if (real && factoryHolding(s) && (real.tone === "need" || /^Merge conflicts/.test(real.headline))) return real;
+    if (escalatedOf(s)) return { tone: "need", headline: "Factory stopped, not restarted", next: `${String((s.factory || {}).reason || "").slice(0, 260)} The chief of staff sees every stopped ticket first. Nothing restarts the checks until someone retries it; you can also approve it yourself.` };
+    return null;
+  };
+  const shownStage = (s) => overrideStage(s) || (factoryHolding(s) ? holdStage(s) : s.comments && s.comments.stage);
   const shownLane = (s) => (factoryHolding(s) ? "" : (s.comments && s.comments.lane) || "");
 
   const slotLimits = (st) => `${st.liveBuilders}/${st.maxLiveBuilders} working and ${st.reviewBuilders}/${st.maxReviewBuilders} review builders are live`;
@@ -458,7 +482,7 @@
   const blockedReason = (s) => (idleBlocked(s) ? `went quiet asking: ${s.comments.idleReason}` : String(s.note || "").replace(/^needs you:?\s*/i, ""));
   const blockedChip = (s) => {
     if (blockedWithChief(s)) return `<div class="chip dim" title="${esc(blockedReason(s))}">with the chief: ${esc(blockedReason(s))}</div>`;
-    if (blockedSettled(s)) return `<div class="chip dim" title="${esc(blockedReason(s))}">settled by the chief, waiting on the builder: ${esc(blockedReason(s))}</div>`;
+    if (blockedSettled(s)) return `<div class="chip dim" title="${esc(blockedReason(s))}">settled by the chief, builder not running: ${esc(blockedReason(s))}</div>`;
     return blockedOnYou(s) ? `<div class="chip held" title="${esc(blockedReason(s))}">${esc(blockedReason(s))}</div>` : "";
   };
 
@@ -467,9 +491,9 @@
     const label = (PHASES[phaseIndex(s.phase)] || [s.phase, s.phase === "starting" ? "starting" : s.phase])[1];
     let right = "";
     const shown = shownStage(s);
-    if (shown) right = `<span class="${isReviewOnly(s) ? "review" : shown.tone === "need" ? "needs" : ""}">${esc(shown.headline.slice(0, 34))}</span>`;
+    if (shown) right = `<span class="${isReviewOnly(s) ? "review" : shown.tone === "need" ? "needs" : ""}" title="${esc(shown.headline + ". " + (shown.next || ""))}">${esc(shown.headline.slice(0, 34))}</span>`;
     else if (approvedOf(s)) right = `<span>${noQueueOf(s) ? "you posted it in Slack" : "you added mergequeue"}</span>`;
-    else if (s.slackLink) right = "<span>you posted it in Slack</span>";
+    else if (postedOf(s)) right = "<span>you posted it in Slack</span>";
     else if (readyToQueue(s)) right = '<span class="needs">ready: add mergequeue</span>';
     else if (blockedOnYou(s)) right = '<span class="needs">blocked: needs you</span>';
     else if (blockedWithChief(s)) right = "<span>with the chief</span>";
@@ -644,10 +668,11 @@
     const tabs = [["activity", "Activity", ""], ...(showComments ? [["comments", `Comments${c.items.length ? " · " + c.items.length : ""}`, cnt]] : []), ["terminal", "Terminal", ""]];
     $("tabs").innerHTML = tabs.map(([key, label, cnt]) => `<button data-tab="${key}" class="${tab === key ? "on" : ""}">${label}${cnt}</button>`).join("");
     const banner = $("m-banner");
-    const stage = s.comments && s.comments.stage;
+    const override = overrideStage(s);
+    const stage = override || (s.comments && s.comments.stage);
     if (stage) {
       const st = s.comments.status || {};
-      const facts = [
+      const facts = !s.comments.hasPr ? "No PR yet" : [
         st.approved ? `approved by ${(st.approvers || []).map((a) => "@" + a).join(", ")}` : "not approved",
         `${st.unresolved || 0} open thread${st.unresolved === 1 ? "" : "s"}`,
         `CI ${String(st.ci || "unknown").toLowerCase()}`,
@@ -655,7 +680,7 @@
       ].join(" · ");
       const pulse = stage.tone === "work" || stage.tone === "need" ? '<span class="pulse"></span>' : "";
       const button = tab !== "comments" && s.comments.items.length ? `<button class="ghost" data-comments="${esc(s.id)}">Open comments</button>` : "";
-      const holding = factoryHolding(s);
+      const holding = !override && factoryHolding(s);
       banner.className = `banner stage ${holding ? "factory" : stage.tone}`;
       const lead = holding ? `<i class="spin"></i><b>${esc(holdStage(s).headline)}</b><span class="muted">${esc(factoryProgress(s))}</span>` : `${pulse}<b>${esc(stage.headline)}</b><span class="muted">${esc(stage.next)}</span>`;
       banner.innerHTML = `<div class="stage-main">${lead}${button}</div><div class="stage-facts">${esc(facts)}</div>`;
@@ -674,7 +699,7 @@
   const STAGE_LABEL = { build: "The builder is fixing the reviewer's findings", review: "The reviewer is checking it", intent: "The intent reviewer is checking it", blast: "Tripwire is checking blast radius", security: "The security reviewer is checking it" };
   const factoryProgress = (s) => {
     const f = s.factory || {};
-    if (f.stage === "build" && !f.awaitingFix) return "The builder has not marked the PR ready for the factory's checks yet. ";
+    if (f.stage === "build" && !f.awaitingFix) return quietOf(s) ? `Its last message: ${quietOf(s)} ` : "The builder has not marked the PR ready for the factory's checks yet. ";
     const done = f.round ? `Review round ${f.round} done${f.clean ? `, ${f.clean}/${f.cleanNeeded} clean` : ""}. ` : "";
     return `${STAGE_LABEL[f.stage] || "The factory is checking it"}. ${done}`;
   };

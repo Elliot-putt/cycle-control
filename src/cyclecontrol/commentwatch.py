@@ -161,6 +161,7 @@ class CommentWatcher:
         self.ticket_changed = ticket_changed
         self.ticket_closed = ticket_closed
         self._closed_cache: dict[str, tuple[float, bool]] = {}
+        self._unblock_checked: dict[str, float] = {}
         self._circleci = circleci or CircleCI()
         self._settings = settings
         self._resolver = resolver
@@ -474,7 +475,9 @@ class CommentWatcher:
             return False
         try:
             raw = self._fetch(team.github_repo, number)
-        except GithubError:
+        except GithubError as error:
+            if "could not resolve" in str(error).lower():
+                self._drop_missing_pr(session, team, number, key)
             logger.warning("Could not read PR %s#%s", team.github_repo, number)
             return False
         facts, items = parse_pr(raw)
@@ -538,6 +541,16 @@ class CommentWatcher:
             self._retarget_stack(session, key, number, state, str(raw.get("body") or ""))
         self._store.pr(key).update({"checked_at": self._clock(), "last_new": len(fresh)})
         return bool(fresh)
+
+    def _drop_missing_pr(self, session: Session, team: TeamConfig, number: int, key: str) -> None:
+        """A PR number that does not exist (a link wrapped onto the next digit) is not part of the ticket."""
+        if number == self._store.numbers.get(session.issue.id):
+            return
+        self._store.set_notified(f"foreign-pr:{key}", True)
+        others = self._store.stacked.get(session.issue.id, [])
+        if number in others:
+            others.remove(number)
+        self._store.save()
 
     def _rerun_infra(
         self, session: Session, key: str, number: int, state: dict[str, Any]
@@ -829,6 +842,7 @@ class CommentWatcher:
         self._route_blocked()
         self._nudge_red_ci()
         self._finish_closed_idlers()
+        self._wake_unblocked()
         self._route_idle()
         return delivered
 
@@ -872,6 +886,26 @@ class CommentWatcher:
             session.health(self._settings.waiting_after_seconds) != "waiting"
         ):
             return "", 0.0
+        return self._last_say(session)
+
+    def _quiet_say(self, session: Session) -> str:
+        """What a builder with a PR said last when it has stopped mid-task: asleep or waiting, not handed over and not
+        waiting on CI. The card shows it, so a stopped builder is never just "waiting for the builder"."""
+        if (
+            session.stopped
+            or session.finished
+            or session.stage_live
+            or not self._known_prs(session)
+            or session.progress().phase in ("human", "ci")
+        ):
+            return ""
+        if session.pty.is_alive() and (
+            session.health(self._settings.waiting_after_seconds) != "waiting"
+        ):
+            return ""
+        return self._last_say(session)[0]
+
+    def _last_say(self, session: Session) -> tuple[str, float]:
         now = self._clock()
         cached = self._idle_cache.get(session.issue.id)
         if cached and now - cached[0] < IDLE_CHECK_SECONDS:
@@ -1076,6 +1110,54 @@ class CommentWatcher:
             )
             self._sessions.finish(session.issue.id)
 
+    def _wake_unblocked(self) -> None:
+        """A builder that stopped because a PR had not merged is woken once that PR has merged."""
+        for session in list(self._sessions.all()):
+            if session.stopped or session.finished or session.pty.is_alive():
+                continue
+            if self._known_prs(session):
+                continue
+            note_text = " ".join(session.progress().note.split())
+            if "blocked" not in note_text.lower():
+                continue
+            team = self._team_of(session)
+            if team is None:
+                continue
+            checked = self.__dict__.setdefault("_unblock_checked", {})
+            for number in dict.fromkeys(
+                int(n) for n in re.findall(r"(?:PR\s*#?|pull/|#)(\d{2,6})\b", note_text)
+            ):
+                flag = f"unblocked:{session.issue.id}:{number}"
+                if self._store.notified(flag) or self._clock() - checked.get(flag, 0) < 300:
+                    continue
+                checked[flag] = self._clock()
+                if self._pr_state_name(team.github_repo, number) != "MERGED":
+                    continue
+                self._store.set_notified(flag, True)
+                self._store.save()
+                self._sessions.wake(
+                    session.issue.id,
+                    f"PR #{number} has merged, so what you were waiting on is on develop. Carry on with "
+                    f"{session.issue.id}: fetch origin, rebase onto origin/develop and continue.",
+                )
+                note(
+                    f"{session.issue.id} woken",
+                    f"PR #{number} it was blocked on has merged.",
+                )
+
+    def _pr_state_name(self, repo: str, number: int) -> str:
+        try:
+            result = self._run(
+                ["gh", "pr", "view", str(number), "-R", repo, "--json", "state", "--jq", ".state"],
+                capture_output=True,
+                text=True,
+                check=False,
+                timeout=60,
+            )
+        except (OSError, subprocess.SubprocessError):
+            return ""
+        return result.stdout.strip() if result.returncode == 0 else ""
+
     def _route_idle(self) -> None:
         """A builder that has gone quiet with no PR of its own, mid-task and not marked blocked, usually stopped
         to ask a question in plain chat. The chief of staff gets its last message: it answers from the rules,
@@ -1190,12 +1272,16 @@ class CommentWatcher:
         )
 
     def _retry_unacted(self) -> None:
-        """Feedback the builder was sent but never acted on goes back out, a few times, then it is yours to look at."""
+        """Feedback the builder was sent but never acted on goes back out, a few times, then it is yours to look at.
+        A sleeping builder gets the feedback put back as pending, which wakes it."""
+        self._reset_gave_up_once()
         for session in list(self._sessions.all()):
             if session.stopped or session.finished or session.attention:
                 continue
             for _team, number, key in self._known_prs(session):
                 if self.owner_elsewhere(session, key):
+                    continue
+                if (self._store.state_of(key) or {}).get("open") is False:
                     continue
                 actions = read_actions(state_dirs(session))
                 stale = self._store.unacted(key, actions, self._clock())
@@ -1217,9 +1303,7 @@ class CommentWatcher:
                             f"{count + 1} times with no reply. Open the terminal and tell it yourself.",
                         )
                     continue
-                if not session.pty.is_alive():
-                    continue  # a sleeping builder is woken by the normal path with the items still pending
-                if not (
+                if session.pty.is_alive() and not (
                     session.health(self._settings.waiting_after_seconds) == "waiting"
                     and self._ready_for_input(session)
                 ):
@@ -1235,6 +1319,18 @@ class CommentWatcher:
                     count + 1,
                     MAX_REDELIVERIES,
                 )
+
+    def _reset_gave_up_once(self) -> None:
+        """Builders that were marked as ignoring feedback while their replies sat in a checkout Cycle was not reading
+        get a fresh set of attempts, once."""
+        if self._store.notified("gave-up-reset-state-dirs"):
+            return
+        for flag in [
+            f for f in self._store.flags if f.startswith(("redeliveries:", "unacted-told:"))
+        ]:
+            self._store.flags.pop(flag, None)
+        self._store.set_notified("gave-up-reset-state-dirs", True)
+        self._store.save()
 
     def _retry_conflicts(self) -> None:
         """A conflict the builder called fixed but GitHub still reports goes back to it, with the checks to run."""
@@ -1999,6 +2095,7 @@ class CommentWatcher:
                 "hasPr": number is not None,
                 "blockedRoute": self._blocked_route(session),
                 "idleReason": " ".join(self._idle_say(session)[0].split())[:160],
+                "quietSay": " ".join(self._quiet_say(session).split())[:400],
                 # Some repos (consumer-v3) have no merge queue: Approve there only posts to Slack.
                 "noQueue": bool(
                     known
