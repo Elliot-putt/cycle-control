@@ -17,6 +17,8 @@ from pathlib import Path
 from cyclecontrol import journal, locks, stackctl
 from cyclecontrol.activity import (
     TranscriptReader,
+    builder_transcript,
+    is_builder_transcript,
     newest_transcript,
     project_dir,
     span,
@@ -981,6 +983,23 @@ class SessionManager:
         """Put the builder's own conversation back when the saved id is a stage reviewer's, so a resume reaches the builder."""
         if not session.factory:
             return
+        own = builder_transcript(session.worktree, session.transcript_home)
+        if session.builder_session_id:
+            saved = project_dir(session.worktree, session.transcript_home) / (
+                session.builder_session_id + ".jsonl"
+            )
+            if saved.exists() and not is_builder_transcript(saved):
+                logger.warning(
+                    "%s: builder session id %s is a reviewer conversation; using %s",
+                    session.issue.id,
+                    session.builder_session_id,
+                    own.stem if own else "none",
+                )
+                session.builder_session_id = own.stem if own else ""
+                return
+        elif own is not None:
+            session.builder_session_id = own.stem
+            return
         stages = stage_session_ids(self._settings, session.issue.id)
         if session.builder_session_id and session.builder_session_id not in stages:
             return
@@ -1023,6 +1042,9 @@ class SessionManager:
         found = newest_transcript(session.worktree, session.transcript_home)
         stages = stage_session_ids(self._settings, issue_id) if session.factory else set()
         fallback = found.stem if found and found.stem not in stages else ""
+        if session.factory and not session.builder_session_id:
+            own = builder_transcript(session.worktree, session.transcript_home)
+            fallback = own.stem if own else ""
         return self.request_start(
             session.issue,
             session.mode,

@@ -27,6 +27,41 @@ def project_dir(worktree: Path, home: Path | None = None) -> Path:
     return (home or Path.home()) / ".claude" / "projects" / slug
 
 
+BUILDER_OPENING = "Build Linear issue"
+
+
+def first_user_text(path: Path) -> str:
+    """The first thing said to a conversation, which tells a builder's transcript from a reviewer's."""
+    try:
+        with path.open(encoding="utf-8") as handle:
+            for line in handle:
+                try:
+                    entry = json.loads(line)
+                except ValueError:
+                    continue
+                if entry.get("type") != "user":
+                    continue
+                content = (entry.get("message") or {}).get("content")
+                if isinstance(content, list):
+                    content = " ".join(
+                        str(part.get("text", "")) for part in content if isinstance(part, dict)
+                    )
+                return str(content or "")
+    except OSError:
+        return ""
+    return ""
+
+
+def is_builder_transcript(path: Path) -> bool:
+    return first_user_text(path).startswith(BUILDER_OPENING)
+
+
+def builder_transcript(worktree: Path, home: Path | None = None) -> Path | None:
+    """The newest conversation in the worktree that was opened as the builder, never a reviewer stage."""
+    files = [f for f in project_dir(worktree, home).glob("*.jsonl") if is_builder_transcript(f)]
+    return max(files, key=lambda f: f.stat().st_mtime) if files else None
+
+
 def newest_transcript(worktree: Path, home: Path | None = None) -> Path | None:
     files = list(project_dir(worktree, home).glob("*.jsonl"))
     return max(files, key=lambda f: f.stat().st_mtime) if files else None
