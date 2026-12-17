@@ -421,9 +421,8 @@
     const c = s.comments || {};
     if (o === "failed" || o === "ended") return "needs";
     if (blockedOnYou(s)) return "needs";
-    if (readyToQueue(s)) return "needs";
     if (c.needsYou > 0 || s.attention || c.gaveUp || (c.roundsPaused && !(s.slackLink && !partialOf(s))) || c.conflictStuck || (c.stuck && c.stuck.who === "you")) return "needs";
-    if (isReviewOnly(s)) return "review";
+    if (isReviewOnly(s) || readyToQueue(s)) return "review";
     if (c.waiting > 0 || o === "working") return "working";
     if (factoryHolding(s) && !approvedOf(s) && !isMerged(s)) return "working";
     if (approvedOf(s) || (s.slackLink && !partialOf(s)) || isMerged(s) || o === "sleeping" || s.phase === "human") return "parked";
