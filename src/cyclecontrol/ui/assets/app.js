@@ -846,12 +846,32 @@
   }
   window.addEventListener("resize", () => term.fit && term.fit.fit());
 
+  function renderPause() {
+    const pause = (state && state.pause) || { paused: false };
+    const btn = $("pause-btn");
+    const banner = $("pause-banner");
+    btn.textContent = pause.paused ? "Resume" : "Pause";
+    btn.classList.toggle("paused", !!pause.paused);
+    banner.hidden = !pause.paused;
+    if (!pause.paused) return;
+    const until = pause.limitUntil ? new Date(pause.limitUntil * 1000).toLocaleString([], { weekday: "short", hour: "2-digit", minute: "2-digit" }) : "";
+    banner.textContent = pause.limitUntil
+      ? `Paused: Claude's usage limit was reached. No new reviewers, pickups or wake-ups until about ${until}, then it carries on by itself.`
+      : "Paused: no new reviewers, pickups or wake-ups. What is already running carries on. Press Resume when you are back.";
+  }
+  $("pause-btn").addEventListener("click", async () => {
+    const pause = (state && state.pause) || { paused: false };
+    try { await api("/api/pause", { paused: !pause.paused }); } catch (e) { message = e.message; }
+    await poll();
+  });
+
   function render() {
     if (!state) return;
     nukeWatch();
     $("setup").hidden = state.configured;
     $("app").hidden = !state.configured;
     if (!state.configured) return;
+    renderPause();
     const s = session();
     renderHome(false);
     const justWaiting = s && outcomeOf(s) === "waiting" && !wasWaiting[s.id];

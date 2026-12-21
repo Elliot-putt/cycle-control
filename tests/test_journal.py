@@ -42,3 +42,25 @@ def test_every_desktop_notification_also_lands_in_the_installed_journal(tmp_path
     ]
     notify("Nothing installed", "goes nowhere")
     assert len(book.recent()) == 2
+
+
+def test_a_big_journal_file_is_cut_to_its_newest_lines_and_a_big_log_keeps_its_tail(tmp_path):
+    import json
+
+    from cyclecontrol.journal import Journal, trim_log
+
+    path = tmp_path / "journal.jsonl"
+    path.write_text("".join(json.dumps({"title": f"line {n}"}) + "\n" for n in range(500)))
+    journal = Journal(path)
+    assert journal.compact(max_bytes=10, keep_lines=3) is True
+    assert [json.loads(line)["title"] for line in path.read_text().splitlines()] == [
+        "line 497",
+        "line 498",
+        "line 499",
+    ]
+    assert journal.compact(max_bytes=10_000_000) is False
+    log = tmp_path / "launchd.log"
+    log.write_bytes(b"old " * 100 + b"newest")
+    assert trim_log(log, max_bytes=100, keep_bytes=6) is True
+    assert log.read_bytes() == b"" and (tmp_path / "launchd.log.1").read_bytes() == b"newest"
+    assert trim_log(log, max_bytes=100) is False

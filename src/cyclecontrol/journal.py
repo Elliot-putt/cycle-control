@@ -56,6 +56,22 @@ class Journal:
                 logger.warning("Could not write the journal at %s", self._path)
         return entry
 
+    def compact(self, max_bytes: int = 4_000_000, keep_lines: int = 2000) -> bool:
+        """Cut the journal file to its newest lines once it is bigger than max_bytes. The file only grows otherwise,
+        and only the newest KEEP entries are ever read."""
+        with self._lock:
+            try:
+                if self._path.stat().st_size <= max_bytes:
+                    return False
+                lines = self._path.read_text().splitlines()[-keep_lines:]
+                tmp = self._path.with_suffix(".tmp")
+                tmp.write_text("\n".join(lines) + "\n")
+                tmp.replace(self._path)
+            except OSError:
+                logger.warning("Could not compact the journal at %s", self._path)
+                return False
+        return True
+
     def recent(self, limit: int = 80) -> list[dict[str, Any]]:
         """Newest first."""
         with self._lock:
@@ -74,3 +90,21 @@ def note(title: str, message: str = "") -> None:
     """A journal line without a desktop notification. Nothing happens when no journal is installed, as in tests."""
     if _INSTALLED is not None:
         _INSTALLED.record(title, message)
+
+
+def trim_log(path: Path, max_bytes: int = 20_000_000, keep_bytes: int = 1_000_000) -> bool:
+    """Keep the tail of a log that launchd appends to and never rotates: the last keep_bytes go to `<name>.1` and
+    the live file is emptied in place, which an appending writer survives."""
+    try:
+        if path.stat().st_size <= max_bytes:
+            return False
+        with path.open("rb") as handle:
+            handle.seek(-keep_bytes, 2)
+            tail = handle.read()
+        path.with_name(path.name + ".1").write_bytes(tail)
+        with path.open("r+b") as handle:
+            handle.truncate(0)
+    except OSError:
+        logger.warning("Could not trim the log at %s", path)
+        return False
+    return True

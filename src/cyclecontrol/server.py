@@ -15,7 +15,7 @@ import time
 import traceback
 from collections.abc import Awaitable, Callable
 from dataclasses import replace
-from datetime import date
+from datetime import date, datetime
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -44,7 +44,7 @@ from cyclecontrol.github import (
     pr_state_by_url,
     viewer_login,
 )
-from cyclecontrol.journal import ISSUE, Journal, install, note
+from cyclecontrol.journal import ISSUE, Journal, install, note, trim_log
 from cyclecontrol.keepawake import KeepAwake
 from cyclecontrol.linear import LinearClient, LinearError, ticket_changed_since, ticket_is_closed
 from cyclecontrol.locks import BuilderLockedError
@@ -64,10 +64,12 @@ from cyclecontrol.nextup import (
 )
 from cyclecontrol.nuke import Nuker
 from cyclecontrol.overrides import record_override
+from cyclecontrol.pause import PauseGate, find_limit
 from cyclecontrol.rebasewatch import RebaseWatcher
 from cyclecontrol.sessionlog import read_sessions
 from cyclecontrol.sessions import (
     CI_GREEN_NOTE,
+    CUT_OFF_NOTE,
     NotYoursError,
     SessionManager,
     UnmappedTeamError,
@@ -171,6 +173,17 @@ async def no_cache_assets(request: web.Request, handler):
     return response
 
 
+CLIPPED_CHARS = 400
+
+
+def _clip(text: object) -> object:
+    """A long comment shortened for a finished ticket, so the polled state does not carry every old review in full."""
+    if not isinstance(text, str) or len(text) <= CLIPPED_CHARS:
+        return text
+    return text[:CLIPPED_CHARS] + "\u2026"
+
+
+LIMIT_IDLE_SECONDS = 8
 CLOCK_JUMP_SECONDS = 120
 STATE_TTL_SECONDS = 1.5
 
@@ -290,6 +303,7 @@ class App:
         self.nuker = Nuker(settings, self.sessions, self.board, store)
         self._tidying = False
         self._tidied: set[str] = set()
+        self.pause = PauseGate(self._read_prefs, self._write_prefs)
         self.chief = ChiefOfStaff(settings, self.sessions, notifier=alert)
         self.chief.on_comment_answered = self.comments.chief_answered
         self.chief.on_escalation_answered = self._resume_after_answer
@@ -428,8 +442,54 @@ class App:
             self._tidying = False
 
     def _auto_pickup_enabled(self) -> bool:
+        if self.pause.paused():
+            return False
         stored = self._read_prefs().get("autoPickup")
         return stored if isinstance(stored, bool) else self.settings.auto_pickup
+
+    def _write_prefs(self, prefs: dict) -> None:
+        self._prefs_path.parent.mkdir(parents=True, exist_ok=True)
+        tmp = self._prefs_path.with_suffix(".tmp")
+        tmp.write_text(json.dumps(prefs))
+        tmp.replace(self._prefs_path)
+
+    def _scan_usage_limit(self) -> None:
+        """A builder or reviewer whose screen says Claude's usage limit was reached pauses new work until it resets.
+        Everything is left as it is: the sessions stay open, and are told to carry on once the limit has lifted."""
+        for session in self.sessions.all():
+            if (
+                not session.pty.is_alive()
+                or time.time() - session.pty.last_output < LIMIT_IDLE_SECONDS
+            ):
+                continue
+            hit, reset = find_limit(screen_text(session.pty.tail()))
+            if not hit:
+                continue
+            if self.pause.trip_limit(reset):
+                when = datetime.fromtimestamp(self.pause.until).strftime("%a %H:%M")
+                alert(
+                    "Claude's usage limit was reached",
+                    f"{session.issue.id} hit it. Cycle has stopped starting new work until about {when}.",
+                )
+                logger.warning("Usage limit seen in %s: paused until %s", session.issue.id, when)
+            return
+
+    def _carry_on_after_limit(self) -> None:
+        """Once the limit has lifted, tell each session that was left at the limit screen to carry on, once."""
+        if self.pause.paused() or not self.pause.tripped_at:
+            return
+        for session in self.sessions.all():
+            if (
+                not session.pty.is_alive()
+                or session.stopped
+                or session.limit_nudged_at >= self.pause.tripped_at
+                or time.time() - session.pty.last_output < LIMIT_IDLE_SECONDS
+            ):
+                continue
+            if find_limit(screen_text(session.pty.tail()))[0]:
+                session.limit_nudged_at = time.time()
+                session.send(text=CUT_OFF_NOTE)
+                note(f"{session.issue.id} was left at the usage limit", "Told to carry on.")
 
     def _nextup_view(self) -> dict:
         return {**self.nextup.view(), "autoPickup": self.auto_pickup.view()}
@@ -594,6 +654,7 @@ class App:
             "nukes": self.nuker.view(),
             "journal": self.journal.recent(),
             "nextUp": self._nextup_view(),
+            "pause": self.pause.view(),
             "factory": self.factory_view(),
             "assets": assets_version(),
             **({"webhooks": self.webhooks.view()} if self.webhooks is not None else {}),
@@ -602,6 +663,11 @@ class App:
     def _session_view(self, session, waiting_after: float) -> dict:
         view = session.summary(waiting_after)
         view["comments"] = self.comments.view(session)
+        if session.finished:
+            view["comments"]["items"] = [
+                {**item, "body": _clip(item.get("body")), "reply": _clip(item.get("reply"))}
+                for item in view["comments"].get("items", [])
+            ]
         view["selfReview"] = self.comments.selfassess.view(session)
         view["bodyCheck"] = self.comments.bodycheck.view(session)
         view["factory"] = self.factory.view(session)
@@ -797,16 +863,28 @@ class App:
         self.nextup.refresh(force=bool(body.get("force")))
         return web.json_response(self._nextup_view())
 
+    async def post_pause(self, request: web.Request) -> web.Response:
+        """The pause switch. While paused Cycle starts no reviewers or builders by itself, delivers no review
+        feedback and wakes nothing; what is running carries on and nothing saved is touched."""
+        body = await request.json()
+        if not isinstance(body.get("paused"), bool):
+            return web.json_response({"error": "paused must be true or false."}, status=400)
+        self.pause.set_manual(body["paused"])
+        if not body["paused"]:
+            self.pause.clear_limit()
+        note(
+            "Factory paused" if body["paused"] else "Factory resumed",
+            "Switched with the pause button.",
+        )
+        return web.json_response(self.pause.view())
+
     async def post_nextup_auto(self, request: web.Request) -> web.Response:
         body = await request.json()
         if not isinstance(body.get("enabled"), bool):
             return web.json_response({"error": "enabled must be true or false."}, status=400)
         prefs = self._read_prefs()
         prefs["autoPickup"] = body["enabled"]
-        self._prefs_path.parent.mkdir(parents=True, exist_ok=True)
-        tmp = self._prefs_path.with_suffix(".tmp")
-        tmp.write_text(json.dumps(prefs))
-        tmp.replace(self._prefs_path)
+        self._write_prefs(prefs)
         note(
             "Auto-pickup " + ("on" if body["enabled"] else "off"), "Switched in the Next up panel."
         )
@@ -1445,6 +1523,11 @@ class App:
     async def post_factory_start(self, request: web.Request) -> web.Response:
         """Start a new factory builder on a ticket for the chief of staff, refreshing the board first so a ticket
         created a moment ago is found, and assigning it to you when nobody holds it."""
+        if self.pause.paused():
+            return web.json_response(
+                {"error": "The factory is paused, so no new builder starts. Resume it first."},
+                status=409,
+            )
         body = await request.json()
         issue_id = str(body.get("issueId", "")).strip()
         if not issue_id:
@@ -1549,6 +1632,8 @@ class App:
                 logger.info("Rebase %s for %s onto %s", action.kind, issue_id, action.new_base)
 
         async def comments_step(everything: bool = False) -> None:
+            if self.pause.paused():
+                return
             woken = await asyncio.to_thread(self.comments.poll, not everything)
             if woken:
                 logger.info("New review feedback for: %s", ", ".join(woken))
@@ -1562,8 +1647,9 @@ class App:
                         await asyncio.to_thread(self.chief.ensure_running)
                     except Exception:
                         logger.exception("Could not start the chief of staff")
-                for line in await asyncio.to_thread(self.factory.tick):
-                    logger.info("Factory %s", line)
+                if not self.pause.paused():
+                    for line in await asyncio.to_thread(self.factory.tick):
+                        logger.info("Factory %s", line)
                 for line in await asyncio.to_thread(self.chief.tick):
                     logger.info("Chief of staff: %s", line)
             for session in await asyncio.to_thread(self.nudge_green_ci):
@@ -1586,8 +1672,11 @@ class App:
             self.awake.update(len(self.sessions.counted()))
             if self.webhooks is not None:
                 await asyncio.to_thread(self.webhooks.check)
-            if self.settings.auto_comments:
+            if self.settings.auto_comments and not self.pause.paused():
                 await asyncio.to_thread(self.comments.tick)
+            if not self.settings.demo:
+                await asyncio.to_thread(self._scan_usage_limit)
+                await asyncio.to_thread(self._carry_on_after_limit)
             # Waiting is shown on the cards; it is not worth a notification (or a journal line) every time.
             self.sessions.check_waiting()
 
@@ -1599,6 +1688,12 @@ class App:
 
         async def back_from_sleep(away: float) -> None:
             await self.on_wake(away, lambda: tasks.append(asyncio.create_task(catch_up_comments())))
+
+        async def housekeeping_step() -> None:
+            if await asyncio.to_thread(self.journal.compact):
+                logger.info("Cut the journal file down to its newest lines")
+            if await asyncio.to_thread(trim_log, self.settings.state_path.parent / "launchd.log"):
+                logger.info("Trimmed launchd.log")
 
         async def memory_step() -> None:
             await asyncio.to_thread(self.memory.check)
@@ -1664,6 +1759,8 @@ class App:
             tasks.append(
                 asyncio.create_task(run_forever("memory", memory_step, MEMORY_CHECK_SECONDS))
             )
+        if not self.settings.demo:
+            tasks.append(asyncio.create_task(run_forever("housekeeping", housekeeping_step, 3600)))
         if self.settings.slack_scan_seconds > 0 and not self.settings.demo:
             tasks.append(
                 asyncio.create_task(
@@ -1734,6 +1831,7 @@ class App:
                 web.get("/api/factory/sessions", self.get_factory_sessions),
                 web.post("/api/factory/broadcast", self.post_factory_broadcast),
                 web.post("/api/factory/start", self.post_factory_start),
+                web.post("/api/pause", self.post_pause),
                 web.post("/api/open", self.post_open_link),
                 web.get("/api/sessions/{issue_id}/report", self.get_report),
                 web.post("/api/sessions/{issue_id}/report", self.post_report),

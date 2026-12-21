@@ -24,9 +24,10 @@
   <div id="app" class="app" hidden>
     <aside class="rail">
       <div class="rail-h">
-        <div class="cycle"><b id="cycle-name">Cycle</b><span id="cycle-meta"></span><button class="ov-btn" id="home-btn">Chief<span id="home-badge" class="home-badge" hidden></span></button><button class="ov-btn" id="ov-btn">Overview</button></div>
+        <div class="cycle"><b id="cycle-name">Cycle</b><span id="cycle-meta"></span><button class="ov-btn" id="home-btn">Chief<span id="home-badge" class="home-badge" hidden></span></button><button class="ov-btn" id="ov-btn">Overview</button><button class="ov-btn" id="pause-btn" title="Stop Cycle starting new reviewers, pickups and wake-ups. What is running carries on.">Pause</button></div>
         <div class="burn"><i id="burn"></i></div>
         <div class="agentview-row"><div class="seg" id="agentview"><button data-agentview="open">Open</button><button data-agentview="done">Done</button></div></div>
+        <div id="pause-banner" class="pause-banner" hidden></div>
         <p id="error" class="err-text" hidden></p>
       </div>
       <div class="scroll" id="list"></div>

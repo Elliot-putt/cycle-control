@@ -320,6 +320,7 @@ class Session:
     stage: str = ""
     builder_session_id: str = ""
     work_path: str = ""
+    limit_nudged_at: float = 0.0
     report: dict = field(default_factory=dict)
     finished: bool = False
     finished_at: float = 0.0
