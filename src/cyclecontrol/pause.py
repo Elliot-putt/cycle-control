@@ -25,7 +25,10 @@ RESET_AT = re.compile(
     r"resets?\s+(?:at\s+)?(\d{1,2})(?::(\d{2}))?\s*(am|pm)?(?:\s*\(([A-Za-z_]+/[A-Za-z_]+)\))?",
     re.IGNORECASE,
 )
-RESET_EPOCH = re.compile(r"limit reached\s*\|\s*(\d{10})")
+RESET_EPOCH = re.compile(
+    r"(?:limit reached\s*\|\s*|rate_limit:\s*rejected\s*\(\w+\)\s*resets_at=)(\d{10})",
+    re.IGNORECASE,
+)
 NEARBY = 240
 TAIL_CHARS = 1500
 DEFAULT_PAUSE_SECONDS = 30 * 60
