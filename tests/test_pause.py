@@ -24,6 +24,11 @@ def test_the_usage_limit_screens_claude_code_shows_are_recognised():
     assert hit and reset > NOW
 
 
+def test_the_rate_limit_rejected_line_carries_its_reset_time():
+    line = "[2026-12-18T17:23:59Z] rate_limit: rejected (seven_day) resets_at=1797631200"
+    assert find_limit(line, now=NOW) == (True, 1797631200.0)
+
+
 def test_talk_about_limits_in_code_or_chat_is_not_a_usage_limit():
     assert find_limit("The PR is over the size limit; split it.", now=NOW) == (False, 0.0)
     assert find_limit("rate limit reached in the Slack client, retrying", now=NOW) == (False, 0.0)
