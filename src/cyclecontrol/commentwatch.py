@@ -125,6 +125,16 @@ def _trim(text: Any, limit: int) -> str:
     return flat if len(flat) <= limit else flat[: limit - 1] + "…"
 
 
+RECENT_MERGE_SECONDS = 24 * 3600
+
+
+def _merged_epoch(stamp: str) -> float:
+    try:
+        return datetime.fromisoformat(stamp).timestamp()
+    except ValueError:
+        return 0.0
+
+
 def pr_node(record: dict[str, Any] | None) -> dict[str, Any]:
     """What the overview canvas draws for one PR: its CI, approval, conflicts and open threads."""
     state = (record or {}).get("state") or {}
@@ -360,6 +370,17 @@ class CommentWatcher:
             return []
         numbers = [number, *self._store.stacked.get(session.issue.id, [])]
         return [(team, n, self.pr_key(team, n)) for n in numbers] + self._other_prs(session, team)
+
+    def merged_prs(self, session: Session) -> list[tuple[str, int, str]]:
+        """(repo, number, base branch) of each PR of the ticket merged in the last day, as the last poll saw it.
+        Older merges are left alone: their regression run is long over and a label would not be there to find."""
+        found = []
+        for team, number, key in self._known_prs(session):
+            state = (self._store.peek(key) or {}).get("state") or {}
+            merged_at = _merged_epoch(str(state.get("mergedAt") or ""))
+            if state.get("merged") and time.time() - merged_at < RECENT_MERGE_SECONDS:
+                found.append((team.github_repo, number, str(state.get("base") or "")))
+        return found
 
     def own_pr_among(self, session: Session, refs: list[str]) -> str:
         """The first of `refs` (#1234 or a pull request URL) that is one of this ticket's own PRs, or "". A ticket

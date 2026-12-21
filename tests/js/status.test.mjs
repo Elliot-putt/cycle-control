@@ -414,3 +414,70 @@ test("a builder the chief says is reworking is working, not with the chief", () 
   assert.equal(st.shownStage(s).headline, "Builder reworking");
   assert.match(st.shownStage(s).next, /Laravel policy/);
 });
+
+function regression(kind, state, extra = {}) {
+  return {
+    state,
+    kind,
+    headline: "Regression check failed",
+    reason: "The regression check failed after the merge.",
+    links: [
+      { label: "CircleCI job", url: "https://circleci.com/job/1" },
+      { label: "PR", url: PR },
+      { label: "PR comments", url: PR + "#issue-comment-box" },
+    ],
+    ...extra,
+  };
+}
+
+const mergedSession = (reg) =>
+  session({
+    outcome: "finished",
+    finished: true,
+    regression: reg,
+    comments: { status: { open: false, merged: true, labels: [], blocking: [] }, prs: [{ url: PR, open: false, merged: true }] },
+  });
+
+test("a merged ticket waiting on its regression check keeps a quiet badge and stays in Done", () => {
+  const st = status();
+  for (const state of ["deploying", "awaiting"]) {
+    const s = mergedSession(regression("awaiting", state));
+    assert.equal(st.regressionBadge(s).text, "Awaiting regression check");
+    assert.equal(st.regressionProblem(s), false);
+    assert.notEqual(st.agentBucket(s), "needs");
+  }
+});
+
+test("passed and skipped regression checks show a badge and never reach Needs you", () => {
+  const st = status();
+  assert.equal(st.regressionBadge(mergedSession(regression("passed", "passed"))).text, "Regression passed");
+  for (const state of ["skipped", "skipped_no_code"]) {
+    const s = mergedSession(regression("quiet", state));
+    assert.equal(st.regressionBadge(s).text, "Regression skipped");
+    assert.notEqual(st.agentBucket(s), "needs");
+    assert.equal(st.regressionProblem(s), false);
+  }
+});
+
+test("a regression problem pulls the merged ticket out of Done into Needs you with a reason and links", () => {
+  const st = status();
+  for (const state of ["failed", "could_not_test", "no_verdict", "pipeline_failed"]) {
+    const s = mergedSession(regression("problem", state));
+    assert.equal(st.regressionProblem(s), true);
+    assert.equal(st.agentBucket(s), "needs");
+    assert.equal(st.regressionBadge(s), null);
+    const stage = st.shownStage(s);
+    assert.equal(stage.tone, "need");
+    assert.match(stage.next, /failed after the merge/);
+    assert.match(stage.next, /circleci\.com\/job\/1/);
+    assert.match(stage.next, /issue-comment-box/);
+  }
+});
+
+test("a ticket with no regression result behaves as before", () => {
+  const st = status();
+  const s = mergedSession(null);
+  assert.equal(st.regressionBadge(s), null);
+  assert.equal(st.regressionProblem(s), false);
+  assert.equal(st.agentBucket(s), "parked");
+});

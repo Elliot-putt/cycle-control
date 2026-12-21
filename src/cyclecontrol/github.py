@@ -317,3 +317,42 @@ def pr_state_by_url(url: str) -> str:
         ).strip()
     except GithubError:
         return ""
+
+
+def pr_merge_sha(repo: str, number: int) -> str:
+    """The commit a merged PR landed as, or "" when it cannot be read."""
+    try:
+        out = _gh(
+            "pr",
+            "view",
+            str(number),
+            "-R",
+            repo,
+            "--json",
+            "mergeCommit",
+            "--jq",
+            ".mergeCommit.oid",
+        )
+    except GithubError:
+        return ""
+    return "" if out.strip() == "null" else out.strip()
+
+
+def pr_label_names(repo: str, number: int) -> list[str] | None:
+    """The labels on a PR, or None when they cannot be read."""
+    try:
+        out = _gh(
+            "pr", "view", str(number), "-R", repo, "--json", "labels", "--jq", ".labels[].name"
+        )
+    except GithubError:
+        return None
+    return [line.strip() for line in out.splitlines() if line.strip()]
+
+
+def commit_statuses(repo: str, sha: str) -> list[dict] | None:
+    """The latest status per context on a commit (CircleCI reports each job here), or None when unreadable."""
+    try:
+        out = _gh("api", f"repos/{repo}/commits/{sha}/status?per_page=100")
+        return list(json.loads(out).get("statuses") or [])
+    except (GithubError, ValueError):
+        return None

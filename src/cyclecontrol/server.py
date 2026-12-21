@@ -66,6 +66,7 @@ from cyclecontrol.nuke import Nuker
 from cyclecontrol.overrides import record_override
 from cyclecontrol.pause import PauseGate, find_limit
 from cyclecontrol.rebasewatch import RebaseWatcher
+from cyclecontrol.regression import GithubReader
 from cyclecontrol.sessionlog import read_sessions
 from cyclecontrol.sessions import (
     CI_GREEN_NOTE,
@@ -1661,6 +1662,14 @@ class App:
                 logger.info("%s was killed for memory again; told Elliot", session.issue.id)
             for issue_id in await asyncio.to_thread(self.sessions.sweep_reports, pr_state_by_url):
                 logger.info("%s: everything it waited on has merged, report cleared", issue_id)
+            if not self.settings.demo:
+                for issue_id in await asyncio.to_thread(
+                    self.sessions.sweep_regression,
+                    self.comments.merged_prs,
+                    GithubReader(),
+                    alert,
+                ):
+                    logger.debug("%s: regression check read", issue_id)
             for session in await asyncio.to_thread(self.sessions.sleep_idle):
                 logger.info("Put idle builder %s to sleep", session.issue.id)
             for issue_id in await asyncio.to_thread(self.sessions.forget_finished):

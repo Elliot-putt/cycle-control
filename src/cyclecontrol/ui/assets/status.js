@@ -47,9 +47,25 @@
       return !stage || stage.tone === "review" || stage.tone === "work" || botHeldReady(s);
     };
 
+    const regressionOf = (s) => (s.regression && s.regression.kind ? s.regression : null);
+    const regressionProblem = (s) => !!(s.finished && regressionOf(s) && regressionOf(s).kind === "problem");
+    const regressionBadge = (s) => {
+      const r = regressionOf(s);
+      if (!r || r.kind === "problem") return null;
+      if (r.kind === "awaiting") return { text: "Awaiting regression check", tone: "waiting" };
+      return { text: r.kind === "passed" ? "Regression passed" : "Regression skipped", tone: "quiet" };
+    };
+    const regressionStage = (s) => {
+      if (!regressionProblem(s)) return null;
+      const r = regressionOf(s);
+      const links = (r.links || []).map((l) => `${l.label}: ${l.url}`).join(" · ");
+      return { tone: "need", code: "regression_" + r.state, headline: r.headline, next: `${r.reason} ${links}`.trim() };
+    };
+
     function agentBucket(s) {
       const o = outcomeOf(s);
       const c = s.comments || {};
+      if (regressionProblem(s)) return "needs";
       if (o === "failed" || o === "ended") return "needs";
       if (chiefAskOf(s) || (factoryHolding(s) && quietOf(s) && blockedRouteOf(s) !== "chief")) return "needs";
       const rep = reportOf(s);
@@ -92,6 +108,8 @@
     const waitingOf = (s) => !!(s.factory && s.factory.enabled && s.factory.stage === "waiting" && s.comments && s.comments.hasPr && !isMerged(s));
     const STOP_NAMES = { build: "Builder", review: "Review", intent: "Intent", blast: "Tripwire", security: "Security" };
     const overrideStage = (s) => {
+      const regression = regressionStage(s);
+      if (regression) return regression;
       const ask = chiefAskOf(s);
       if (ask) return { tone: "need", headline: "Waiting for your answer in Chief", next: String(ask.text).slice(0, 260) };
       const real = s.comments && s.comments.stage;
@@ -204,7 +222,7 @@
       if (shown && shown.tone === "wait" && (reportOf(s) || waitingOf(s) || escalatedOf(s) || blockedSettled(s) || blockedWithChief(s))) return "review";
       return "";
     };
-    return { reportOf, botHeldReady, checksPassedOf, tagClass, blockedReason, blockedPr, outcomeOf, MERGE_LABELS, unqueuedOf, approvedOf, liveOf, waitingInQueueOf, partialOf, postedOf, noQueueOf, readyToQueue, isMerged, isReviewOnly, agentBucket, HOLD_STAGE, BUILD_HOLD_STAGE, READY_HOLD_STAGE, QUIET_HOLD_STAGE, quietOf, stackSuffix, holdStage, chiefAskOf, escalatedOf, waitingOf, STOP_NAMES, overrideStage, shownStage, shownLane, idleBlocked, blockedBase, blockedRouteOf, blockedOnYou, blockedWithChief, blockedSettled, factoryHolding, knownPrUrl, planOf, labelOnlyOf };
+    return { regressionOf, regressionProblem, regressionBadge, reportOf, botHeldReady, checksPassedOf, tagClass, blockedReason, blockedPr, outcomeOf, MERGE_LABELS, unqueuedOf, approvedOf, liveOf, waitingInQueueOf, partialOf, postedOf, noQueueOf, readyToQueue, isMerged, isReviewOnly, agentBucket, HOLD_STAGE, BUILD_HOLD_STAGE, READY_HOLD_STAGE, QUIET_HOLD_STAGE, quietOf, stackSuffix, holdStage, chiefAskOf, escalatedOf, waitingOf, STOP_NAMES, overrideStage, shownStage, shownLane, idleBlocked, blockedBase, blockedRouteOf, blockedOnYou, blockedWithChief, blockedSettled, factoryHolding, knownPrUrl, planOf, labelOnlyOf };
   }
 
   root.cycleStatus = create;

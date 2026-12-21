@@ -190,7 +190,7 @@
   const session = () => (state ? state.sessions.find((s) => s.id === selected) : null);
   const dotClass = (o) => ({ working: "work", waiting: "wait", done: "done", failed: "err", ended: "err", sleeping: "done", finished: "done" })[o] || "done";
 
-  const { tagClass, blockedReason, outcomeOf, MERGE_LABELS, approvedOf, postedOf, noQueueOf, readyToQueue, isMerged, isReviewOnly, agentBucket, quietOf, holdStage, overrideStage, shownStage, shownLane, idleBlocked, blockedOnYou, blockedWithChief, blockedSettled, factoryHolding, knownPrUrl, planOf, labelOnlyOf } = window.cycleStatus(() => state);
+  const { regressionOf, regressionProblem, regressionBadge, tagClass, blockedReason, outcomeOf, MERGE_LABELS, approvedOf, postedOf, noQueueOf, readyToQueue, isMerged, isReviewOnly, agentBucket, quietOf, holdStage, overrideStage, shownStage, shownLane, idleBlocked, blockedOnYou, blockedWithChief, blockedSettled, factoryHolding, knownPrUrl, planOf, labelOnlyOf } = window.cycleStatus(() => state);
 
   function strip(s) {
     const at = phaseIndex(s.phase);
@@ -415,6 +415,15 @@
     return blockedOnYou(s) ? `<div class="chip held" title="${esc(blockedReason(s))}">${esc(blockedReason(s))}</div>` : "";
   };
 
+  const regressionChip = (s) => {
+    const badge = regressionBadge(s);
+    if (badge) return `<div class="chip dim regression ${badge.tone}" data-test="regression-badge">${esc(badge.text)}</div>`;
+    if (!regressionProblem(s)) return "";
+    const r = regressionOf(s);
+    const links = (r.links || []).map((l) => `<a href="${esc(safeUrl(l.url))}" target="_blank" rel="noopener">${esc(l.label)}</a>`).join(" · ");
+    return `<div class="chip held regression" data-test="regression-problem">${esc(r.reason)}<br>${links}</div>`;
+  };
+
   function agentCard(s) {
     const o = outcomeOf(s);
     const label = (PHASES[phaseIndex(s.phase)] || [s.phase, s.phase === "starting" ? "starting" : s.phase])[1];
@@ -441,6 +450,7 @@
       ${blockedChip(s)}
       ${stackChip(s)}
       ${commentChip(s)}
+      ${regressionChip(s)}
       <button class="nuke" data-nuke="${esc(s.id)}" title="Tear this issue down: builder, PR, assignment, worktree">Nuke</button>
     </div>`;
   }
@@ -521,14 +531,14 @@
     err.textContent = message || state.error;
 
     const everyAgent = [...state.sessions];
-    const doneCount = everyAgent.filter((a) => a.finished).length;
+    const doneCount = everyAgent.filter((a) => a.finished && !regressionProblem(a)).length;
     document.querySelectorAll("#agentview button").forEach((b) => {
       b.classList.toggle("on", b.dataset.agentview === agentView);
       b.textContent = `${b.dataset.agentview === "open" ? "Open" : "Done"} ${b.dataset.agentview === "open" ? everyAgent.length - doneCount : doneCount}`;
     });
     const nukes = Object.values(state.nukes || {});
     const nukedIds = new Set(nukes.map((n) => n.id));
-    const agents = everyAgent.filter((a) => (agentView === "done") === !!a.finished && !nukedIds.has(a.id));
+    const agents = everyAgent.filter((a) => (agentView === "done") === !!(a.finished && !regressionProblem(a)) && !nukedIds.has(a.id));
     const groups = (state.groups || []).filter((g) => filter === "team" || g.isMine);
     const inGroup = new Set((state.groups || []).flatMap((g) => [g.id, ...g.children.map((c) => c.id)]));
     const issuesById = Object.fromEntries(state.issues.map((i) => [i.id, i]));
@@ -611,7 +621,7 @@
       const button = tab !== "comments" && s.comments.items.length ? `<button class="ghost" data-comments="${esc(s.id)}">Open comments</button>` : "";
       const holding = !override && factoryHolding(s);
       banner.className = `banner stage ${holding ? "factory" : stage.tone}`;
-      const lead = holding ? `<i class="spin"></i><b>${esc(holdStage(s).headline)}</b><span class="muted">${esc(factoryProgress(s))}</span>` : `${pulse}<b>${esc(stage.headline)}</b><span class="muted">${esc(stage.next)}</span>`;
+      const lead = holding ? `<i class="spin"></i><b>${esc(holdStage(s).headline)}</b><span class="muted">${esc(factoryProgress(s))}</span>` : `${pulse}<b>${esc(stage.headline)}</b><span class="muted">${rich(stage.next)}</span>`;
       banner.innerHTML = `<div class="stage-main">${lead}${button}</div><div class="stage-facts">${esc(facts)}</div>`;
       banner.hidden = false;
     } else if (blockedOnYou(s)) {

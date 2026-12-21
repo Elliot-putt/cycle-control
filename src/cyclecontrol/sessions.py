@@ -15,6 +15,7 @@ from dataclasses import asdict, dataclass, field
 from pathlib import Path
 
 from cyclecontrol import journal, locks, stackctl
+from cyclecontrol import regression as regression_module
 from cyclecontrol import report as report_module
 from cyclecontrol.activity import (
     TranscriptReader,
@@ -322,6 +323,7 @@ class Session:
     work_path: str = ""
     limit_nudged_at: float = 0.0
     report: dict = field(default_factory=dict)
+    regression: dict = field(default_factory=dict)
     finished: bool = False
     finished_at: float = 0.0
     nudged_at: float = 0.0
@@ -510,6 +512,7 @@ class Session:
             "worktree": str(self.worktree),
             "siblingWarning": self.sibling_warning,
             "report": self.report,
+            "regression": regression_module.summarise(self.regression),
         }
 
 
@@ -549,6 +552,7 @@ def flags_of(session: Session) -> dict:
         "builderSessionId": session.builder_session_id,
         "workPath": session.work_path,
         "report": session.report,
+        "regression": session.regression,
         "memoryKillHandled": session.memory_kill_handled,
         "memoryNudges": session.memory_nudges,
         "memoryNudgePhase": session.memory_nudge_phase,
@@ -976,6 +980,8 @@ class SessionManager:
         session.work_path = str(flags.get("workPath") or "")
         report = flags.get("report")
         session.report = dict(report) if isinstance(report, dict) else {}
+        regression = flags.get("regression")
+        session.regression = dict(regression) if isinstance(regression, dict) else {}
         session.finished_at = float(flags.get("finishedAt") or 0)
         session.memory_kill_handled = str(flags.get("memoryKillHandled") or "")
         session.memory_nudges = int(flags.get("memoryNudges") or 0)
@@ -1261,6 +1267,27 @@ class SessionManager:
         if cleared:
             self._persist()
         return cleared
+
+    def sweep_regression(
+        self,
+        merged_prs_of: Callable[[Session], list[tuple[str, int, str]]],
+        reader: regression_module.Reader,
+        announce: Callable[[str, str], None],
+        now: float | None = None,
+    ) -> list[str]:
+        """Read the post-merge regression check of each finished ticket's merged Partner Platform PRs."""
+        wanted = [
+            (s.issue.id, repo, number, base)
+            for s in self.all()
+            if s.finished
+            for repo, number, base in merged_prs_of(s)
+        ]
+        changed = regression_module.sweep(
+            lambda issue_id: self._sessions[issue_id].regression, wanted, reader, announce, now
+        )
+        if changed:
+            self._persist()
+        return changed
 
     def persist_stage(self, issue_id: str, stage: str) -> None:
         session = self._sessions.get(issue_id)
