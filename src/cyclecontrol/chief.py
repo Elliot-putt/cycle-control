@@ -73,6 +73,10 @@ def append_line(path: Path, item: dict[str, Any]) -> None:
         handle.write(json.dumps(item) + "\n")
 
 
+REMIND_SECONDS = 1800
+REMIND_CHECK_SECONDS = 60
+
+
 class ChiefOfStaff:
     def __init__(
         self,
@@ -87,6 +91,8 @@ class ChiefOfStaff:
         self._pty_factory = pty_factory
         self._notify = notifier or (lambda title, message: None)
         self._clock = clock
+        self._reminded: dict[str, float] = {}
+        self._reminder_checked = 0.0
         self._lock = threading.Lock()
         self.pty: Any = None
         self._delivered: set[str] = set()
@@ -223,10 +229,68 @@ class ChiefOfStaff:
                     f"{question.get('issue') or 'Factory'}: the chief of staff needs you",
                     one_line(str(question.get("text", "")), 160),
                 )
+                self._reminded[str(question.get("id"))] = self._clock()
                 acted.append(f"question {question.get('id')} for Elliot")
+        acted.extend(self._remind())
         if acted:
             self._save_offsets()
         return acted
+
+    def _remind(self) -> list[str]:
+        """Ask again about every question to Elliot still open after REMIND_SECONDS, and every REMIND_SECONDS after
+        that, so a popup missed at the desk or on a locked Mac does not leave a ticket waiting for good."""
+        now = self._clock()
+        if now - self._reminder_checked < REMIND_CHECK_SECONDS:
+            return []
+        self._reminder_checked = now
+        acted: list[str] = []
+        open_now = self.open_questions()
+        open_ids = {str(q.get("id")) for q in open_now}
+        for gone in set(self._reminded) - open_ids:
+            del self._reminded[gone]
+        for question in open_now:
+            key = str(question.get("id"))
+            last = self._reminded.setdefault(key, now)
+            if now - last < REMIND_SECONDS:
+                continue
+            self._reminded[key] = now
+            self._notify(
+                f"Still waiting on you: {question.get('issue') or 'Factory'}",
+                one_line(str(question.get("text", "")), 160),
+            )
+            acted.append(f"reminded Elliot about {key}")
+        return acted
+
+    def has_open_item(self, issue_id: str, worktree: str = "") -> bool:
+        """Whether the chief of staff has anything open on this ticket: an item it has not answered or closed, or a
+        question put to Elliot. Asks name the ticket in their text rather than in their issue field, so all three are
+        matched. Used to tell a ticket that is really with the chief from one a report only says is."""
+        key = issue_id.lower()
+        if any(str(q.get("issue", "")).lower() == key for q in self.open_questions()):
+            return True
+        settled: set[str] = set()
+        for item in self._all_lines(self.outbox):
+            settled.add(str(item.get("id")))
+        for item in self._all_lines(self.questions):
+            if item.get("type") == "answered":
+                settled.add(str(item.get("id")))
+        closed_routes = {
+            k for k, v in self._routes().items() if isinstance(v, dict) and v.get("closed")
+        }
+        for item in self._all_lines(self.inbox):
+            item_id = str(item.get("id"))
+            if item_id in settled or item_id in closed_routes:
+                continue
+            haystack = " ".join(
+                str(item.get(field, "")) for field in ("issue", "text", "worktree")
+            ).lower()
+            if key in haystack:
+                return True
+        return False
+
+    def _all_lines(self, path: Path) -> list[dict[str, Any]]:
+        lines, _ = read_lines(path, 0)
+        return lines
 
     def _replay_outstanding(self) -> list[str]:
         """A fresh chief session has seen nothing: give it every inbox item that is neither answered nor closed."""

@@ -219,7 +219,8 @@ def dismiss_rig(tmp_path, monkeypatch, code):
         KEY,
         {
             "open": True,
-            "approved": True,
+            "approved": False,
+            "approvers": ["rio"],
             "blocking": ["emc"],
             "unresolved": 0,
             "ci": "SUCCESS",

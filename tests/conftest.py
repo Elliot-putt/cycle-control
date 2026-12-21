@@ -21,6 +21,34 @@ def no_real_slack(monkeypatch):
 
 
 @pytest.fixture(autouse=True)
+def no_real_journal(monkeypatch, tmp_path):
+    """A journal a test builds must never be the real one under ~/.cycle-control."""
+    import time
+    from pathlib import Path
+
+    from cyclecontrol import journal
+
+    real = Path("~/.cycle-control").expanduser()
+    original = journal.Journal.__init__
+
+    def init(self, path, clock=time.time):
+        path = Path(path)
+        original(self, tmp_path / "journal.jsonl" if real in path.parents else path, clock)
+
+    monkeypatch.setattr(journal.Journal, "__init__", init)
+
+
+@pytest.fixture(autouse=True)
+def no_real_circleci(monkeypatch, tmp_path):
+    """A test must never find the real CircleCI token, in the environment or in ~/.claude/settings.json, and so never
+    read or re-run a real workflow."""
+    from cyclecontrol import circleci
+
+    monkeypatch.delenv("CIRCLECI_TOKEN", raising=False)
+    monkeypatch.setattr(circleci, "CLAUDE_SETTINGS", tmp_path / "no-claude-settings.json")
+
+
+@pytest.fixture(autouse=True)
 def no_real_docker(monkeypatch):
     """Sleeping or waking a builder must never reach the real Docker engine from a test."""
     from cyclecontrol import stackctl
@@ -62,4 +90,10 @@ def no_real_checkout_search(monkeypatch):
 
     from cyclecontrol import factory
 
-    monkeypatch.setattr(factory, "workpath", SimpleNamespace(locate=lambda *args, **kwargs: None))
+    monkeypatch.setattr(
+        factory,
+        "workpath",
+        SimpleNamespace(
+            locate=lambda *args, **kwargs: None, locate_by_ticket=lambda *args, **kwargs: None
+        ),
+    )

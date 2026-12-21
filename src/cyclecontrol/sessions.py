@@ -1243,6 +1243,14 @@ class SessionManager:
         for session in self.all():
             if not session.report:
                 continue
+            if session.report.get("kind") == report_module.REWORKING:
+                progress = session.progress()
+                if progress.phase == "human" and progress.phase_at > float(
+                    session.report.get("at") or 0
+                ):
+                    session.report = {}
+                    cleared.append(session.issue.id)
+                continue
             team = self._settings.team_for(session.issue.team)
             if report_module.settled(
                 session.report, team.github_repo if team else "", pr_state_of, now

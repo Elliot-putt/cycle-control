@@ -361,6 +361,24 @@ class CommentWatcher:
         numbers = [number, *self._store.stacked.get(session.issue.id, [])]
         return [(team, n, self.pr_key(team, n)) for n in numbers] + self._other_prs(session, team)
 
+    def own_pr_among(self, session: Session, refs: list[str]) -> str:
+        """The first of `refs` (#1234 or a pull request URL) that is one of this ticket's own PRs, or "". A ticket
+        does not wait on its own PR: that PR goes through the factory's checks and then to Elliot."""
+        known = self._known_prs(session)
+        team = self._team_of(session)
+        keys = {key for _team, _number, key in known}
+        for ref in refs:
+            found = re.match(r"^https://github\.com/([\w.-]+/[\w.-]+)/pull/(\d+)$", ref)
+            if found:
+                key = f"{found.group(1)}#{found.group(2)}"
+            elif ref.startswith("#") and team is not None:
+                key = f"{team.github_repo}{ref}"
+            else:
+                continue
+            if key in keys:
+                return ref
+        return ""
+
     def owner_elsewhere(self, session: Session, key: str) -> str:
         """The other live builder whose own PR this is, or "". A stack's base PR belongs to the builder that opened
         it: it answers that PR's review, and the builder stacked on top must neither be sent it nor ask you about it."""
@@ -433,7 +451,7 @@ class CommentWatcher:
             or mergeability_pending(state)
             else (
                 DISMISS_POLL_SECONDS
-                if state.get("approved") and state.get("blocking")
+                if state.get("approvers") and state.get("blocking")
                 else self._base_seconds(key)
             )
         )
@@ -889,6 +907,14 @@ class CommentWatcher:
             return "", 0.0
         return self._last_say(session)
 
+    def _stall_say(self, session: Session) -> tuple[str, bool]:
+        """What a stalled builder said last and whether it has a PR: one that went quiet with no PR of its own, or
+        one with a PR that stopped before handing over. Empty when it is neither."""
+        say = self._idle_say(session)[0]
+        if say:
+            return say, False
+        return self._quiet_say(session), True
+
     def _quiet_say(self, session: Session) -> str:
         """What a builder with a PR said last when it has stopped mid-task: asleep or waiting, not handed over and not
         waiting on CI. The card shows it, so a stopped builder is never just "waiting for the builder"."""
@@ -939,7 +965,7 @@ class CommentWatcher:
             item_key = f"blocked:{hashlib.sha1(note.encode()).hexdigest()[:8]}"
             pr = "blocked"
         else:
-            say, _ = self._idle_say(session)
+            say, _ = self._stall_say(session)
             if not say:
                 return ""
             item_key = self._idle_key(say)
@@ -1160,16 +1186,16 @@ class CommentWatcher:
         return result.stdout.strip() if result.returncode == 0 else ""
 
     def _route_idle(self) -> None:
-        """A builder that has gone quiet with no PR of its own, mid-task and not marked blocked, usually stopped
-        to ask a question in plain chat. The chief of staff gets its last message: it answers from the rules,
-        takes it to Elliot, or tells the builder to carry on."""
+        """A builder that has gone quiet mid-task and not marked blocked, with no PR of its own or with a PR it has
+        not handed over, usually stopped to ask a question in plain chat or just stopped. The chief of staff gets its
+        last message: it answers from the rules, takes it to Elliot, or tells the builder to carry on."""
         if self.chief is None or not self._settings.factory:
             return
         open_routes = self.chief.open_comment_routes()
         for session in list(self._sessions.all()):
             if session.stopped or session.finished:
                 continue
-            say, _moved = self._idle_say(session)
+            say, has_pr = self._stall_say(session)
             item_key = self._idle_key(say) if say else ""
             for qid, route in open_routes.items():
                 if (
@@ -1181,9 +1207,14 @@ class CommentWatcher:
             if not say:
                 continue
             phase = session.progress().phase
+            where = (
+                "with a PR open that it has not handed over"
+                if has_pr
+                else "with no PR of its own, and has not marked itself blocked"
+            )
             text = (
-                f"[idle {item_key}] {session.issue.id} has gone quiet in phase {phase or 'unknown'} with no PR "
-                f"of its own, and has not marked itself blocked. Its last message:\n\n{_trim(say, 1500)}\n\n"
+                f"[idle {item_key}] {session.issue.id} has gone quiet in phase {phase or 'unknown'} {where}. "
+                f"Its last message:\n\n{_trim(say, 1500)}\n\n"
                 f"If it is waiting on a decision, settle it from decisions.md and rules.md with answer.sh (the "
                 f"answer wakes the builder), or take it to Elliot with elliot.sh and your recommendation. If it "
                 f'only stopped, answer.sh "carry on" to wake it.'
@@ -1677,7 +1708,7 @@ class CommentWatcher:
             state = self._store.state_of(key) or {}
             if not (
                 state.get("open")
-                and state.get("approved")
+                and state.get("approvers")
                 and state.get("blocking")
                 and state.get("unresolved", 1) == 0
                 and state.get("ci") == "SUCCESS"
@@ -1723,7 +1754,7 @@ class CommentWatcher:
             state = self._store.state_of(key) or {}
             if not (
                 state.get("open")
-                and state.get("approved")
+                and state.get("approvers")
                 and state.get("blocking")
                 and state.get("unresolved", 1) == 0
                 and state.get("ci") == "SUCCESS"
@@ -1832,12 +1863,23 @@ class CommentWatcher:
         items = self._store.pending_items(key)
         return bool(items) and all(is_bot_login(i.author) for i in items)
 
+    def _has_new_bot(self, key: str) -> bool:
+        """A bot with pending feedback that has never been handed to the builder on this PR. The round cap stops a
+        bot that keeps coming back, not one whose first findings nobody has read."""
+        state = self._store.pr(key)
+        heard = {
+            str(item.get("author")) for item in state["items"].values() if item.get("delivered_at")
+        }
+        return any(i.author not in heard for i in self._store.pending_items(key))
+
     def _rounds_exhausted(self, session: Session, key: str, number: int) -> bool:
         """After MAX_REVIEW_ROUNDS hand-offs on one PR with only bot feedback still coming, stop and bring in a human.
         A person's comment is never held back by the cap: it is why the builder is there."""
         if int(self._store.notified(f"rounds:{key}") or 0) < MAX_REVIEW_ROUNDS:
             return False
         if not self._bots_only(key):
+            return False
+        if self._has_new_bot(key):
             return False
         flag = f"rounds-told:{key}"
         if not self._store.notified(flag):
@@ -2069,16 +2111,9 @@ class CommentWatcher:
         rounds_paused = any(
             int(self._store.notified(f"rounds:{k}") or 0) >= MAX_REVIEW_ROUNDS
             and self._bots_only(k)
+            and not self._has_new_bot(k)
             for _, _, k in known
         )
-        stage = view.get("stage")
-        if rounds_paused and stage and view.get("waiting"):
-            view["stage"] = {
-                **stage,
-                "tone": "wait",
-                "headline": f"{view['waiting']} bot comment{'s' if view['waiting'] != 1 else ''} held, not sent to the builder",
-                "next": "Three rounds of bot feedback have been sent already. Open Comments to send it on or dismiss it.",
-            }
         gave_up = any(bool(self._store.notified(f"unacted-told:{k}")) for _, _, k in known)
         stage = view.get("stage")
         if gave_up and stage and view.get("waiting") and stage.get("tone") == "work":

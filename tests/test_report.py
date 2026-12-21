@@ -173,3 +173,92 @@ def test_sweep_clears_a_report_once_its_prs_have_merged():
         assert app.sessions.get(mine.id).report
         assert app.sessions.sweep_reports(lambda url: "MERGED", 2000.0) == [mine.id]
         assert app.sessions.get(mine.id).report == {}
+
+
+def test_the_open_route_hands_web_links_to_the_browser_and_refuses_anything_else(
+    tmp_path, monkeypatch
+):
+    from cyclecontrol import server
+
+    opened = []
+    monkeypatch.setattr(server, "open_in_browser", opened.append)
+    app, _mine = started(tmp_path)
+
+    async def go():
+        async with TestClient(TestServer(app.build())) as client:
+            good = await client.post("/api/open", json={"url": "https://github.com/o/r/pull/1"})
+            file = await client.post("/api/open", json={"url": "file:///etc/passwd"})
+            junk = await client.post("/api/open", json={"url": "https://x y"})
+            none = await client.post("/api/open", data="nope")
+            return good.status, file.status, junk.status, none.status
+
+    assert asyncio.run(go()) == (200, 400, 400, 400)
+    assert opened == ["https://github.com/o/r/pull/1"]
+
+
+def test_a_reworking_report_needs_no_reference_and_defaults_to_nobody():
+    stored = report.normalise({"kind": "reworking", "reason": "Elliot asked for a policy"})
+    assert (stored["kind"], stored["waitingOn"], stored["owner"]) == ("reworking", [], "nobody")
+    with pytest.raises(report.ReportError):
+        report.normalise({"kind": "reworking"})
+
+
+def test_a_reworking_report_clears_when_the_builder_hands_over_again(tmp_path):
+    import tempfile
+    from pathlib import Path
+
+    with tempfile.TemporaryDirectory() as folder:
+        app, mine = started(Path(folder))
+
+        async def go():
+            async with TestClient(TestServer(app.build())) as client:
+                await client.post("/api/factory/start", json={"issueId": mine.id})
+                await client.post(
+                    f"/api/sessions/{mine.id}/report",
+                    json={"kind": "reworking", "reason": "policy rework"},
+                )
+
+        asyncio.run(go())
+        session = app.sessions.get(mine.id)
+        stamp = session.report["at"]
+        session.progress = lambda: type("P", (), {"phase": "human", "phase_at": stamp - 5})()
+        assert app.sessions.sweep_reports(lambda url: "OPEN", stamp + 1) == []
+        session.progress = lambda: type("P", (), {"phase": "execute", "phase_at": stamp + 5})()
+        assert app.sessions.sweep_reports(lambda url: "OPEN", stamp + 1) == []
+        session.progress = lambda: type("P", (), {"phase": "human", "phase_at": stamp + 5})()
+        assert app.sessions.sweep_reports(lambda url: "OPEN", stamp + 1) == [mine.id]
+        assert session.report == {}
+
+
+def test_a_web_page_cannot_drive_the_app(tmp_path, monkeypatch):
+    from cyclecontrol import server
+
+    monkeypatch.setattr(server, "open_in_browser", lambda url: None)
+    app, _mine = started(tmp_path)
+
+    async def go():
+        async with TestClient(TestServer(app.build())) as client:
+            ours = client.make_url("/").origin()
+            body = '{"url": "https://github.com/o/r"}'
+            same = await client.post("/api/open", data=body, headers={"Origin": str(ours)})
+            plain = await client.post("/api/open", data=body)
+            foreign = await client.post(
+                "/api/open", data=body, headers={"Origin": "https://evil.example"}
+            )
+            rebound = await client.post(
+                "/api/open", data=body, headers={"Host": "evil.example:8770"}
+            )
+            site = await client.post(
+                "/api/open", data=body, headers={"Sec-Fetch-Site": "cross-site"}
+            )
+            read = await client.get("/api/state", headers={"Host": "evil.example"})
+            return (
+                same.status,
+                plain.status,
+                foreign.status,
+                rebound.status,
+                site.status,
+                read.status,
+            )
+
+    assert asyncio.run(go()) == (200, 200, 403, 403, 403, 403)

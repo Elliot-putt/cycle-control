@@ -15,6 +15,7 @@ from typing import Any
 logger = logging.getLogger(__name__)
 
 MARKER = "<!-- spp-builder -->"
+REVIEW_BOTS = {"claude", "claude[bot]"}
 OTHER_BOTS = {
     "github-actions",
     "dependabot",
@@ -106,6 +107,11 @@ def is_coderabbit(login: str) -> bool:
     return "coderabbit" in login.lower()
 
 
+def is_review_bot(login: str) -> bool:
+    """The Claude GitHub app, which reviews Street PRs inline. Its threads are real findings for the builder."""
+    return login.lower() in REVIEW_BOTS
+
+
 def is_other_bot(login: str) -> bool:
     low = login.lower()
     return (low.endswith("[bot]") and not is_coderabbit(low)) or low in OTHER_BOTS
@@ -113,7 +119,7 @@ def is_other_bot(login: str) -> bool:
 
 def is_bot_login(login: str) -> bool:
     """CodeRabbit, Codecov and the like: feedback no person wrote."""
-    return is_coderabbit(login) or is_other_bot(login)
+    return is_coderabbit(login) or is_review_bot(login) or is_other_bot(login)
 
 
 @dataclass(frozen=True)
@@ -403,10 +409,11 @@ def _login(node: dict[str, Any]) -> str:
     return (node.get("author") or {}).get("login", "")
 
 
-def _skip_bot(node: dict[str, Any]) -> bool:
-    """A bot other than CodeRabbit: GitHub's own Bot type, or a known name."""
+def _skip_bot(node: dict[str, Any], thread: bool = False) -> bool:
+    """A bot other than CodeRabbit: GitHub's own Bot type, or a known name. The Claude review app is let through
+    for its inline threads only: its summary comments and review bodies repeat what the threads say."""
     login = _login(node)
-    if is_coderabbit(login):
+    if is_coderabbit(login) or (thread and is_review_bot(login)):
         return False
     return (node.get("author") or {}).get("__typename") == "Bot" or is_other_bot(login)
 
@@ -479,7 +486,7 @@ def parse_pr(pr: dict[str, Any]) -> tuple[PrFacts, list[ReviewItem]]:
             continue
         last = comments[-1]
         login = _login(last)
-        if _skip_bot(last):
+        if _skip_bot(last, thread=True):
             continue
         if (
             len(comments) > 1
@@ -644,7 +651,13 @@ def feedback_text(
         who = (
             "Elliot (an instruction)"
             if item.is_owner
-            else ("CodeRabbit" if item.is_coderabbit else "reviewer")
+            else (
+                "CodeRabbit"
+                if item.is_coderabbit
+                else "the Claude review bot"
+                if is_review_bot(item.author)
+                else "reviewer"
+            )
         )
         where = f" {item.path}:{item.line}" if item.path else ""
         if item.kind in ("ci", "conflict"):
@@ -1148,6 +1161,7 @@ def comments_view(
             "needsYou": 0,
             "withChief": 0,
             "waiting": 0,
+            "waitingHuman": 0,
             "heldSince": 0,
             "items": [],
             "lane": "",
@@ -1236,7 +1250,11 @@ def comments_view(
         "stage": review_stage(
             state,
             needs_you,
-            sum(1 for r in relevant if r["state"] in ("queued", "delivered")),
+            sum(
+                1
+                for r in relevant
+                if r["state"] in ("queued", "delivered") and not is_bot_login(r["author"])
+            ),
             requeue,
             with_chief,
         ),
@@ -1258,6 +1276,11 @@ def comments_view(
             and time.time() - r["deliveredAt"] > ACK_SECONDS
         ),
         "waiting": sum(1 for r in relevant if r["state"] in ("queued", "delivered")),
+        "waitingHuman": sum(
+            1
+            for r in relevant
+            if r["state"] in ("queued", "delivered") and not is_bot_login(r["author"])
+        ),
         "heldSince": min(
             (r["foundAt"] for r in relevant if r["state"] == "queued" and r["foundAt"]), default=0
         ),

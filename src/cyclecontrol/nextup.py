@@ -1,6 +1,6 @@
 """Next up: the product manager agent ranks the tickets Elliot should start next.
 
-Code decides what is allowed to be picked (unstarted, not blocked, not already running, not someone else's) and the
+Code decides what is allowed to be picked (unstarted or in the Umbrella In Progress column, not blocked, not already running, not someone else's) and the
 agent only ranks what is left and says why, so a pick can never be a ticket that cannot start.
 """
 
@@ -51,6 +51,12 @@ class Pool:
     candidates: tuple[Issue, ...]
     held: tuple[tuple[str, str], ...]
     context: dict
+
+
+def startable_status(issue: Issue) -> bool:
+    """Unstarted or backlog, or sitting in the Umbrella In Progress column: a ticket moved there under a running
+    umbrella still has to be picked up."""
+    return issue.status_type in STARTABLE_TYPES or issue.in_umbrella_column
 
 
 def source_of(issue: Issue, debt_label: str) -> str:
@@ -149,7 +155,7 @@ def build_pool(
         if (
             issue.id in active_ids
             or issue.has_children
-            or issue.status_type not in STARTABLE_TYPES
+            or not startable_status(issue)
             or (issue.assignee and not issue.is_mine)
             or not startable_team(issue)
         ):

@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import re
 from collections.abc import Sequence
+from datetime import datetime
 from pathlib import Path
 from typing import Any
 
@@ -55,6 +56,13 @@ def _load(path: Path) -> dict[str, Any] | None:
     return data if isinstance(data, dict) else None
 
 
+def _epoch(value: Any) -> float:
+    try:
+        return datetime.fromisoformat(str(value)).timestamp()
+    except ValueError:
+        return 0.0
+
+
 def _strings(value: Any) -> list[str]:
     return [str(v) for v in value] if isinstance(value, list) else []
 
@@ -88,6 +96,7 @@ def read_progress(where: Path | Sequence[Path]) -> Progress:
         if review is None
         else ("PASS" if review.get("verdict") == "PASS" else "CHANGES"),
         pr_url=" ".join(PR_LINK.findall(note)),
+        phase_at=_epoch(phase.get("at", "")),
         gate_blocks=_strings((gates or {}).get("blocks")),
         gate_warns=_strings((gates or {}).get("warns")),
         review_findings=_strings((review or {}).get("findings")),

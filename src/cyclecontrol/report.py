@@ -14,7 +14,8 @@ from typing import Any
 WAITING_ON_PR = "waiting_on_pr"
 WAITING_ON_TICKET = "waiting_on_ticket"
 NEEDS_DECISION = "needs_decision"
-KINDS = (WAITING_ON_PR, WAITING_ON_TICKET, NEEDS_DECISION)
+REWORKING = "reworking"
+KINDS = (WAITING_ON_PR, WAITING_ON_TICKET, NEEDS_DECISION, REWORKING)
 OWNERS = ("elliot", "chief", "nobody")
 REASON_CHARS = 300
 CHECK_SECONDS = 120
@@ -63,7 +64,7 @@ def normalise(body: dict[str, Any], now: float | None = None) -> dict[str, Any]:
         waiting = [_ticket_ref(r) for r in refs]
     else:
         waiting = []
-    if kind != NEEDS_DECISION and not waiting:
+    if kind in (WAITING_ON_PR, WAITING_ON_TICKET) and not waiting:
         raise ReportError("waitingOn needs at least one reference")
     owner = str(body.get("owner", "")).strip().lower() or (
         "elliot" if kind == NEEDS_DECISION else "nobody"

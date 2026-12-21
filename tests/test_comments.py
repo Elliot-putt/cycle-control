@@ -10,6 +10,7 @@ from cyclecontrol.comments import (
     ReviewItem,
     comments_view,
     feedback_text,
+    is_bot_login,
     merged_store_pr,
     parse_pr,
     read_actions,
@@ -221,6 +222,22 @@ def test_read_actions_keeps_the_last_record_per_item(tmp_path):
     )
     assert read_actions(tmp_path)["t:1"]["action"] == "fixed"
     assert read_actions(tmp_path / "missing") == {}
+
+
+def test_the_view_counts_waiting_comments_from_people_apart_from_bots(tmp_path):
+    store = CommentStore(tmp_path / "c.json")
+    items = parse_pr(
+        pr(
+            threads=[
+                thread("T1", [c(1, "sam", "Rename this")]),
+                thread("T2", [c(2, "coderabbitai", "Use a constant")]),
+                thread("T3", [c(3, "claude", "Certificates disappear")]),
+            ]
+        )
+    )[1]
+    store.record("k", items)
+    view = comments_view(store.peek("k"), {})
+    assert (view["waiting"], view["waitingHuman"]) == (3, 1)
 
 
 def test_lane_counts_and_your_decisions_override_the_builders_record(tmp_path):
@@ -461,6 +478,21 @@ def test_bots_without_a_bot_suffix_are_recognised_by_their_github_type():
     assert keys(items) == ["c:43"]
     _, threads = parse_pr(pr(threads=[thread("T9", [codecov]), thread("T10", [rabbit])]))
     assert keys(threads) == ["t:42"]
+
+
+def test_the_claude_review_bots_inline_threads_are_feedback_but_its_summaries_are_not():
+    inline = {
+        "databaseId": 50,
+        "author": {"login": "claude", "__typename": "Bot"},
+        "body": "Certificates disappear when the switch runs",
+        "url": "u",
+        "createdAt": "",
+    }
+    summary = {**inline, "databaseId": 51, "body": "Review summary"}
+    _, threads = parse_pr(pr(threads=[thread("T1", [inline])], comments=[summary]))
+    assert keys(threads) == ["t:50"]
+    assert threads[0].author == "claude"
+    assert not is_bot_login("sam") and is_bot_login("claude")
 
 
 def test_posting_a_reply_marks_the_item_and_the_new_comment_seen_so_it_never_returns(
@@ -1777,16 +1809,36 @@ def test_bot_feedback_stops_after_three_rounds_and_tells_you_once(rig):
     notes = []
     watcher._notify = lambda title, message: notes.append(title)
     watcher.poll()
-    fake.raw = pr(threads=[thread("T1", [c(1, "coderabbitai", "Rename this")])])
+    fake.raw = pr(threads=[thread("T0", [c(2, "coderabbitai", "Earlier point")])])
+    watcher.poll()
+    session.pty.last_output = 0.0
+    assert watcher.tick() == ["ABC-12"]
+    sent_before = len(session.pty.sent)
+    fake.raw = pr(
+        threads=[
+            thread("T0", [c(2, "coderabbitai", "Earlier point")]),
+            thread("T1", [c(1, "coderabbitai", "Rename this")]),
+        ]
+    )
     watcher.poll()
     session.pty.last_output = 0.0
     watcher._store.set_notified("rounds:o/abc#7", 3)
-    assert watcher.tick() == [] and session.pty.sent == []
+    assert watcher.tick() == [] and len(session.pty.sent) == sent_before
     assert watcher.tick() == []
     assert [n for n in notes if "3 review rounds" in n] == [
         "ABC-12 needs you: 3 review rounds and still not clean"
     ]
     assert watcher.view(session)["roundsPaused"] is True
+
+
+def test_a_bot_whose_findings_were_never_sent_is_not_held_by_the_round_cap(rig):
+    watcher, _, session, fake, _clock, _ = rig
+    watcher.poll()
+    fake.raw = pr(threads=[thread("T1", [c(1, "claude", "Certificates disappear")])])
+    watcher.poll()
+    session.pty.last_output = 0.0
+    watcher._store.set_notified("rounds:o/abc#7", 3)
+    assert watcher.tick() == ["ABC-12"] and session.pty.sent
 
 
 def test_a_person_s_comment_is_never_held_back_by_the_round_cap(rig):

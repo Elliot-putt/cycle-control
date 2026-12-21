@@ -1,3 +1,4 @@
+from cyclecontrol import circleci
 from cyclecontrol.circleci import Failure, workflow_id
 
 
@@ -26,3 +27,23 @@ def test_a_failing_test_is_not_infrastructure():
         "FAIL src/a.test.ts\n  expected 1 to be 2\nExited with code exit status 1",
     )
     assert not failure.infra and failure.line == "expected 1 to be 2"
+
+
+def test_the_token_comes_from_the_environment_then_the_global_claude_settings(
+    tmp_path, monkeypatch
+):
+    settings = tmp_path / "settings.json"
+    settings.write_text('{"env": {"CIRCLECI_TOKEN": "from-settings", "OTHER": "x"}}')
+    assert circleci.find_token(settings) == "from-settings"
+    monkeypatch.setenv("CIRCLECI_TOKEN", "from-env")
+    assert circleci.find_token(settings) == "from-env"
+    monkeypatch.delenv("CIRCLECI_TOKEN")
+    assert circleci.find_token(tmp_path / "missing.json") == ""
+    settings.write_text("not json")
+    assert circleci.find_token(settings) == ""
+    settings.write_text('{"env": {"CIRCLECI_TOKEN": 5}}')
+    assert circleci.find_token(settings) == ""
+
+
+def test_a_test_never_finds_the_real_token():
+    assert circleci.CircleCI().enabled is False

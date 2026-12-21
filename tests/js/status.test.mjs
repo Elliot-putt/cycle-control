@@ -103,6 +103,17 @@ test("a quiet builder before hand-over needs you", () => {
   assert.equal(status().agentBucket(s), "needs");
 });
 
+test("a quiet builder the chief is on is not yet your problem", () => {
+  const s = session({
+    outcome: "waiting",
+    comments: { hasPr: true, quietSay: "PR 30 is current", blockedRoute: "chief" },
+    factory: { enabled: true, stage: "build", awaitingFix: false, queued: false },
+  });
+  const st = status();
+  assert.notEqual(st.agentBucket(s), "needs");
+  assert.equal(st.shownStage(s).headline, "With the chief: builder stopped");
+});
+
 test("a ticket with the chief is parked and says which decision", () => {
   const s = session({
     factory: { enabled: true, stage: "escalated", stoppedOn: "blast", reason: "twice blocking" },
@@ -287,4 +298,119 @@ test("a report never hides review comments that need you", () => {
 test("a ticket with no report still falls back to what it did before", () => {
   const s = session({ outcome: "waiting", note: "needs you: SLM-1 blocked by open PR #77", comments: { ...noPr, blockedRoute: "settled" } });
   assert.equal(status().shownStage(s).headline, "Waiting on #77 to merge");
+});
+
+const livePr = (n, extra = {}) => ({ url: `https://github.com/o/r/pull/${n}`, open: true, merged: false, owner: "", draft: false, ci: "SUCCESS", approved: false, labels: [], ...extra });
+
+test("only held bot comments with green CI do not stop a PR being ready for review", () => {
+  const s = session({
+    outcome: "waiting",
+    prUrl: "https://github.com/o/r/pull/1",
+    comments: { hasPr: true, roundsPaused: true, waiting: 1, needsYou: 0, prs: [livePr(1), livePr(2)], stage: { tone: "wait", headline: "1 bot comment held, not sent to the builder" }, status: { open: true, ci: "SUCCESS", labels: [] } },
+  });
+  const st = status();
+  assert.equal(st.agentBucket(s), "review");
+  assert.equal(st.shownStage(s).headline, "Ready for your approval");
+  assert.match(st.shownStage(s).next, /1 bot comment is held/);
+});
+
+test("held bot comments with CI still red are not a reason to ask you: the builder is on the CI", () => {
+  const s = session({
+    outcome: "waiting",
+    prUrl: "https://github.com/o/r/pull/1",
+    comments: { hasPr: true, roundsPaused: true, waiting: 1, needsYou: 0, prs: [livePr(1, { ci: "FAILURE" })], stage: { tone: "wait", headline: "held" }, status: { open: true, ci: "FAILURE", labels: [] } },
+  });
+  assert.equal(status().agentBucket(s), "working");
+});
+
+test("held bot comments never hide a human review comment that needs you", () => {
+  const s = session({
+    outcome: "waiting",
+    prUrl: "https://github.com/o/r/pull/1",
+    comments: { hasPr: true, roundsPaused: true, waiting: 1, needsYou: 1, prs: [livePr(1)], status: { open: true, ci: "SUCCESS", labels: [] } },
+  });
+  assert.equal(status().agentBucket(s), "needs");
+});
+
+test("bot comments the builder is picking up do not stop a PR being ready to approve", () => {
+  const s = session({
+    outcome: "working",
+    comments: { waiting: 3, waitingHuman: 0, prs: [livePr(1)], stage: { tone: "work", headline: "Builder is working through 3 review comments" } },
+  });
+  const st = status();
+  assert.equal(st.agentBucket(s), "review");
+  assert.equal(st.shownStage(s).headline, "Ready for your approval");
+  assert.match(st.shownStage(s).next, /3 bot comments are open/);
+  assert.equal(st.planOf(s).mode, "both");
+});
+
+test("a person's comment waiting for the builder still means the ticket is working", () => {
+  const s = session({
+    outcome: "working",
+    comments: { waiting: 2, waitingHuman: 1, prs: [livePr(1)], stage: { tone: "work", headline: "Builder is working through 2 review comments" } },
+  });
+  assert.equal(status().agentBucket(s), "working");
+});
+
+test("bot comments do not make the factory's own checks look finished", () => {
+  const s = session({
+    outcome: "working",
+    comments: { waiting: 2, waitingHuman: 0, prs: [livePr(1)] },
+    factory: { enabled: true, stage: "review", awaitingFix: false, queued: false },
+  });
+  assert.equal(status().agentBucket(s), "working");
+});
+
+const factoryDone = { enabled: true, stage: "human", awaitingFix: false, queued: false, prs: { done: 1, total: 1 } };
+
+test("a ticket back in work after its checks passed says why, so it is not mistaken for a new build", () => {
+  const s = session({
+    outcome: "working",
+    factory: factoryDone,
+    comments: { waiting: 2, waitingHuman: 0, prs: [livePr(1, { ci: "PENDING" })], status: { open: true, ci: "PENDING", labels: [] }, stage: { tone: "work", headline: "CI is running", next: "Waiting for the checks to finish." } },
+  });
+  const st = status();
+  assert.equal(st.agentBucket(s), "working");
+  const stage = st.shownStage(s);
+  assert.equal(stage.headline, "Checks passed earlier · CI is running");
+  assert.match(stage.next, /already passed/);
+  assert.match(stage.next, /2 bot comments are also being fixed/);
+  assert.match(stage.next, /You can approve now/);
+});
+
+test("the after-checks wording is for finished tickets only, never for one still being built or checked", () => {
+  const building = session({
+    outcome: "working",
+    factory: { enabled: true, stage: "review", prs: { done: 0, total: 1 } },
+    comments: { waiting: 0, stage: { tone: "work", headline: "CI is running", next: "" } },
+  });
+  assert.doesNotMatch(status().shownStage(building).headline, /Checks passed/);
+  const plain = session({ outcome: "working", comments: { waiting: 0, stage: { tone: "work", headline: "CI is running", next: "" } } });
+  assert.equal(status().shownStage(plain).headline, "CI is running");
+});
+
+test("a chief-owned decision the chief has nothing open on is not shown as with the chief", () => {
+  const s = session({
+    outcome: "sleeping",
+    report: { kind: "needs_decision", owner: "chief", reason: "size exception keyed to the wrong worktree", by: "builder", chiefOpen: false },
+    comments: noPr,
+  });
+  const st = status();
+  assert.equal(st.agentBucket(s), "needs");
+  assert.equal(st.shownStage(s).headline, "A decision nobody is on");
+  const held = session({ report: { kind: "needs_decision", owner: "chief", reason: "x", by: "builder", chiefOpen: true }, comments: noPr });
+  assert.equal(st.shownStage(held).headline, "With the chief: decision");
+  assert.equal(st.agentBucket(held), "parked");
+});
+
+test("a builder the chief says is reworking is working, not with the chief", () => {
+  const s = session({
+    outcome: "working",
+    report: { kind: "reworking", owner: "nobody", reason: "Elliot asked for a Laravel policy instead of abort in the controller", by: "chief-of-staff" },
+    comments: noPr,
+  });
+  const st = status();
+  assert.equal(st.agentBucket(s), "working");
+  assert.equal(st.shownStage(s).headline, "Builder reworking");
+  assert.match(st.shownStage(s).next, /Laravel policy/);
 });

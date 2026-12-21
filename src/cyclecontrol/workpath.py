@@ -84,3 +84,25 @@ def locate(
             if sha and (sha.startswith(head) or head.startswith(sha)):
                 return path
     return None
+
+
+def locate_by_ticket(
+    run: Callable[..., Any], parents: list[Path], issue_id: str, own: Path
+) -> Path | None:
+    """The worktree on a branch named for the ticket, for a builder that has no PR yet to find its checkout by. Every
+    main checkout under the parent folders is searched, since the repo is not known before a PR exists."""
+    needle = issue_id.lower()
+    if not needle:
+        return None
+    for parent in dict.fromkeys(parents):
+        try:
+            children = sorted(parent.iterdir())
+        except OSError:
+            continue
+        for child in children:
+            if not (child / ".git").is_dir():
+                continue
+            for path, _, branch in worktrees_of(run, child):
+                if path != child and path != own and needle in branch.lower().split("/")[-1]:
+                    return path
+    return None

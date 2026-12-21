@@ -9,7 +9,8 @@ def test_the_builder_is_told_once_to_dismiss_a_stale_request_for_changes():
     sent, flags = [], set()
     state = {
         "open": True,
-        "approved": True,
+        "approved": False,
+        "approvers": ["rio"],
         "blocking": ["emc"],
         "unresolved": 0,
         "ci": "SUCCESS",

@@ -233,6 +233,10 @@
   const STAGE_NAMES = { build: "Build", review: "Review", intent: "Intent", blast: "Blast radius", security: "Security", human: "Waiting for you", escalated: "Stopped", waiting: "Waiting on PR" };
   const homeDrafts = {};
   let homeJson = "";
+  const openLink = (url) => { fetch("/api/open", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ url }) }).catch(() => {}); };
+  const terminalLinks = (xterm) => {
+    if (window.WebLinksAddon) xterm.loadAddon(new window.WebLinksAddon.WebLinksAddon((e, url) => openLink(url)));
+  };
   const homeTerm = { xterm: null, fit: null, ws: null };
 
   function homeVisible() { return !!state && !session() && $("overview").hidden; }
@@ -289,9 +293,11 @@
       cursorBlink: true, fontSize: 12,
       fontFamily: '"JetBrains Mono", Menlo, monospace',
       theme: { background: "#04070c", foreground: "#d9f3ff", cursor: "#3fd4ff", selectionBackground: "#3fd4ff44" },
+      linkHandler: { activate: (e, url) => openLink(url) },
     });
     homeTerm.fit = new window.FitAddon.FitAddon();
     homeTerm.xterm.loadAddon(homeTerm.fit);
+    terminalLinks(homeTerm.xterm);
     homeTerm.xterm.open($("home-term"));
     const send = (msg) => homeTerm.ws && homeTerm.ws.readyState === 1 && homeTerm.ws.send(JSON.stringify(msg));
     const proto = location.protocol === "https:" ? "wss" : "ws";
@@ -351,6 +357,9 @@
 
   const needsText = (c) => (c.withChief && c.withChief === c.needsYou ? `${c.needsYou} with the chief` : c.withChief ? `${c.needsYou} need${c.needsYou === 1 ? "s" : ""} you (${c.withChief} with the chief)` : `${c.needsYou} need${c.needsYou === 1 ? "s" : ""} you`);
 
+  const pickupWho = (c) => (c.authors || []).map((a) => (/coderabbit/i.test(a) ? "CodeRabbit" : /^claude/i.test(a) ? "Claude" : "@" + a)).join(", ");
+  const pickupTitle = (s) => (agentBucket(s) === "review" ? "It is still ready for your review: the builder is fixing these in the background and pushing new commits. Come back when the spinner has gone." : "The builder is fixing these and pushing new commits.");
+
   function commentChip(s) {
     const c = s.comments;
     if (!c) return "";
@@ -360,14 +369,14 @@
       ? held
         ? `<div class="chip dim" data-comments="${esc(s.id)}" title="The builder is mid-work; the feedback goes in when it pauses">${c.waiting} review comment${c.waiting === 1 ? "" : "s"} held ${esc(ago(c.heldSince))} · builder busy</div>`
         : c.roundsPaused
-          ? `<div class="chip held" data-comments="${esc(s.id)}" title="Only bot comments are left and they keep coming back. Tell the builder to carry on, or dismiss them.">${c.waiting} bot comment${c.waiting === 1 ? "" : "s"} held after 3 review rounds · needs you</div>`
+          ? `<div class="chip held" data-comments="${esc(s.id)}" title="Only bot comments are left and they keep coming back. They do not block approval. Tell the builder to carry on, or dismiss them.">${c.waiting} bot comment${c.waiting === 1 ? "" : "s"} held after 3 review rounds</div>`
           : c.gaveUp
           ? `<div class="chip held" data-comments="${esc(s.id)}" title="It was sent the feedback several times and recorded nothing">${c.waiting} review comment${c.waiting === 1 ? "" : "s"} · builder is not acting on them</div>`
           : c.stalled
             ? `<div class="chip dim" data-comments="${esc(s.id)}" title="Sent, but nothing recorded yet. Cycle sends it again.">${c.stalled} comment${c.stalled === 1 ? "" : "s"} sent ${esc(ago(c.deliveredAt))} · no reply yet</div>`
             : outcomeOf(s) === "sleeping"
               ? `<div class="chip dim" data-comments="${esc(s.id)}">${c.waiting} review comment${c.waiting === 1 ? "" : "s"} · waiting for the builder to wake</div>`
-              : `<div class="chip pickup" data-comments="${esc(s.id)}"><span class="pulse"></span>picking up ${c.waiting} review comment${c.waiting === 1 ? "" : "s"}</div>`
+              : `<div class="chip pickup" data-comments="${esc(s.id)}" title="${esc(pickupTitle(s))}"><i class="spin"></i><span>fixing ${c.waiting} review comment${c.waiting === 1 ? "" : "s"}${pickupWho(c) ? ` · ${esc(pickupWho(c))}` : ""}</span></div>`
       : "";
     const sat = c.stuck && c.stuck.since ? ` · sat ${ago(c.stuck.since)}` : "";
     const stuckLine = c.stuck ? `<div class="chip ${c.stuck.who === "you" ? "held" : "dim"}" data-comments="${esc(s.id)}" title="${c.stuck.who === "builder" ? "Cycle is sending this to the builder" : c.stuck.who === "cycle" ? "Cycle is fixing this itself" : c.stuck.who === "you" ? "Only you can move this on" : "Nothing to do yet"}">${c.stuck.who === "you" ? "needs you: " : ""}${esc(c.stuck.reason)}${sat}</div>` : "";
@@ -805,9 +814,11 @@
       cursorBlink: true, fontSize: 13,
       fontFamily: '"JetBrains Mono", Menlo, monospace',
       theme: { background: "#04070c", foreground: "#d9f3ff", cursor: "#3fd4ff", selectionBackground: "#3fd4ff44" },
+      linkHandler: { activate: (e, url) => openLink(url) },
     });
     term.fit = new window.FitAddon.FitAddon();
     term.xterm.loadAddon(term.fit);
+    terminalLinks(term.xterm);
     term.xterm.open(term.host);
     const send = (msg) => term.ws && term.ws.readyState === 1 && term.ws.send(JSON.stringify(msg));
     const proto = location.protocol === "https:" ? "wss" : "ws";

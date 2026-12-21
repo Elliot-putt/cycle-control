@@ -268,6 +268,7 @@ def test_a_changed_reason_replaces_the_old_stuck_question(tmp_path):
 def blocked_rig(tmp_path, phase="human", note="needs you: blocked by open PR #1856", known=False):
     session, chief, _store, watcher = rig(tmp_path)
     session.progress = lambda: SimpleNamespace(phase=phase, note=note)
+    session.stage_live = False
     watcher._known_prs = lambda s: [(SimpleNamespace(github_repo="o/r"), 7, KEY)] if known else []
     return session, chief, watcher
 
@@ -320,6 +321,36 @@ def test_a_builder_gone_quiet_with_no_pr_goes_to_the_chief_with_its_last_message
     route = next(iter(routes.values()))
     assert route["pr"] == "idle" and route["item"].startswith("idle:")
     assert watcher._blocked_route(session) == "chief"
+
+
+def test_a_builder_with_a_pr_that_stopped_before_handing_over_goes_to_the_chief(tmp_path):
+    session, chief, watcher = blocked_rig(tmp_path, phase="execute", note="fast lane", known=True)
+    session.pty = SimpleNamespace(is_alive=lambda: False)
+    session.stage_live = False
+    watcher._last_say = lambda s: ("Package PR 30 is current.", 1.0)
+    assert watcher._stall_say(session) == ("Package PR 30 is current.", True)
+    watcher._route_idle()
+    watcher._route_idle()
+    routes = chief.open_comment_routes()
+    assert len(routes) == 1
+    route = next(iter(routes.values()))
+    assert route["pr"] == "idle" and route["item"].startswith("idle:")
+    assert "PR open that it has not handed over" in chief.inbox.read_text()
+    assert watcher._blocked_route(session) == "chief"
+    watcher._last_say = lambda s: ("", 0.0)
+    watcher._route_idle()
+    assert chief.open_comment_routes() == {}
+
+
+def test_a_ticket_cannot_wait_on_its_own_pr(tmp_path):
+    session, _chief, watcher = blocked_rig(tmp_path, known=True)
+    watcher._team_of = lambda s: SimpleNamespace(github_repo="o/r")
+    assert watcher.own_pr_among(session, ["#7"]) == "#7"
+    assert (
+        watcher.own_pr_among(session, ["https://github.com/o/r/pull/7"])
+        == "https://github.com/o/r/pull/7"
+    )
+    assert watcher.own_pr_among(session, ["#8", "https://github.com/o/other/pull/7"]) == ""
 
 
 def test_the_idle_question_closes_when_the_builder_moves_on(tmp_path):

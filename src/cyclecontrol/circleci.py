@@ -2,10 +2,12 @@
 
 from __future__ import annotations
 
+import json
 import logging
 import os
 import re
 from dataclasses import dataclass
+from pathlib import Path
 
 import httpx
 
@@ -73,9 +75,26 @@ def workflow_id(url: str) -> str:
     return found.group(1) if found else ""
 
 
+CLAUDE_SETTINGS = Path("~/.claude/settings.json")
+
+
+def find_token(settings: Path | None = None) -> str:
+    """CIRCLECI_TOKEN from the environment, else the one in the user's global Claude settings `env` block, where the
+    CircleCI tooling already keeps it, so there is one copy of the secret and nothing to keep in step."""
+    token = os.environ.get("CIRCLECI_TOKEN", "")
+    if token:
+        return token
+    try:
+        path = (CLAUDE_SETTINGS if settings is None else settings).expanduser()
+        found = json.loads(path.read_text()).get("env", {}).get("CIRCLECI_TOKEN", "")
+    except (OSError, ValueError, AttributeError):
+        return ""
+    return found if isinstance(found, str) else ""
+
+
 class CircleCI:
     def __init__(self, token: str | None = None, timeout: float = 20.0) -> None:
-        self._token = os.environ.get("CIRCLECI_TOKEN", "") if token is None else token
+        self._token = find_token() if token is None else token
         self._timeout = timeout
 
     @property

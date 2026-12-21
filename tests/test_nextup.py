@@ -104,6 +104,22 @@ def test_pool_orders_cycle_then_mine_then_tech_debt_and_counts_unblocks():
     assert pool.context["candidates"][3]["source"] == "tech-debt"
 
 
+def test_pool_includes_a_cycle_ticket_in_the_umbrella_column_but_not_other_started_ones():
+    umbrella = issue("SLM-1", status="Umbrella In Progress", status_type="started")
+    in_progress = issue("SLM-2", status="In Progress", status_type="started")
+
+    pool = pool_of([umbrella, in_progress])
+
+    assert ids(pool) == ["SLM-1"]
+    assert pool.context["candidates"][0]["status"] == "Umbrella In Progress"
+
+
+def test_pool_still_leaves_out_the_umbrella_ticket_itself():
+    parent = issue("SLM-1", status="Umbrella In Progress", status_type="started", has_children=True)
+
+    assert ids(pool_of([parent])) == []
+
+
 def test_pool_adds_tickets_already_assigned_to_you_from_the_board():
     mine = issue("SLM-7", in_cycle=False, is_mine=True, assignee="Me", status_type="backlog")
     started = issue("SLM-8", is_mine=True, assignee="Me", status_type="started")
@@ -389,3 +405,20 @@ def test_a_start_from_the_drawer_is_logged_as_chosen_and_later_as_started_via_th
     assert [(e["id"], e["pickRank"], e["via"]) for e in chosen] == [("SLM-2", 2, "drawer")]
     started = {e["id"]: e["via"] for e in events if e["type"] == "started"}
     assert started == {"SLM-2": "drawer", "SLM-3": "elsewhere"}
+
+
+def test_starting_a_ticket_in_the_umbrella_column_leaves_it_there(tmp_path):
+    from cyclecontrol.board import Board
+    from cyclecontrol.config import Settings
+
+    board = Board(Settings(demo=True, state_file=str(tmp_path / "s.json")))
+    board.issues = [
+        issue("SLM-1", status="Umbrella In Progress", status_type="started"),
+        issue("SLM-2"),
+    ]
+
+    board.mark_in_progress("SLM-1")
+    board.mark_in_progress("SLM-2")
+
+    assert board.find("SLM-1").status == "Umbrella In Progress"
+    assert board.find("SLM-2").status == "In Progress"

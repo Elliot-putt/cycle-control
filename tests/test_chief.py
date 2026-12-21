@@ -126,6 +126,58 @@ def test_an_answer_wakes_a_sleeping_session(tmp_path):
     assert bot._sessions.woken[0][0] == "SLM-1"
 
 
+def test_the_chief_has_an_open_item_on_a_ticket_until_it_answers_or_the_question_closes(tmp_path):
+    session = Session("SLM-9", "/w/spp-9")
+    bot, _ = make(tmp_path, session)
+    bot.ensure_running()
+    assert bot.has_open_item("SLM-9") is False
+    append_line(
+        bot.inbox,
+        {
+            "id": "q-1",
+            "kind": "ask",
+            "issue": "",
+            "worktree": "/w/slm-9",
+            "text": "SLM-9 is blocked on a size gate",
+        },
+    )
+    assert bot.has_open_item("SLM-9") is True
+    assert bot.has_open_item("SLM-10") is False
+    append_line(bot.outbox, {"id": "q-1", "text": "done"})
+    assert bot.has_open_item("SLM-9") is False
+    append_line(
+        bot.questions, {"type": "question", "id": "q-2", "issue": "SLM-9", "text": "Merge?"}
+    )
+    assert bot.has_open_item("SLM-9") is True
+
+
+def test_a_question_nobody_answers_is_raised_again_every_half_hour(tmp_path):
+    session = Session("SLM-1", "/w/spp-1")
+    bot, notified = make(tmp_path, session)
+    clock = [1000.0]
+    bot._clock = lambda: clock[0]
+    bot.ensure_running()
+    append_line(
+        bot.questions,
+        {"type": "question", "id": "q-1", "issue": "SLM-1", "text": "Merge #30 first?"},
+    )
+    bot.tick()
+    assert len(notified) == 1
+    clock[0] += 1700
+    bot.tick()
+    assert len(notified) == 1
+    clock[0] += 200
+    assert bot.tick() == ["reminded Elliot about q-1"]
+    assert notified[-1][0] == "Still waiting on you: SLM-1"
+    clock[0] += 100
+    bot.tick()
+    assert len(notified) == 2
+    bot.answer_question("q-1", "yes")
+    clock[0] += 5000
+    bot.tick()
+    assert len(notified) == 2
+
+
 def test_a_question_for_elliot_notifies_and_stays_open_until_answered(tmp_path):
     session = Session("SLM-1", "/w/spp-1")
     bot, notified = make(tmp_path, session)

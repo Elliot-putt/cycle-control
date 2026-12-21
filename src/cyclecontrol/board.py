@@ -146,6 +146,9 @@ class Board:
             self.error = f"Linear: {failure}"
 
     def mark_in_progress(self, issue_id: str) -> None:
+        known = self.find(issue_id)
+        if known is not None and known.in_umbrella_column:
+            return
         self._overrides[issue_id] = ("In Progress", "started")
         if self._settings.demo or not self._settings.linear_api_key:
             return

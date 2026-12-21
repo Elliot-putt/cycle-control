@@ -12,7 +12,7 @@ from typing import Any
 
 import httpx
 
-from cyclecontrol.models import DISCARDED, Blocker, Cycle, Issue
+from cyclecontrol.models import DISCARDED, UMBRELLA_STATUS, Blocker, Cycle, Issue
 
 logger = logging.getLogger(__name__)
 
@@ -76,7 +76,7 @@ fragment CandidateFields on Issue {
 
 CANDIDATES_QUERY = (
     """
-query Candidates($team: String!, $label: String!) {
+query Candidates($team: String!, $label: String!, $umbrella: String!) {
   viewer { id }
   active: cycles(first: 1, filter: {team: {key: {eq: $team}}, isActive: {eq: true}}) {
     nodes { number endsAt }
@@ -84,7 +84,7 @@ query Candidates($team: String!, $label: String!) {
   cycle: issues(first: 100, filter: {
     team: {key: {eq: $team}},
     cycle: {isActive: {eq: true}},
-    state: {type: {in: ["unstarted", "backlog"]}},
+    state: {or: [{type: {in: ["unstarted", "backlog"]}}, {name: {eqIgnoreCase: $umbrella}}]},
     or: [{assignee: {null: true}}, {assignee: {isMe: {eq: true}}}]
   }) { nodes { ...CandidateFields } }
   debt: issues(first: 60, filter: {
@@ -390,8 +390,10 @@ class LinearClient:
 
     def fetch_candidates(self, team: str, label: str) -> tuple[list[Issue], Cycle | None]:
         """One team's active-cycle and tech-debt tickets that are unstarted and either unassigned or yours,
-        with its active cycle."""
-        data = self._post(CANDIDATES_QUERY, {"team": team, "label": label})
+        with its active cycle. A cycle ticket sitting in the Umbrella In Progress column counts as unstarted."""
+        data = self._post(
+            CANDIDATES_QUERY, {"team": team, "label": label, "umbrella": UMBRELLA_STATUS}
+        )
         me = data["viewer"]["id"]
         found: dict[str, Issue] = {}
         for key, in_cycle in (("cycle", True), ("debt", False)):

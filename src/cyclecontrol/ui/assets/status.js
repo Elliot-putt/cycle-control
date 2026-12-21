@@ -23,9 +23,18 @@
       const st = c.status;
       if (!st || !st.open || st.merged || !st.approved || st.ci !== "SUCCESS" || st.conflicting) return false;
       if ((st.labels || []).some((l) => MERGE_LABELS.includes(l)) || noQueueOf(s) || postedOf(s)) return false;
-      return !c.needsYou && !c.waiting && !c.gaveUp && !factoryHolding(s);
+      return !c.needsYou && !c.waitingHuman && !c.gaveUp && !factoryHolding(s);
     };
     const isMerged = (s) => !!(s.comments && s.comments.status && s.comments.status.merged);
+    const botHeldReady = (s) => {
+      const c = s.comments || {};
+      if (!(c.waiting > 0) || c.waitingHuman > 0 || c.needsYou > 0 || c.gaveUp || c.conflictStuck || s.attention) return false;
+      if (factoryHolding(s) || blockedBase(s) || reportOf(s) || escalatedOf(s) || waitingOf(s) || approvedOf(s) || postedOf(s) || isMerged(s)) return false;
+      const o = outcomeOf(s);
+      if (o === "failed" || o === "ended" || o === "finished" || o === "done") return false;
+      const live = liveOf(s);
+      return live.length > 0 && live.every((p) => p.ci === "SUCCESS" && !p.conflicting);
+    };
     const isReviewOnly = (s) => {
       const stage = s.comments && s.comments.stage;
       const c = s.comments || {};
@@ -33,21 +42,22 @@
       if (!(s.prUrl || knownPrUrl(s)) || approvedOf(s) || postedOf(s) || isMerged(s)) return false;
       const o = outcomeOf(s);
       if (o === "failed" || o === "ended" || o === "finished" || o === "done") return false;
-      if (c.needsYou > 0 || c.waiting > 0 || s.attention) return false;
+      if (c.needsYou > 0 || (c.waiting > 0 && !botHeldReady(s)) || s.attention) return false;
       if (stage && stage.code === "awaiting_re_review") return true;
-      return !stage || stage.tone === "review" || stage.tone === "work";
+      return !stage || stage.tone === "review" || stage.tone === "work" || botHeldReady(s);
     };
 
     function agentBucket(s) {
       const o = outcomeOf(s);
       const c = s.comments || {};
       if (o === "failed" || o === "ended") return "needs";
-      if (chiefAskOf(s) || (factoryHolding(s) && quietOf(s))) return "needs";
+      if (chiefAskOf(s) || (factoryHolding(s) && quietOf(s) && blockedRouteOf(s) !== "chief")) return "needs";
       const rep = reportOf(s);
-      if (rep && rep.kind === "needs_decision" && rep.owner === "elliot") return "needs";
+      if (rep && rep.kind === "needs_decision" && (rep.owner === "elliot" || (rep.owner === "chief" && rep.chiefOpen === false))) return "needs";
+      if (rep && rep.kind === "reworking" && !(c.needsYou > 0 || s.attention || c.gaveUp)) return "working";
       if (rep && !(c.needsYou > 0 || s.attention || c.gaveUp)) return "parked";
       if (blockedOnYou(s)) return "needs";
-      if (c.needsYou > 0 || s.attention || c.gaveUp || (c.roundsPaused && !postedOf(s)) || c.conflictStuck || (c.stuck && c.stuck.who === "you")) return "needs";
+      if (c.needsYou > 0 || s.attention || c.gaveUp ||  c.conflictStuck || (c.stuck && c.stuck.who === "you")) return "needs";
       if (escalatedOf(s) || waitingOf(s)) return "parked";
       if (isReviewOnly(s) || readyToQueue(s)) return "review";
       if (c.waiting > 0 || o === "working") return "working";
@@ -73,7 +83,9 @@
       if (f.stage !== "build") return { ...HOLD_STAGE, headline: HOLD_STAGE.headline + stackSuffix(f) };
       if (f.awaitingFix) return BUILD_HOLD_STAGE;
       if (f.queued) return { headline: `Next PR waits for its CI${stackSuffix(f)}`, tone: "work" };
-      return quietOf(s) ? QUIET_HOLD_STAGE : READY_HOLD_STAGE;
+      if (!quietOf(s)) return READY_HOLD_STAGE;
+      if (blockedRouteOf(s) === "chief") return { headline: "With the chief: builder stopped", tone: "wait" };
+      return QUIET_HOLD_STAGE;
     };
     const chiefAskOf = (s) => ((((getState() || {}).factory) || {}).questions || []).find((q) => String(q.text || "").trim().startsWith(s.id));
     const escalatedOf = (s) => !!(s.factory && s.factory.enabled && s.factory.stage === "escalated" && s.comments && s.comments.hasPr && !isMerged(s) && !approvedOf(s));
@@ -100,13 +112,35 @@
         const who = blockedSettled(s) ? "settled by the chief" : "with the chief";
         return { tone: "wait", headline: pr ? `Waiting on #${pr} to merge` : who[0].toUpperCase() + who.slice(1), next: `${blockedReason(s)} (${who}). Nothing for you to do.` };
       }
+      if (botHeldReady(s)) {
+        const n = s.comments.waiting;
+        const state = s.comments.roundsPaused ? "held after three rounds" : "open";
+        return { tone: "review", headline: "Ready for your approval", next: `The factory's checks are done and CI is green on every PR. ${n} bot comment${n === 1 ? " is" : "s are"} ${state}; the builder picks ${n === 1 ? "it" : "them"} up in the background and fixes arrive as new commits. Approve now if you are happy.` };
+      }
       if (escalatedOf(s)) {
         const name = STOP_NAMES[f.stoppedOn] || "Factory";
         return { tone: "wait", headline: `With the chief: ${name} decision`, next: `${String(f.reason || "").slice(0, 260)} The chief of staff settles it from your recorded decisions or asks you in Chief. The checks restart when it answers or when the builder pushes a new commit.` };
       }
       return null;
     };
-    const shownStage = (s) => overrideStage(s) || (factoryHolding(s) ? holdStage(s) : s.comments && s.comments.stage);
+    const checksPassedOf = (s) => {
+      const f = s.factory || {};
+      const p = f.prs || {};
+      return !!(f.enabled && f.stage === "human" && p.total > 0 && p.done >= p.total && s.comments && s.comments.hasPr && !isMerged(s));
+    };
+    const afterChecksStage = (s) => {
+      const real = s.comments && s.comments.stage;
+      if (!checksPassedOf(s) || !real || real.tone !== "work" || real.code) return null;
+      const c = s.comments;
+      const bots = c.waiting - (c.waitingHuman || 0);
+      const botNote = bots > 0 && !/review comment/.test(real.headline) ? ` ${bots} bot comment${bots === 1 ? " is" : "s are"} also being fixed.` : "";
+      return {
+        ...real,
+        headline: `Checks passed earlier · ${real.headline}`,
+        next: `The factory's own checks (build, review, intent, blast radius, security) already passed on this ticket. ${c.waiting > 0 ? "Review comments came in afterwards, so the builder is fixing them and pushing new commits." : "New commits have been pushed since (comment fixes, a rebase or a CI fix)."}${botNote} ${String(real.next || "").replace(/\s*Nothing for you to do\.?/, "")} It comes back to Ready for review once CI is green. You can approve now: Aviator only merges once CI is green.`.replace(/\s+/g, " "),
+      };
+    };
+    const shownStage = (s) => overrideStage(s) || (factoryHolding(s) ? holdStage(s) : afterChecksStage(s) || (s.comments && s.comments.stage));
     const shownLane = (s) => (factoryHolding(s) ? "" : (s.comments && s.comments.lane) || "");
     const idleBlocked = (s) => !!(s.comments && !s.comments.hasPr && s.comments.idleReason);
     const blockedBase = (s) => idleBlocked(s) || (s.phase === "human" && !(s.comments && s.comments.hasPr) && /^needs you/i.test(s.note || ""));
@@ -117,8 +151,10 @@
       const r = reportOf(s);
       if (!r) return null;
       const by = r.by || "the builder";
+      if (r.kind === "reworking") return { tone: "work", code: "report_reworking", headline: "Builder reworking", next: `${r.reason} (reported by ${by}). It comes back to Ready for review when the builder hands over again.` };
       if (r.kind === "needs_decision") {
         if (r.owner === "elliot") return { tone: "need", code: "report_needs_you", headline: "Needs your decision", next: `${r.reason} (reported by ${by})` };
+        if (r.owner === "chief" && r.chiefOpen === false) return { tone: "need", code: "report_nobody", headline: "A decision nobody is on", next: `${r.reason} (reported by ${by}). The chief has nothing open on this ticket, so it will not move until you or the chief take it.` };
         if (r.owner === "chief") return { tone: "wait", code: "report_with_chief", headline: "With the chief: decision", next: `${r.reason} (reported by ${by}). Nothing for you to do.` };
         return { tone: "wait", code: "report_waiting", headline: "Needs a decision", next: `${r.reason} (reported by ${by})` };
       }
@@ -168,7 +204,7 @@
       if (shown && shown.tone === "wait" && (reportOf(s) || waitingOf(s) || escalatedOf(s) || blockedSettled(s) || blockedWithChief(s))) return "review";
       return "";
     };
-    return { reportOf, tagClass, blockedReason, blockedPr, outcomeOf, MERGE_LABELS, unqueuedOf, approvedOf, liveOf, waitingInQueueOf, partialOf, postedOf, noQueueOf, readyToQueue, isMerged, isReviewOnly, agentBucket, HOLD_STAGE, BUILD_HOLD_STAGE, READY_HOLD_STAGE, QUIET_HOLD_STAGE, quietOf, stackSuffix, holdStage, chiefAskOf, escalatedOf, waitingOf, STOP_NAMES, overrideStage, shownStage, shownLane, idleBlocked, blockedBase, blockedRouteOf, blockedOnYou, blockedWithChief, blockedSettled, factoryHolding, knownPrUrl, planOf, labelOnlyOf };
+    return { reportOf, botHeldReady, checksPassedOf, tagClass, blockedReason, blockedPr, outcomeOf, MERGE_LABELS, unqueuedOf, approvedOf, liveOf, waitingInQueueOf, partialOf, postedOf, noQueueOf, readyToQueue, isMerged, isReviewOnly, agentBucket, HOLD_STAGE, BUILD_HOLD_STAGE, READY_HOLD_STAGE, QUIET_HOLD_STAGE, quietOf, stackSuffix, holdStage, chiefAskOf, escalatedOf, waitingOf, STOP_NAMES, overrideStage, shownStage, shownLane, idleBlocked, blockedBase, blockedRouteOf, blockedOnYou, blockedWithChief, blockedSettled, factoryHolding, knownPrUrl, planOf, labelOnlyOf };
   }
 
   root.cycleStatus = create;

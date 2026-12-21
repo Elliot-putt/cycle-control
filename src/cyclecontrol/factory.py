@@ -856,6 +856,22 @@ class Factory:
             )
             self._sessions.save()
 
+    def find_checkout_before_pr(self, session: Any) -> None:
+        """A builder with no PR yet may already be working in a sibling repo's worktree on a branch named for the
+        ticket. Remember it, so the files its scripts and gates read are written there too."""
+        current = getattr(session, "work_path", "")
+        if current and Path(current).is_dir():
+            return
+        teams = getattr(self._settings, "teams", None) or {}
+        parents = [session.worktree.parent, *(t.repo_path.parent for t in teams.values())]
+        found = workpath.locate_by_ticket(
+            subprocess.run, parents, session.issue.id, session.worktree
+        )
+        if found:
+            session.work_path = str(found)
+            logger.info("%s works in %s (found by its branch)", session.issue.id, found)
+            self._sessions.save()
+
     def _changed_files(self, pr: str, head: str) -> list[str] | None:
         if self._files_of is None or not pr:
             return None

@@ -8,6 +8,7 @@ import logging
 import os
 import re
 import secrets
+import subprocess
 import sys
 import threading
 import time
@@ -70,6 +71,7 @@ from cyclecontrol.sessions import (
     NotYoursError,
     SessionManager,
     UnmappedTeamError,
+    alert,
     notify,
     screen_text,
 )
@@ -134,6 +136,31 @@ class ThrottledJournal(Journal):
                 return {}
             self._last_notice[(who, kind)] = now
         return super().record(title, message, issue_id)
+
+
+LOCAL_HOSTS = {"127.0.0.1", "localhost", "::1", "[::1]"}
+
+
+def _host_only(host: str) -> str:
+    return host.rsplit(":", 1)[0] if host.count(":") == 1 else host
+
+
+@web.middleware
+async def local_requests_only(request: web.Request, handler):
+    """This app types into terminals, approves and merges. A page open in the browser must not be able to reach it:
+    a cross-site form can POST a JSON body as text/plain without any preflight, and a rebinding domain can point at
+    127.0.0.1. So the Host must be this machine, and a request that names an Origin must come from this app's own
+    origin. The GitHub webhook is the one route that arrives from outside, and it is signed."""
+    if request.path == ENDPOINT_PATH:
+        return await handler(request)
+    if _host_only(request.host).lower() not in LOCAL_HOSTS:
+        return web.json_response({"error": "This app only answers on localhost."}, status=403)
+    origin = request.headers.get("Origin")
+    if origin and origin != f"{request.scheme}://{request.host}":
+        return web.json_response({"error": "Cross-origin requests are refused."}, status=403)
+    if request.headers.get("Sec-Fetch-Site") in ("cross-site", "same-site"):
+        return web.json_response({"error": "Cross-site requests are refused."}, status=403)
+    return await handler(request)
 
 
 @web.middleware
@@ -213,6 +240,13 @@ def stack_order(prs: list[tuple[str, PullRequest]]) -> list[tuple[str, PullReque
     return ordered
 
 
+def open_in_browser(url: str) -> None:
+    try:
+        subprocess.run(["open", url], check=False, capture_output=True, timeout=5)
+    except (OSError, subprocess.SubprocessError):
+        logger.warning("Could not open %s", url)
+
+
 class App:
     def __init__(self, settings: Settings) -> None:
         self.settings = settings
@@ -256,7 +290,7 @@ class App:
         self.nuker = Nuker(settings, self.sessions, self.board, store)
         self._tidying = False
         self._tidied: set[str] = set()
-        self.chief = ChiefOfStaff(settings, self.sessions, notifier=notify)
+        self.chief = ChiefOfStaff(settings, self.sessions, notifier=alert)
         self.chief.on_comment_answered = self.comments.chief_answered
         self.chief.on_escalation_answered = self._resume_after_answer
         self.comments.chief = self.chief
@@ -571,6 +605,12 @@ class App:
         view["selfReview"] = self.comments.selfassess.view(session)
         view["bodyCheck"] = self.comments.bodycheck.view(session)
         view["factory"] = self.factory.view(session)
+        report = view.get("report") or {}
+        if report.get("owner") == "chief" and report.get("kind") == "needs_decision":
+            view["report"] = {
+                **report,
+                "chiefOpen": self.chief.has_open_item(session.issue.id, str(session.worktree)),
+            }
         if not session.progress().pr_url:
             view["prUrl"] = self.comments.known_pr_url(session) or view["prUrl"]
         if view["comments"]["needsYou"] and view["outcome"] in ("working", "waiting"):
@@ -1333,6 +1373,7 @@ class App:
             return web.json_response({"ok": True, "granted": False})
         if not reason:
             return web.json_response({"error": "A reason is needed."}, status=400)
+        await asyncio.to_thread(self.factory.find_checkout_before_pr, session)
         record = {"issue": issue_id, "reason": reason, "by": who, "at": time.time()}
         await asyncio.to_thread(write_everywhere, session, SIZE_EXCEPTION_FILE, json.dumps(record))
         record_override(
@@ -1351,6 +1392,19 @@ class App:
         await asyncio.to_thread(self.sessions.wake, issue_id, message)
         return web.json_response({"ok": True, "granted": True})
 
+    async def post_open_link(self, request: web.Request) -> web.Response:
+        """Open a web link in the Mac's default browser. The app's own window is a web view that drops links clicked
+        inside a terminal, so the page asks the server to open them. Only http and https links are opened."""
+        try:
+            body = await request.json()
+        except ValueError:
+            body = {}
+        url = str(body.get("url", "")).strip() if isinstance(body, dict) else ""
+        if not re.match(r"^https?://[^\s]+$", url):
+            return web.json_response({"error": "Only http and https links open."}, status=400)
+        await asyncio.to_thread(open_in_browser, url)
+        return web.json_response({"ok": True})
+
     async def get_report(self, request: web.Request) -> web.Response:
         session = self.sessions.get(request.match_info["issue_id"])
         if session is None:
@@ -1368,6 +1422,18 @@ class App:
             stored = report_module.normalise(body)
         except (report_module.ReportError, ValueError) as error:
             return web.json_response({"error": str(error)}, status=400)
+        session = self.sessions.get(issue_id)
+        if session is not None and stored.get("kind") == report_module.WAITING_ON_PR:
+            own = self.comments.own_pr_among(session, stored["waitingOn"])
+            if own:
+                return web.json_response(
+                    {
+                        "error": f"{own} is one of this ticket's own PRs, so it is not something to wait on. Hand "
+                        "it over (phase.sh human) so the factory checks it and it reaches Elliot as ready, and "
+                        "ask the chief (ask.sh) for anything he must do."
+                    },
+                    status=400,
+                )
         if not self.sessions.set_report(issue_id, stored):
             return web.json_response({"error": "No such ticket."}, status=404)
         note(
@@ -1621,7 +1687,9 @@ class App:
         self.chief.stop()
 
     def build(self) -> web.Application:
-        app = web.Application(middlewares=[no_cache_assets, self.invalidate_state_on_writes])
+        app = web.Application(
+            middlewares=[local_requests_only, no_cache_assets, self.invalidate_state_on_writes]
+        )
         app.cleanup_ctx.append(self.background)
         app.add_routes(
             [
@@ -1666,6 +1734,7 @@ class App:
                 web.get("/api/factory/sessions", self.get_factory_sessions),
                 web.post("/api/factory/broadcast", self.post_factory_broadcast),
                 web.post("/api/factory/start", self.post_factory_start),
+                web.post("/api/open", self.post_open_link),
                 web.get("/api/sessions/{issue_id}/report", self.get_report),
                 web.post("/api/sessions/{issue_id}/report", self.post_report),
                 web.post("/api/factory/{issue_id}/retry", self.post_factory_retry),

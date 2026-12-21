@@ -9,6 +9,7 @@ Health = Literal["working", "waiting", "done"]
 
 # Linear types for work that will never be done: cancelled, and the separate "duplicate" type.
 DISCARDED = ("canceled", "duplicate")
+UMBRELLA_STATUS = "Umbrella In Progress"
 
 
 @dataclass(frozen=True)
@@ -69,6 +70,10 @@ class Issue:
     def is_started(self) -> bool:
         return self.status_type == "started"
 
+    @property
+    def in_umbrella_column(self) -> bool:
+        return self.status.lower() == UMBRELLA_STATUS.lower()
+
 
 @dataclass(frozen=True)
 class Cycle:
@@ -100,3 +105,4 @@ class Progress:
     gate_warns: list[str] = field(default_factory=list)
     review_findings: list[str] = field(default_factory=list)
     pr_url: str = ""
+    phase_at: float = 0.0

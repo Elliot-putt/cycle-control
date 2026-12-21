@@ -88,3 +88,16 @@ def test_nothing_found_when_no_checkout_has_the_pr_repo(tmp_path):
         )
         is None
     )
+
+
+def test_finds_a_worktree_by_ticket_when_there_is_no_pr_yet(tmp_path):
+    street = make_repo(tmp_path, "street", "git@github.com:AgentSoftware/street.git")
+    own = tmp_path / "slm-2665"
+    tree = tmp_path / "street-wt"
+    sh(street, "git", "worktree", "add", "-q", str(tree), "-b", "feature/slm-2665-street")
+    other = tmp_path / "street-other"
+    sh(street, "git", "worktree", "add", "-q", str(other), "-b", "feature/slm-2666-else")
+    found = workpath.locate_by_ticket(subprocess.run, [tmp_path], "SLM-2665", own)
+    assert found is not None and found.resolve() == tree.resolve()
+    assert workpath.locate_by_ticket(subprocess.run, [tmp_path], "SLM-9999", own) is None
+    assert workpath.locate_by_ticket(subprocess.run, [tmp_path], "", own) is None
