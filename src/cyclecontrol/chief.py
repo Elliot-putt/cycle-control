@@ -78,6 +78,10 @@ REMIND_SECONDS = 1800
 REMIND_CHECK_SECONDS = 60
 
 
+PR_LINK = re.compile(r"https://github\.com/[\w.-]+/[\w.-]+/pull/\d+")
+ASKS_TO_MERGE = re.compile(r"\b(merge|merging|approve|approval)\b", re.IGNORECASE)
+
+
 class ChiefOfStaff:
     def __init__(
         self,
@@ -533,6 +537,34 @@ class ChiefOfStaff:
                     "answer": one_line(answer),
                 },
             )
+
+    def sweep_resolved_questions(
+        self, pr_state_of: Callable[[str], str], states: dict[str, str] | None = None
+    ) -> list[str]:
+        """Close each open question that only asks Elliot to merge or approve PRs which have since merged or closed, and
+        tell the chief so it does not raise it again. `states` collects every PR state read, for the board to show."""
+        closed: list[str] = []
+        for question in self.open_questions():
+            text = str(question.get("text", ""))
+            urls = list(dict.fromkeys(PR_LINK.findall(text)))
+            if not urls:
+                continue
+            seen = {url: pr_state_of(url) for url in urls}
+            if states is not None:
+                states.update(seen)
+            if not ASKS_TO_MERGE.search(text) or any(
+                s not in ("MERGED", "CLOSED") for s in seen.values()
+            ):
+                continue
+            qid = str(question.get("id"))
+            what = ", ".join(f"{u.rsplit('/', 1)[1]} {s.lower()}" for u, s in seen.items())
+            self._close_open_question(qid, f"Closed by Cycle: PR {what}.")
+            self.tell(
+                f"[factory] Cycle closed your question {qid} to Elliot because the PR it asked him about is no longer "
+                f"open ({what}). Check the ticket and carry it on; do not ask him again."
+            )
+            closed.append(qid)
+        return closed
 
     def close_questions_for(self, issue: str, reason: str) -> None:
         """Close every open question about a ticket that has been shut down."""

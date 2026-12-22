@@ -26,7 +26,7 @@ from cyclecontrol import report as report_module
 from cyclecontrol.autopickup import AutoPickup
 from cyclecontrol.board import DEMO_CANDIDATES, Board
 from cyclecontrol.broadcast import broadcast
-from cyclecontrol.chief import ChiefOfStaff
+from cyclecontrol.chief import PR_LINK, ChiefOfStaff
 from cyclecontrol.comments import CommentStore, merge_label_for
 from cyclecontrol.commentwatch import QUEUE_POLL_SECONDS, CommentWatcher
 from cyclecontrol.config import Settings, save_env_value
@@ -305,6 +305,7 @@ class App:
         self._tidying = False
         self._tidied: set[str] = set()
         self.pause = PauseGate(self._read_prefs, self._write_prefs)
+        self._question_pr_states: dict[str, str] = {}
         self.chief = ChiefOfStaff(settings, self.sessions, notifier=alert)
         self.chief.on_comment_answered = self.comments.chief_answered
         self.chief.on_escalation_answered = self._resume_after_answer
@@ -364,6 +365,7 @@ class App:
             return {"enabled": False}
         sent = self.chief._sent()
         questions = []
+        states = self._question_pr_states
         for q in self.chief.open_questions():
             route = self.chief.comment_route(str(q.get("id"))) or {}
             questions.append(
@@ -375,6 +377,11 @@ class App:
                     "comment": {"key": route.get("item", ""), "pr": route.get("pr", "")}
                     if route
                     else None,
+                    "prStates": {
+                        url: states[url]
+                        for url in PR_LINK.findall(str(q.get("text", "")))
+                        if url in states
+                    },
                 }
             )
         tickets = []
@@ -1704,6 +1711,17 @@ class App:
             if await asyncio.to_thread(trim_log, self.settings.state_path.parent / "launchd.log"):
                 logger.info("Trimmed launchd.log")
 
+        async def question_sweep_step() -> None:
+            if not self.settings.factory:
+                return
+            seen: dict[str, str] = {}
+            closed = await asyncio.to_thread(
+                self.chief.sweep_resolved_questions, pr_state_by_url, seen
+            )
+            self._question_pr_states.update(seen)
+            for qid in closed:
+                logger.info("Chief question %s closed: its PR is no longer open", qid)
+
         async def memory_step() -> None:
             await asyncio.to_thread(self.memory.check)
 
@@ -1770,6 +1788,9 @@ class App:
             )
         if not self.settings.demo:
             tasks.append(asyncio.create_task(run_forever("housekeeping", housekeeping_step, 3600)))
+            tasks.append(
+                asyncio.create_task(after_restore("chief-questions", question_sweep_step, 120))
+            )
         if self.settings.slack_scan_seconds > 0 and not self.settings.demo:
             tasks.append(
                 asyncio.create_task(

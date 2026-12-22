@@ -151,6 +151,47 @@ def test_the_chief_has_an_open_item_on_a_ticket_until_it_answers_or_the_question
     assert bot.has_open_item("SLM-9") is True
 
 
+def test_a_question_to_elliot_about_a_pr_that_has_merged_is_closed_and_the_chief_told(tmp_path):
+    session = Session("SLM-1", "/w/spp-1")
+    bot, _ = make(tmp_path, session)
+    bot.ensure_running()
+    open_pr = "https://github.com/o/r/pull/7"
+    merged = "https://github.com/o/r/pull/8"
+    append_line(
+        bot.questions,
+        {"type": "question", "id": "q-a", "issue": "SLM-1", "text": f"Please merge {merged}."},
+    )
+    append_line(
+        bot.questions,
+        {
+            "type": "question",
+            "id": "q-b",
+            "issue": "SLM-1",
+            "text": f"Merge {merged} then {open_pr}.",
+        },
+    )
+    append_line(
+        bot.questions,
+        {
+            "type": "question",
+            "id": "q-c",
+            "issue": "SLM-1",
+            "text": f"Should we revert {merged}? It broke checkout.",
+        },
+    )
+    append_line(
+        bot.questions,
+        {"type": "question", "id": "q-d", "issue": "SLM-1", "text": "Approve the size exception?"},
+    )
+    states = {merged: "MERGED", open_pr: "OPEN"}
+    seen: dict = {}
+    assert bot.sweep_resolved_questions(states.get, seen) == ["q-a"]
+    assert seen == {merged: "MERGED", open_pr: "OPEN"}
+    assert sorted(q["id"] for q in bot.open_questions()) == ["q-b", "q-c", "q-d"]
+    assert "Cycle closed your question q-a" in lines(bot)[-1]
+    assert bot.sweep_resolved_questions(states.get) == []
+
+
 def test_a_question_nobody_answers_is_raised_again_every_half_hour(tmp_path):
     session = Session("SLM-1", "/w/spp-1")
     bot, notified = make(tmp_path, session)
