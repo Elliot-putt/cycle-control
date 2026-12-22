@@ -283,3 +283,29 @@ def test_an_answer_to_a_factory_escalation_tells_the_factory_to_resume_but_a_pla
     append_line(bot.outbox, {"id": "q-1", "text": "Backfill ran. Clear to go."})
     bot.tick()
     assert resumed == [("SLM-1", "Backfill ran. Clear to go.")]
+
+
+def test_a_locked_worktree_holds_the_answer_instead_of_breaking_the_tick(tmp_path):
+    from cyclecontrol.locks import BuilderLockedError
+
+    session = Session("SLM-1", "/w/spp-1", alive=False)
+    bot, _ = make(tmp_path, session)
+    bot.ensure_running()
+    append_line(bot.inbox, {"id": "q-1", "kind": "ask", "worktree": "/w/spp-1", "text": "?"})
+    bot.tick()
+    sessions = bot._sessions
+    locked = {"on": True}
+    real = sessions.wake
+
+    def wake(issue_id, prompt="", ignore_cap=False):
+        if locked["on"]:
+            raise BuilderLockedError("A builder is already running in /w/spp-1 (pid 1).")
+        return real(issue_id, prompt, ignore_cap)
+
+    sessions.wake = wake
+    append_line(bot.outbox, {"id": "q-1", "text": "yes"})
+    assert any("held for SLM-1" in line for line in bot.tick())
+    assert sessions.woken == []
+    locked["on"] = False
+    assert bot.tick() == ["held answer sent to SLM-1"]
+    assert sessions.woken[0][0] == "SLM-1"

@@ -677,7 +677,11 @@ class CommentWatcher:
         flag = f"stack-retarget-sent:{key}"
         if self._store.notified(flag) or session.stopped:
             return
-        self._sessions.wake(session.issue.id, stack_retarget_prompt(number, str(first), base))
+        try:
+            self._sessions.wake(session.issue.id, stack_retarget_prompt(number, str(first), base))
+        except BuilderLockedError as failure:
+            logger.warning("%s: retarget note not sent yet: %s", session.issue.id, failure)
+            return
         self._store.set_notified(flag, self._clock())
         self._store.save()
         note(
@@ -1051,7 +1055,11 @@ class CommentWatcher:
                     f"Once CI is green remove the blocked label, and if the PR is approved run "
                     f"~/.claude/spp/requeue.sh. Never write code comments."
                 )
-                outcome = self._sessions.wake(session.issue.id, prompt)
+                try:
+                    outcome = self._sessions.wake(session.issue.id, prompt)
+                except BuilderLockedError as failure:
+                    logger.warning("%s: CI nudge not sent yet: %s", session.issue.id, failure)
+                    continue
                 self._store.set_notified(tries_flag, tries + 1)
                 self._store.set_notified(last_flag, now)
                 self._store.save()
@@ -1160,13 +1168,18 @@ class CommentWatcher:
                 checked[flag] = self._clock()
                 if self._pr_state_name(team.github_repo, number) != "MERGED":
                     continue
+                try:
+                    self._sessions.wake(
+                        session.issue.id,
+                        f"PR #{number} has merged, so what you were waiting on is on develop. Carry on with "
+                        f"{session.issue.id}: fetch origin, rebase onto origin/develop and continue.",
+                    )
+                except BuilderLockedError as failure:
+                    logger.warning("%s: unblock wake not sent yet: %s", session.issue.id, failure)
+                    checked.pop(flag, None)
+                    continue
                 self._store.set_notified(flag, True)
                 self._store.save()
-                self._sessions.wake(
-                    session.issue.id,
-                    f"PR #{number} has merged, so what you were waiting on is on develop. Carry on with "
-                    f"{session.issue.id}: fetch origin, rebase onto origin/develop and continue.",
-                )
                 note(
                     f"{session.issue.id} woken",
                     f"PR #{number} it was blocked on has merged.",

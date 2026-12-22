@@ -21,6 +21,7 @@ from pathlib import Path
 from typing import Any
 
 from cyclecontrol.journal import note
+from cyclecontrol.locks import BuilderLockedError
 from cyclecontrol.overrides import record_override
 from cyclecontrol.pty import PtySession
 
@@ -97,6 +98,7 @@ class ChiefOfStaff:
         self.pty: Any = None
         self._delivered: set[str] = set()
         self._replay_pending = False
+        self._held_wakes: list[tuple[str, str]] = []
         self.dir = Path(settings.factory_dir).expanduser()
         self.home = self.dir / "chief-of-staff"
         self._offsets = self._load_offsets()
@@ -214,6 +216,7 @@ class ChiefOfStaff:
         if self._replay_pending:
             self._replay_pending = False
             acted.extend(self._replay_outstanding())
+        acted.extend(self._retry_held_wakes())
         inbox, self._offsets["inbox"] = read_lines(self.inbox, self._offsets.get("inbox", 0))
         for item in inbox:
             acted.append(self._deliver_to_chief(item))
@@ -472,6 +475,19 @@ class ChiefOfStaff:
             self.tell(f"[factory] {question_id} is closed: {one_line(reason, 200)}. Drop it.")
         return True
 
+    def _retry_held_wakes(self) -> list[str]:
+        """Wake the builders whose worktree was locked when the chief's answer arrived, once it is free."""
+        held, self._held_wakes = self._held_wakes, []
+        acted: list[str] = []
+        for issue, message in held:
+            try:
+                self._sessions.wake(issue, message, ignore_cap=True)
+            except BuilderLockedError:
+                self._held_wakes.append((issue, message))
+                continue
+            acted.append(f"held answer sent to {issue}")
+        return acted
+
     def _deliver_answer(self, answer: dict[str, Any]) -> str:
         origin = self._sent().get(str(answer.get("id")), {})
         route = self.comment_route(str(answer.get("id")))
@@ -494,7 +510,12 @@ class ChiefOfStaff:
         if session.pty.is_alive():
             session.send(text=message)
         else:
-            self._sessions.wake(issue, message, ignore_cap=True)
+            try:
+                self._sessions.wake(issue, message, ignore_cap=True)
+            except BuilderLockedError as failure:
+                logger.warning("Holding the chief's answer for %s: %s", issue, failure)
+                self._held_wakes.append((issue, message))
+                return f"answer {answer.get('id')} held for {issue}: its worktree is locked"
         note(f"{issue}: the chief of staff answered", text[:200])
         if origin.get("kind") == "escalate" and self.on_escalation_answered is not None:
             self.on_escalation_answered(issue, text)

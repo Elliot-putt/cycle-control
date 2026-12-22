@@ -23,10 +23,21 @@ EXTRA_PATHS = ["/opt/homebrew/bin", "/usr/local/bin", os.path.expanduser("~/.loc
 
 
 def serve(app: App, ready: threading.Event) -> None:
+    """Serve the dashboard. A port another copy already holds ends this process: with no server it would
+    only run the background loops a second time beside the copy that has the port."""
+
     async def run() -> None:
         runner = web.AppRunner(app.build(), access_log=None)
         await runner.setup()
-        await web.TCPSite(runner, "127.0.0.1", app.settings.port).start()
+        try:
+            await web.TCPSite(runner, "127.0.0.1", app.settings.port).start()
+        except OSError:
+            logging.getLogger("cyclecontrol").error(
+                "Port %s is already in use: another Cycle Control is running. Exiting.",
+                app.settings.port,
+            )
+            await runner.cleanup()
+            os._exit(1)
         ready.set()
         await asyncio.Event().wait()
 
